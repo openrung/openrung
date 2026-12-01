@@ -123,6 +123,11 @@ func TestParseIPv4RouteMessages(t *testing.T) {
 	rib = append(rib, rtNewRoute(syscall.AF_INET, syscall.RTN_UNICAST, 254, netip.MustParsePrefix("198.18.0.0/15"), netip.Addr{}, 0)...)
 	// The local table's own route to the access address is not unicast.
 	rib = append(rib, rtNewRoute(syscall.AF_INET, syscall.RTN_LOCAL, 255, netip.MustParsePrefix("198.51.100.9/32"), access, 255)...)
+	// A cached per-destination entry (a path MTU exception) is not a
+	// routing-table entry and has no preferred source of its own.
+	cached := rtNewRoute(syscall.AF_INET, syscall.RTN_UNICAST, 254, netip.MustParsePrefix("192.0.2.44/32"), netip.Addr{}, 254)
+	binary.NativeEndian.PutUint32(cached[syscall.NLMSG_HDRLEN+8:], syscall.RTM_F_CLONED)
+	rib = append(rib, cached...)
 	messages, err := syscall.ParseNetlinkMessage(rib)
 	if err != nil {
 		t.Fatalf("parse fixture: %v", err)
