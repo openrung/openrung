@@ -2,10 +2,11 @@
 
 OpenRung ships a Wails desktop app for Linux, macOS, and Windows. It installs
 as a single executable with the tunnel engine linked in. On macOS and Linux it
-runs a mixed HTTP/SOCKS proxy on loopback, requiring no administrator
-privileges. On Windows it starts by routing the whole device through a TUN
-interface, which takes administrator rights, and can be switched to the same
-loopback proxy (see [TUN mode](#tun-mode)).
+starts by running a mixed HTTP/SOCKS proxy on loopback, requiring no
+administrator privileges (Linux desktop sessions with Polkit can also switch to
+[TUN mode](#tun-mode)). On Windows it starts by routing the whole device through
+a TUN interface, which takes administrator rights, and can be switched to the
+same loopback proxy (see [TUN mode](#tun-mode)).
 This repository also contains a terminal client (`cmd/client`) that drives the
 same connection engine from a TUI and offers TUN capture on all three systems.
 Both are described below.
@@ -86,37 +87,52 @@ the choice decides.
 
 ## TUN mode
 
-On Windows, Settings has a TUN mode switch. With it on, the engine captures
-the whole device through a TUN interface (`connectcore.ModeTUN`, the mode the
-terminal client offers with `--tun`) instead of serving the loopback proxy:
-applications that ignore the system proxy are carried too, no system proxy is
-set, and Settings leaves the local proxy rows out.
+On Windows and Linux (in graphical sessions with `pkexec`), Settings has a TUN
+mode switch. With it on, the engine captures the whole device through a TUN
+interface (`connectcore.ModeTUN`, the mode the terminal client offers with
+`--tun`) instead of serving the loopback proxy: applications that ignore the
+system proxy are carried too, no system proxy is set, and Settings leaves the
+local proxy rows out.
 
-TUN is the mode the app starts in on Windows until a choice is stored: a first
+On Windows, TUN is the mode the app starts in until a choice is stored: a first
 launch opens in it. After that the app starts in the mode the switch last
-stored, kept in the client state directory. The switch is locked while a
-tunnel is up, because a session keeps the mode it started with.
+stored, kept in the client state directory. On Linux, first launches start in
+proxy mode so the app needs no privileges until TUN mode is turned on in
+Settings, and that choice is likewise stored across launches. The switch is
+locked while a tunnel is up, because a session keeps the mode it started with.
 
-Creating the interface takes administrator rights, which the app obtains by
-restarting itself. A launch that is to run in TUN mode, or turning the switch
-on, starts a new instance of the app through the shell's `runas` verb (one UAC
-prompt) and ends the current one; the elevated instance puts the engine in TUN
-mode. Declining the prompt stores proxy mode and the app carries on in it, so
-later launches do not ask again until the switch is turned on.
+On Windows, creating the interface takes administrator rights, which the app
+obtains by restarting itself. A launch that is to run in TUN mode, or turning
+the switch on, starts a new instance of the app through the shell's `runas` verb
+(one UAC prompt) and ends the current one; the elevated instance puts the engine
+in TUN mode. Declining the prompt stores proxy mode and the app carries on in
+it, so later launches do not ask again until the switch is turned on.
 
-The whole app runs elevated in TUN mode, not only the tunnel process: that
-process is stopped by closing its standard input (see
+The whole app runs elevated in TUN mode on Windows, not only the tunnel process:
+that process is stopped by closing its standard input (see
 [Bundled Engine](#desktop-app-bundled-engine)), and the verb that elevates a
 process cannot hand it a pipe. For the same reason TUN mode needs the bundled
 engine and is not offered with an external `OPENRUNG_SING_BOX` binary.
 
-The elevated instance uses the state directory of the account it runs as. When
-the UAC prompt is answered with a different account's credentials, that is the
-other account's directory: its stored mode, recents and identity are separate
-from those of the account that started the app.
+The elevated Windows instance uses the state directory of the account it runs
+as. When the UAC prompt is answered with a different account's credentials, that
+is the other account's directory: its stored mode, recents and identity are
+separate from those of the account that started the app.
 
-macOS and Linux have no switch. The app has no way to obtain the rights there;
-the terminal client run as root covers TUN mode on those systems.
+On Linux, the GUI stays unprivileged as the desktop user so WebKitGTK, display
+sockets, and GSettings remain unaffected. When TUN mode is turned on (or on the
+first TUN connect after a restart), the app spawns a single persistent root
+`tun-supervisor` child (`OpenRung tun-supervisor`) via `pkexec
+--disable-internal-agent` over a `stdin`/`stdout` JSON-lines pipe, keeping the
+supervisor alive across disconnects and failover retries for that session. Only
+the bundled `sing-box` child runs as root under that supervisor; any enabled
+fake-IP DNS cache path is relocated into a private `.openrung-dns` directory
+under root's home so root never opens a cache file in a user-writable
+directory, and closing the `stdin` pipe (on switch to proxy mode, app exit, or
+crash) causes the supervisor to stop the active tunnel and unwind routes and DNS.
+
+macOS has no switch. The app has no way to obtain the rights there; the terminal
+client run as root covers TUN mode on that system.
 
 ## Direct-first WSS fallback
 

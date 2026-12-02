@@ -77,6 +77,7 @@ func (s *Service) SetTunnelMode(mode string) error {
 		if err := s.engine.SetMode(connectcore.ModeProxy); err != nil {
 			return err
 		}
+		cleanupTUN(s)
 		s.saveTUNMode(false)
 		return nil
 	case tunnelModeTUN:
@@ -88,7 +89,16 @@ func (s *Service) SetTunnelMode(mode string) error {
 		return err
 	}
 	if processElevated() {
+		switch s.engine.State().Status {
+		case connectcore.StatusDisconnected, connectcore.StatusFailed:
+		default:
+			return errors.New("disconnect before changing the tunnel mode")
+		}
+		if err := prepareTUN(s); err != nil {
+			return err
+		}
 		if err := s.engine.SetMode(connectcore.ModeTUN); err != nil {
+			cleanupTUN(s)
 			return err
 		}
 		s.saveTUNMode(true)
@@ -158,7 +168,7 @@ func (s *Service) startsInTUN(store *clientstate.Store) bool {
 	if tun, stored := store.LoadDesktopTUNMode(); stored {
 		return tun
 	}
-	return s.tunUnavailable() == nil
+	return tunDefaultOnFirstLaunch && s.tunUnavailable() == nil
 }
 
 // restoreTunnelMode applies the starting mode at startup.
@@ -176,7 +186,9 @@ func (s *Service) restoreTunnelMode() {
 	}
 	if err := s.engine.SetMode(connectcore.ModeTUN); err != nil {
 		s.appendLog("TUN mode is off: " + err.Error())
+		return
 	}
+	attachTUNRuntime(s)
 }
 
 func (s *Service) saveTUNMode(tun bool) {

@@ -159,6 +159,10 @@ type Service struct {
 	splitMu        sync.Mutex
 	splitSignature string
 	lastConnect    *connectRequest
+
+	// tunMu guards the platform-specific elevated TUN supervisor handle.
+	tunMu    sync.Mutex
+	tunState interface{ Close() }
 }
 
 func New() *Service {
@@ -234,6 +238,7 @@ func (s *Service) Startup(ctx context.Context) {
 
 func (s *Service) Shutdown(ctx context.Context) {
 	s.engine.Stop()
+	cleanupTUN(s)
 	if s.stopEmit != nil {
 		close(s.stopEmit)
 	}
