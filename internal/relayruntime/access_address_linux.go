@@ -109,6 +109,13 @@ func parseIPv4RouteMessages(messages []syscall.NetlinkMessage) ([]IPv4Route, err
 		if message.Data[0] != syscall.AF_INET || message.Data[7] != syscall.RTN_UNICAST {
 			continue
 		}
+		// The dump also returns the kernel's cached per-destination entries
+		// (path MTU and redirect exceptions), which carry no preferred
+		// source of their own and are not routing-table entries: `ip route`
+		// lists them only under `cache`. Skip them.
+		if binary.NativeEndian.Uint32(message.Data[8:12])&syscall.RTM_F_CLONED != 0 {
+			continue
+		}
 		dstLen := int(message.Data[1])
 		route := IPv4Route{Table: uint32(message.Data[4])}
 		dst := netip.IPv4Unspecified()
