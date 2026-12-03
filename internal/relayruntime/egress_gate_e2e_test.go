@@ -134,3 +134,54 @@ func TestClientEgressKeepsTheGuardOnRealXray(t *testing.T) {
 		t.Fatal("lease client reached the management API by name")
 	}
 }
+
+// A lease client's new destinations draw on its bucket through real xray:
+// past the burst a new destination is refused while one already in use
+// still connects.
+func TestClientEgressBudgetsNewDestinationsOnRealXray(t *testing.T) {
+	xrayPath := requireXray(t)
+	shared := Credential{ID: "11111111-2222-4333-8444-555555555555", Email: "cred-20260917T140000Z"}
+	lease := Credential{ID: "44444444-2222-4333-8444-555555555555", Email: "lease-0123456789abcdef0123456789abcdef"}
+	var echoes [3]string
+	for i := range echoes {
+		echo, err := listenEchoAt(t, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("echo: %v", err)
+		}
+		echoes[i] = echo
+	}
+
+	relay := startE2ERelay(t, xrayPath, false, shared)
+	// The rate is as low as it goes, so no token returns during the test.
+	gate := &EgressGate{Limits: ClientLimits{NewDestRate: 1, NewDestBurst: 2}, allowGuarded: true, now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+	if err := gate.Start(context.Background()); err != nil {
+		t.Fatalf("start gate: %v", err)
+	}
+	defer gate.Close()
+	ctx := context.Background()
+	if err := relay.api.AddClientEgress(ctx, lease.Email, gate.Endpoint()); err != nil {
+		t.Fatalf("AddClientEgress: %v", err)
+	}
+	if err := relay.api.AddUser(ctx, lease); err != nil {
+		t.Fatalf("install lease: %v", err)
+	}
+
+	proxy := startE2EClient(t, xrayPath, relay, lease.ID)
+	for i, echo := range echoes[:2] {
+		if _, ok := holdThrough(t, proxy, echo); !ok {
+			t.Fatalf("new destination %d within the burst failed", i+1)
+		}
+	}
+	if _, ok := holdThrough(t, proxy, echoes[2]); ok {
+		t.Fatal("a third new destination passed a bucket of two")
+	}
+	if _, ok := holdThrough(t, proxy, echoes[0]); !ok {
+		t.Fatal("a destination already in use was refused")
+	}
+
+	// The shared credential is not gated.
+	sharedProxy := startE2EClient(t, xrayPath, relay, shared.ID)
+	if _, ok := holdThrough(t, sharedProxy, echoes[2]); !ok {
+		t.Fatal("the shared credential's connection failed")
+	}
+}

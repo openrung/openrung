@@ -108,7 +108,7 @@ if [ -n "${OPENRUNG_WSS_FRONTS:-}" ]; then set -- "$@" -wss-fronts "${OPENRUNG_W
 if [ -n "${OPENRUNG_MAX_SESSIONS:-}" ]; then set -- "$@" -max-sessions "${OPENRUNG_MAX_SESSIONS}"; fi
 if [ -n "${OPENRUNG_MAX_MBPS:-}" ]; then set -- "$@" -max-mbps "${OPENRUNG_MAX_MBPS}"; fi
 if [ -n "${OPENRUNG_CLIENT_MAX_TCP:-}" ]; then set -- "$@" -client-max-tcp "${OPENRUNG_CLIENT_MAX_TCP}"; fi
-if [ -n "${OPENRUNG_CLIENT_MAX_UDP_FLOWS:-}" ]; then set -- "$@" -client-max-udp-flows "${OPENRUNG_CLIENT_MAX_UDP_FLOWS}"; fi
+if [ -n "${OPENRUNG_CLIENT_NEW_DESTS:-}" ]; then set -- "$@" -client-new-dests "${OPENRUNG_CLIENT_NEW_DESTS}"; fi
 
 # The registration tokens (OPENRUNG_VOLUNTEER_TOKEN, OPENRUNG_FOUNDATION_TOKEN),
 # stable identity seed (OPENRUNG_IDENTITY_SEED), label (OPENRUNG_LABEL), and node

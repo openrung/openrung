@@ -196,8 +196,11 @@ func (a *XrayAPI) AddClientEgress(ctx context.Context, email string, gate Egress
 		return fmt.Errorf("xray api ado: %w", err)
 	}
 	defer cleanup()
-	// ado exits non-zero on a duplicate tag; that outbound is this one.
-	if out, err := a.run(ctx, "ado", "-s", a.Addr, path); err != nil && !strings.Contains(out, "existing tag found") {
+	// ado exits non-zero on a duplicate tag; that outbound is this one, left
+	// by an earlier attempt.
+	out, err := a.run(ctx, "ado", "-s", a.Addr, path)
+	retry := err != nil && strings.Contains(out, "existing tag found")
+	if err != nil && !retry {
 		return fmt.Errorf("xray api ado: %w", err)
 	}
 
@@ -218,11 +221,15 @@ func (a *XrayAPI) AddClientEgress(ctx context.Context, email string, gate Egress
 		return fmt.Errorf("xray api adrules: %w", err)
 	}
 	defer cleanupRule()
-	// xray does not deduplicate rule tags, so a retry first drops the copy an
-	// earlier attempt may have added. Without -append, adrules would replace
-	// every rule, the egress guard included.
-	if _, err := a.run(ctx, "rmrules", "-s", a.Addr, tag); err != nil {
-		return fmt.Errorf("xray api rmrules: %w", err)
+	// xray does not deduplicate rule tags, so a retry first drops the copy
+	// the earlier attempt may have added. A rule never outlives its outbound
+	// (RemoveClientEgress drops the rule first), so a fresh outbound means
+	// there is no rule to drop. Without -append, adrules would replace every
+	// rule, the egress guard included.
+	if retry {
+		if _, err := a.run(ctx, "rmrules", "-s", a.Addr, tag); err != nil {
+			return fmt.Errorf("xray api rmrules: %w", err)
+		}
 	}
 	if _, err := a.run(ctx, "adrules", "-s", a.Addr, "-append", rulePath); err != nil {
 		return fmt.Errorf("xray api adrules: %w", err)

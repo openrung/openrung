@@ -10,8 +10,8 @@ import (
 	"openrung/internal/relayruntime"
 )
 
-// clientLimits resolves ClientMaxTCP and ClientMaxUDPFlows: zero is the
-// default, negative is off.
+// clientLimits resolves ClientMaxTCP, ClientNewDestRate and
+// ClientNewDestBurst: zero is the default, negative is off.
 func (c Config) clientLimits() relayruntime.ClientLimits {
 	limit := func(n, def int) int {
 		switch {
@@ -23,10 +23,14 @@ func (c Config) clientLimits() relayruntime.ClientLimits {
 			return n
 		}
 	}
-	return relayruntime.ClientLimits{
+	limits := relayruntime.ClientLimits{
 		MaxTCP:      limit(c.ClientMaxTCP, relayruntime.DefaultClientMaxTCP),
-		MaxUDPFlows: limit(c.ClientMaxUDPFlows, relayruntime.DefaultClientMaxUDPFlows),
+		NewDestRate: limit(c.ClientNewDestRate, relayruntime.DefaultClientNewDestRate),
 	}
+	if limits.NewDestRate > 0 {
+		limits.NewDestBurst = limit(c.ClientNewDestBurst, relayruntime.DefaultClientNewDestBurst)
+	}
+	return limits
 }
 
 // limitedUsers sends every lease credential's traffic through the session's

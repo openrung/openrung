@@ -51,6 +51,24 @@ func (l *logRecorder) all() string {
 // control connection and the reply code.
 func socksDial(t *testing.T, gate EgressGateEndpoint, user, pass string, cmd byte, dest netip.AddrPort) (net.Conn, byte, netip.AddrPort) {
 	t.Helper()
+	return socksRequest(t, gate, user, pass, appendSocksAddr([]byte{socksVersion, cmd, 0}, dest))
+}
+
+// appendSocksName is appendSocksAddr for a domain destination.
+func appendSocksName(b []byte, name string, port uint16) []byte {
+	b = append(append(b, socksAtypDomain, byte(len(name))), name...)
+	return append(b, byte(port>>8), byte(port))
+}
+
+// socksConnectName asks the gate for a TCP connection to a named destination.
+func socksConnectName(t *testing.T, gate EgressGateEndpoint, user, name string, port uint16) (net.Conn, byte) {
+	t.Helper()
+	conn, code, _ := socksRequest(t, gate, user, gate.Secret, appendSocksName([]byte{socksVersion, socksCmdConnect, 0}, name, port))
+	return conn, code
+}
+
+func socksRequest(t *testing.T, gate EgressGateEndpoint, user, pass string, request []byte) (net.Conn, byte, netip.AddrPort) {
+	t.Helper()
 	conn, err := net.Dial("tcp", gate.Addr)
 	if err != nil {
 		t.Fatalf("dial gate: %v", err)
@@ -78,7 +96,7 @@ func socksDial(t *testing.T, gate EgressGateEndpoint, user, pass string, cmd byt
 	if status[1] != 0 {
 		return conn, 0xff, netip.AddrPort{}
 	}
-	if _, err := conn.Write(appendSocksAddr([]byte{socksVersion, cmd, 0}, dest)); err != nil {
+	if _, err := conn.Write(request); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
 	var head [3]byte
@@ -149,11 +167,17 @@ func echoOnce(t *testing.T, conn net.Conn, msg string) {
 }
 
 func TestClientLimitsString(t *testing.T) {
-	if got := (ClientLimits{MaxTCP: 128, MaxUDPFlows: 64}).String(); got != "128 TCP connections, 64 UDP flows" {
+	if got := (ClientLimits{MaxTCP: 128, NewDestRate: 2, NewDestBurst: 200}).String(); got != "128 TCP connections, 2/s (burst 200) new destinations" {
 		t.Errorf("String() = %q", got)
 	}
-	if got := (ClientLimits{MaxTCP: 5}).String(); got != "5 TCP connections, off UDP flows" {
+	if got := (ClientLimits{MaxTCP: 5}).String(); got != "5 TCP connections, off new destinations" {
 		t.Errorf("String() = %q", got)
+	}
+	if got := (ClientLimits{NewDestRate: 3}).String(); got != "off TCP connections, 3/s (burst 3) new destinations" {
+		t.Errorf("String() = %q", got)
+	}
+	if !(ClientLimits{NewDestRate: 1}).Enabled() {
+		t.Error("a new-destination limit alone reports disabled")
 	}
 	if (ClientLimits{}).Enabled() {
 		t.Error("zero limits report enabled")
@@ -231,6 +255,188 @@ func TestEgressGateRefusesGuardedDestinations(t *testing.T) {
 	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, echo); code != socksReplyNotAllowed {
 		t.Fatalf("loopback destination reply %d, want not allowed", code)
 	}
+	// A name is guarded by the addresses it resolves to.
+	if _, code := socksConnectName(t, ep, "lease-a", "localhost", echo.Port()); code != socksReplyNotAllowed {
+		t.Fatalf("localhost reply %d, want not allowed", code)
+	}
+}
+
+// testClock is a settable clock for the gate.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock { return &testClock{now: time.Unix(1_700_000_000, 0)} }
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// A new destination takes a token from the client's own bucket; one the
+// client already uses is free, the bucket refills over time, and a
+// destination left unused for DestMemory is new again.
+func TestEgressGateBudgetsNewDestinationsPerClient(t *testing.T) {
+	clock := newTestClock()
+	gate, logs := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 2}, clock.Now)
+	ep := gate.Endpoint()
+	a, b, c := startGateEchoServer(t), startGateEchoServer(t), startGateEchoServer(t)
+	connect := func(client string, dest netip.AddrPort) byte {
+		t.Helper()
+		conn, code, _ := socksDial(t, ep, client, ep.Secret, socksCmdConnect, dest)
+		if code == socksReplySucceeded {
+			echoOnce(t, conn, "ping")
+		}
+		conn.Close()
+		return code
+	}
+
+	if connect("lease-a", a) != socksReplySucceeded || connect("lease-a", b) != socksReplySucceeded {
+		t.Fatal("new destinations within the burst were refused")
+	}
+	if code := connect("lease-a", c); code != socksReplyNotAllowed {
+		t.Fatalf("a third new destination got reply %d from a bucket of two, want not allowed", code)
+	}
+	for range 5 {
+		if connect("lease-a", a) != socksReplySucceeded {
+			t.Fatal("a destination the client already uses was refused")
+		}
+	}
+	if connect("lease-b", c) != socksReplySucceeded {
+		t.Fatal("another client's new destination was refused")
+	}
+
+	clock.Advance(time.Second)
+	if connect("lease-a", c) != socksReplySucceeded {
+		t.Fatal("the bucket did not refill")
+	}
+	if code := connect("lease-a", startGateEchoServer(t)); code != socksReplyNotAllowed {
+		t.Fatalf("one second refilled more than one token: reply %d", code)
+	}
+
+	// After DestMemory the bucket is full again but a, b and c are new.
+	clock.Advance(DestMemory)
+	if connect("lease-a", a) != socksReplySucceeded || connect("lease-a", b) != socksReplySucceeded {
+		t.Fatal("destinations were refused from a full bucket")
+	}
+	if code := connect("lease-a", c); code != socksReplyNotAllowed {
+		t.Fatalf("a destination unused for DestMemory was still free: reply %d", code)
+	}
+
+	got := logs.all()
+	if !strings.Contains(got, "client lease-a reached its limit of 1/s (burst 2) new destinations") {
+		t.Fatalf("refusal not logged: %q", got)
+	}
+	if strings.Count(got, "lease-a reached") != 2 {
+		t.Fatalf("want one refusal line per client and minute, got %q", got)
+	}
+	for _, dest := range []netip.AddrPort{a, b, c} {
+		if strings.Contains(got, fmt.Sprint(dest.Port())) {
+			t.Fatalf("refusal log names a destination: %q", got)
+		}
+	}
+}
+
+// An open connection keeps its destination in use, however long it lasts.
+func TestEgressGateKeepsAnOpenDestinationInUse(t *testing.T) {
+	clock := newTestClock()
+	gate, _ := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 1}, clock.Now)
+	ep := gate.Endpoint()
+	a := startGateEchoServer(t)
+	held, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, a)
+	if code != socksReplySucceeded {
+		t.Fatalf("connect reply %d", code)
+	}
+	echoOnce(t, held, "held")
+	clock.Advance(2 * DestMemory)
+	held.Close()
+	// The close marks a as used; wait for the gate to see it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		gate.mu.Lock()
+		last := gate.clients["lease-a"].dests[a]
+		tcp := gate.clients["lease-a"].tcp
+		gate.mu.Unlock()
+		if tcp == 0 && last.Equal(clock.Now()) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closing the connection did not mark its destination used")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The bucket refilled meanwhile; spend it, then a must still be free.
+	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, startGateEchoServer(t)); code != socksReplySucceeded {
+		t.Fatalf("new destination reply %d", code)
+	}
+	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, a); code != socksReplySucceeded {
+		t.Fatalf("reconnect to a destination just in use got reply %d", code)
+	}
+}
+
+// The sweep forgets a client once it holds nothing and its bucket is full.
+func TestEgressGateForgetsIdleClients(t *testing.T) {
+	clock := newTestClock()
+	gate, _ := startTestGate(t, ClientLimits{MaxTCP: 4, NewDestRate: 1, NewDestBurst: 2}, clock.Now)
+	ep := gate.Endpoint()
+	conn, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, startGateEchoServer(t))
+	if code != socksReplySucceeded {
+		t.Fatalf("connect reply %d", code)
+	}
+	known := func() bool {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		return gate.clients["lease-a"] != nil
+	}
+	clock.Advance(2 * DestMemory)
+	gate.sweep()
+	if !known() {
+		t.Fatal("a client with an open connection was forgotten")
+	}
+	conn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for known() {
+		if time.Now().After(deadline) {
+			t.Fatal("an idle client was never forgotten")
+		}
+		time.Sleep(10 * time.Millisecond)
+		clock.Advance(2 * DestMemory)
+		gate.sweep()
+	}
+}
+
+// A name is dialled across its addresses, so one that does not answer on the
+// first family still connects.
+func TestEgressGateDialsNamesAcrossFamilies(t *testing.T) {
+	gate, _ := startTestGate(t, ClientLimits{MaxTCP: 4}, nil)
+	echo := startGateEchoServer(t) // IPv4 loopback only
+	conn, code := socksConnectName(t, gate.Endpoint(), "lease-a", "localhost", echo.Port())
+	if code != socksReplySucceeded {
+		t.Fatalf("connect to localhost reply %d", code)
+	}
+	echoOnce(t, conn, "named")
+}
+
+func TestEgressGateReportsUnreachableDestinations(t *testing.T) {
+	gate, _ := startTestGate(t, ClientLimits{MaxTCP: 4}, nil)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closed := ln.Addr().(*net.TCPAddr).AddrPort()
+	ln.Close()
+	ep := gate.Endpoint()
+	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, closed); code != socksReplyHostUnreachable {
+		t.Fatalf("closed port reply %d, want host unreachable", code)
+	}
 }
 
 type udpAssociation struct {
@@ -280,53 +486,105 @@ func (a *udpAssociation) roundTrip(t *testing.T, dest netip.AddrPort, payload st
 	}
 }
 
-// A client may talk to MaxUDPFlows destinations at once; a new one waits for
-// an existing flow to go idle.
-func TestEgressGateCapsUDPFlowsPerClient(t *testing.T) {
-	var mu sync.Mutex
-	clock := time.Unix(1_700_000_000, 0)
-	now := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return clock
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		clock = clock.Add(d)
-		mu.Unlock()
-	}
-	gate, logs := startTestGate(t, ClientLimits{MaxUDPFlows: 2}, now)
+// UDP destinations draw on the same bucket as TCP ones.
+func TestEgressGateBudgetsUDPDestinations(t *testing.T) {
+	clock := newTestClock()
+	gate, logs := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 2}, clock.Now)
 	a, b, c := startUDPEcho(t), startUDPEcho(t), startUDPEcho(t)
 
 	assoc := openAssociation(t, gate, "lease-a")
 	if !assoc.roundTrip(t, a, "a") || !assoc.roundTrip(t, b, "b") {
-		t.Fatal("flows under the cap did not pass")
+		t.Fatal("destinations within the burst did not pass")
 	}
 	if assoc.roundTrip(t, c, "c") {
-		t.Fatal("a third flow passed a cap of two")
+		t.Fatal("a third new destination passed a bucket of two")
 	}
 	if !assoc.roundTrip(t, a, "a again") {
-		t.Fatal("an existing flow was refused at the cap")
+		t.Fatal("a destination already in use was refused")
+	}
+	ep := gate.Endpoint()
+	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, startGateEchoServer(t)); code != socksReplyNotAllowed {
+		t.Fatalf("a TCP destination got reply %d with the bucket spent on UDP", code)
 	}
 
-	// Another client's flows are its own.
+	// Another client's bucket is its own.
 	other := openAssociation(t, gate, "lease-b")
 	if !other.roundTrip(t, c, "c") {
-		t.Fatal("another client's flow was refused")
+		t.Fatal("another client's destination was refused")
 	}
 
-	advance(UDPFlowIdle)
+	clock.Advance(time.Second)
 	if !assoc.roundTrip(t, c, "c later") {
-		t.Fatal("idle flows did not free the cap")
+		t.Fatal("the bucket did not refill")
 	}
-	if !strings.Contains(logs.all(), "client lease-a reached its limit of 2 UDP flows") {
+	// A second association of the same client shares its destinations.
+	second := openAssociation(t, gate, "lease-a")
+	if !second.roundTrip(t, a, "a from another association") {
+		t.Fatal("a destination the client uses was refused on a new association")
+	}
+	if !strings.Contains(logs.all(), "client lease-a reached its limit of 1/s (burst 2) new destinations") {
 		t.Fatalf("refusal not logged: %q", logs.all())
+	}
+}
+
+// With the budget off UDP passes unbounded.
+func TestEgressGateUDPWithoutBudget(t *testing.T) {
+	gate, _ := startTestGate(t, ClientLimits{MaxTCP: 1}, nil)
+	assoc := openAssociation(t, gate, "lease-a")
+	for i := range 5 {
+		if !assoc.roundTrip(t, startUDPEcho(t), fmt.Sprint(i)) {
+			t.Fatalf("destination %d did not pass with the budget off", i)
+		}
+	}
+}
+
+// A named UDP destination is resolved by the gate and keeps one address.
+func TestEgressGateResolvesUDPNames(t *testing.T) {
+	gate, _ := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 4}, nil)
+	echo := startUDPEcho(t)
+	// localhost may resolve to ::1 first; answer there too.
+	if six, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: int(echo.Port())}); err == nil {
+		defer six.Close()
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, from, err := six.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					return
+				}
+				_, _ = six.WriteToUDPAddrPort(buf[:n], from)
+			}
+		}()
+	}
+	assoc := openAssociation(t, gate, "lease-a")
+	var first netip.AddrPort
+	for i := range 3 {
+		payload := fmt.Sprint("named ", i)
+		packet := append(appendSocksName([]byte{0, 0, 0}, "localhost", echo.Port()), payload...)
+		if _, err := assoc.conn.WriteToUDPAddrPort(packet, assoc.relay); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		_ = assoc.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, _, err := assoc.conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("no reply through a named destination: %v", err)
+		}
+		from, got, err := parseSocksUDP(buf[:n])
+		if err != nil || string(got) != payload || from.port != echo.Port() || !from.addr.IsLoopback() {
+			t.Fatalf("reply %q from %v (%v)", got, from, err)
+		}
+		if at := netip.AddrPortFrom(from.addr, from.port); i == 0 {
+			first = at
+		} else if at != first {
+			t.Fatalf("the flow moved from %v to %v", first, at)
+		}
 	}
 }
 
 // Datagrams from a destination the association never sent to are dropped.
 func TestEgressGateDropsUnsolicitedUDP(t *testing.T) {
-	gate, _ := startTestGate(t, ClientLimits{MaxUDPFlows: 4}, nil)
+	gate, _ := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 4}, nil)
 	// The server answers from a second socket the client never addressed.
 	in, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -386,8 +644,12 @@ for arg in "$@"; do
     *.json) cat "$arg" >> %q; echo >> %q ;;
   esac
 done
+if [ "$2" = ado ] && [ -e %q ]; then
+  echo "existing tag found: x"
+  exit 1
+fi
 echo ok
-`, calls, fragments, fragments)
+`, calls, fragments, fragments, filepath.Join(dir, "duplicate"))
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatalf("write fake xray: %v", err)
 	}
@@ -416,22 +678,38 @@ func TestXrayAPIClientEgressCalls(t *testing.T) {
 	}
 
 	got := readLines(t, calls)
-	want := []string{
+	checkCalls := func(got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("calls = %q, want %q", got, want)
+		}
+		for i := range want {
+			prefix, isFragment := strings.CutSuffix(want[i], "*.json")
+			if isFragment && (!strings.HasPrefix(got[i], prefix) || !strings.HasSuffix(got[i], ".json")) || !isFragment && got[i] != want[i] {
+				t.Errorf("call %d = %q, want %q", i, got[i], want[i])
+			}
+		}
+	}
+	checkCalls(got, []string{
 		"api ado -s 127.0.0.1:10085 *.json",
-		"api rmrules -s 127.0.0.1:10085 egress-lease-abc",
 		"api adrules -s 127.0.0.1:10085 -append *.json",
 		"api rmrules -s 127.0.0.1:10085 egress-lease-abc",
 		"api rmo -s 127.0.0.1:10085 egress-lease-abc",
+	})
+
+	// An outbound left by an earlier attempt may have its rule too, so a
+	// retry drops that rule before appending it again.
+	if err := os.WriteFile(filepath.Join(dir, "duplicate"), nil, 0o600); err != nil {
+		t.Fatalf("mark duplicate: %v", err)
 	}
-	if len(got) != len(want) {
-		t.Fatalf("calls = %q, want %q", got, want)
+	if err := api.AddClientEgress(context.Background(), "lease-abc", gate); err != nil {
+		t.Fatalf("AddClientEgress retry: %v", err)
 	}
-	for i := range want {
-		prefix, isFragment := strings.CutSuffix(want[i], "*.json")
-		if isFragment && (!strings.HasPrefix(got[i], prefix) || !strings.HasSuffix(got[i], ".json")) || !isFragment && got[i] != want[i] {
-			t.Errorf("call %d = %q, want %q", i, got[i], want[i])
-		}
-	}
+	checkCalls(readLines(t, calls)[len(got):], []string{
+		"api ado -s 127.0.0.1:10085 *.json",
+		"api rmrules -s 127.0.0.1:10085 egress-lease-abc",
+		"api adrules -s 127.0.0.1:10085 -append *.json",
+	})
 	if matches, _ := filepath.Glob(filepath.Join(dir, "openrung-xray-*.json")); len(matches) != 0 {
 		t.Errorf("fragments left behind: %v", matches)
 	}
@@ -458,7 +736,7 @@ func TestXrayAPIClientEgressCalls(t *testing.T) {
 			} `json:"rules"`
 		} `json:"routing"`
 	}
-	frags := readLines(t, fragments)
+	frags := readLines(t, fragments)[:2]
 	if len(frags) != 2 {
 		t.Fatalf("fragments = %q", frags)
 	}

@@ -43,7 +43,7 @@ var relayEnvironmentVariables = []string{
 	"OPENRUNG_ACCESS_LEASES",
 	"OPENRUNG_ACCESS_HOST",
 	"OPENRUNG_CLIENT_MAX_TCP",
-	"OPENRUNG_CLIENT_MAX_UDP_FLOWS",
+	"OPENRUNG_CLIENT_NEW_DESTS",
 }
 
 // parseFlags runs the real registration and parsing path, so what these tests
@@ -114,7 +114,7 @@ func TestFlagSurfaceAndDefaultsAreStable(t *testing.T) {
 		"credential-epoch":     "",
 		"access-leases":        "true",
 		"client-max-tcp":       "128",
-		"client-max-udp-flows": "64",
+		"client-new-dests":     "2/200",
 	}
 
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
@@ -314,7 +314,10 @@ func TestMalformedFlagValuesAreRejected(t *testing.T) {
 		"zero public port":         {"-public-port", "0"},
 		"out-of-range public port": {"-public-port", "70000"},
 		"zero client tcp cap":      {"-client-max-tcp", "0"},
-		"negative udp flow cap":    {"-client-max-udp-flows", "-3"},
+		"new dests without burst":  {"-client-new-dests", "2"},
+		"zero new dest rate":       {"-client-new-dests", "0/200"},
+		"negative new dest burst":  {"-client-new-dests", "2/-3"},
+		"non-numeric new dests":    {"-client-new-dests", "fast"},
 		"non-numeric client cap":   {"-client-max-tcp", "lots"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -875,28 +878,29 @@ func TestAccessHostFlagMapsOntoEngineConfig(t *testing.T) {
 	}
 }
 
-// Per-client caps default on, take a count or "off", and read their env vars
-// like every other env-backed default.
+// Per-client limits default on, take a count (RATE/BURST for new
+// destinations) or "off", and read their env vars like every other env-backed
+// default.
 func TestClientLimitFlagsMapOntoEngineConfig(t *testing.T) {
 	cfg, err := parseFlags(t, "-mode", "direct").engineConfig()
 	if err != nil {
 		t.Fatalf("engineConfig: %v", err)
 	}
-	if cfg.ClientMaxTCP != relayruntime.DefaultClientMaxTCP || cfg.ClientMaxUDPFlows != relayruntime.DefaultClientMaxUDPFlows {
-		t.Fatalf("default caps = %d TCP, %d UDP; want %d, %d", cfg.ClientMaxTCP, cfg.ClientMaxUDPFlows, relayruntime.DefaultClientMaxTCP, relayruntime.DefaultClientMaxUDPFlows)
+	if cfg.ClientMaxTCP != relayruntime.DefaultClientMaxTCP || cfg.ClientNewDestRate != relayruntime.DefaultClientNewDestRate || cfg.ClientNewDestBurst != relayruntime.DefaultClientNewDestBurst {
+		t.Fatalf("default limits = %d TCP, %d/%d new destinations; want %d, %d/%d", cfg.ClientMaxTCP, cfg.ClientNewDestRate, cfg.ClientNewDestBurst, relayruntime.DefaultClientMaxTCP, relayruntime.DefaultClientNewDestRate, relayruntime.DefaultClientNewDestBurst)
 	}
-	cfg, err = parseFlags(t, "-mode", "direct", "-client-max-tcp", "20", "-client-max-udp-flows", "off").engineConfig()
+	cfg, err = parseFlags(t, "-mode", "direct", "-client-max-tcp", "20", "-client-new-dests", "off").engineConfig()
 	if err != nil {
 		t.Fatalf("engineConfig: %v", err)
 	}
-	if cfg.ClientMaxTCP != 20 || cfg.ClientMaxUDPFlows >= 0 {
-		t.Fatalf("caps = %d TCP, %d UDP; want 20 and off", cfg.ClientMaxTCP, cfg.ClientMaxUDPFlows)
+	if cfg.ClientMaxTCP != 20 || cfg.ClientNewDestRate >= 0 {
+		t.Fatalf("limits = %d TCP, new-destination rate %d; want 20 and off", cfg.ClientMaxTCP, cfg.ClientNewDestRate)
 	}
 	for _, name := range relayEnvironmentVariables {
 		t.Setenv(name, "")
 	}
 	t.Setenv("OPENRUNG_CLIENT_MAX_TCP", "off")
-	t.Setenv("OPENRUNG_CLIENT_MAX_UDP_FLOWS", "12")
+	t.Setenv("OPENRUNG_CLIENT_NEW_DESTS", " 5/60 ")
 	flags := &cliFlags{}
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -908,7 +912,7 @@ func TestClientLimitFlagsMapOntoEngineConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("engineConfig: %v", err)
 	}
-	if cfg.ClientMaxTCP >= 0 || cfg.ClientMaxUDPFlows != 12 {
-		t.Fatalf("env caps = %d TCP, %d UDP; want off and 12", cfg.ClientMaxTCP, cfg.ClientMaxUDPFlows)
+	if cfg.ClientMaxTCP >= 0 || cfg.ClientNewDestRate != 5 || cfg.ClientNewDestBurst != 60 {
+		t.Fatalf("env limits = %d TCP, %d/%d new destinations; want off and 5/60", cfg.ClientMaxTCP, cfg.ClientNewDestRate, cfg.ClientNewDestBurst)
 	}
 }

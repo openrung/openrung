@@ -220,16 +220,20 @@ type Config struct {
 	// rotation's managed xray, so a static session (rotation off, or an xray
 	// this relay does not run) never declares them. Tunnel mode is untouched.
 	DisableAccessLeases bool
-	// ClientMaxTCP and ClientMaxUDPFlows cap, per access-lease client, the TCP
-	// connections and UDP flows (destinations with traffic in the last
-	// relayruntime.UDPFlowIdle) it may hold through the relay at once. Each
+	// ClientMaxTCP caps the TCP connections one access-lease client may hold
+	// through the relay at once. ClientNewDestRate and ClientNewDestBurst
+	// bound how fast it may reach destinations it has not used within
+	// relayruntime.DestMemory, TCP and UDP alike: a token bucket of
+	// ClientNewDestBurst refilled at ClientNewDestRate a second. Each
 	// lease's traffic then leaves through the relay's loopback egress gate,
 	// which counts and dials for it.
-	// Zero means the default (relayruntime.DefaultClientMaxTCP and
-	// DefaultClientMaxUDPFlows); a negative value turns that cap off, and
-	// with both off no gate runs.
-	ClientMaxTCP      int
-	ClientMaxUDPFlows int
+	// Zero means the default (relayruntime.DefaultClientMaxTCP,
+	// DefaultClientNewDestRate and DefaultClientNewDestBurst); a negative
+	// ClientMaxTCP or ClientNewDestRate turns that limit off, and with both
+	// off no gate runs.
+	ClientMaxTCP       int
+	ClientNewDestRate  int
+	ClientNewDestBurst int
 	// ConfigDir is where the generated xray config (which contains the Reality
 	// private key) is written, 0600. Defaults to os.TempDir().
 	ConfigDir string

@@ -15,18 +15,25 @@ import (
 )
 
 func TestClientLimitsDefaultsAndOff(t *testing.T) {
+	defaults := relayruntime.ClientLimits{
+		MaxTCP:       relayruntime.DefaultClientMaxTCP,
+		NewDestRate:  relayruntime.DefaultClientNewDestRate,
+		NewDestBurst: relayruntime.DefaultClientNewDestBurst,
+	}
 	for _, tc := range []struct {
-		tcp, udp         int
-		wantTCP, wantUDP int
+		tcp, rate, burst int
+		want             relayruntime.ClientLimits
 	}{
-		{0, 0, relayruntime.DefaultClientMaxTCP, relayruntime.DefaultClientMaxUDPFlows},
-		{20, 10, 20, 10},
-		{-1, -1, 0, 0},
-		{-1, 0, 0, relayruntime.DefaultClientMaxUDPFlows},
+		{0, 0, 0, defaults},
+		{20, 5, 50, relayruntime.ClientLimits{MaxTCP: 20, NewDestRate: 5, NewDestBurst: 50}},
+		{20, 5, 0, relayruntime.ClientLimits{MaxTCP: 20, NewDestRate: 5, NewDestBurst: defaults.NewDestBurst}},
+		{-1, -1, 0, relayruntime.ClientLimits{}},
+		{-1, -1, 50, relayruntime.ClientLimits{}},
+		{-1, 0, 0, relayruntime.ClientLimits{NewDestRate: defaults.NewDestRate, NewDestBurst: defaults.NewDestBurst}},
 	} {
-		got := Config{ClientMaxTCP: tc.tcp, ClientMaxUDPFlows: tc.udp}.clientLimits()
-		if got.MaxTCP != tc.wantTCP || got.MaxUDPFlows != tc.wantUDP {
-			t.Errorf("Config{%d, %d}.clientLimits() = %+v, want %d, %d", tc.tcp, tc.udp, got, tc.wantTCP, tc.wantUDP)
+		got := Config{ClientMaxTCP: tc.tcp, ClientNewDestRate: tc.rate, ClientNewDestBurst: tc.burst}.clientLimits()
+		if got != tc.want {
+			t.Errorf("Config{%d, %d, %d}.clientLimits() = %+v, want %+v", tc.tcp, tc.rate, tc.burst, got, tc.want)
 		}
 	}
 }
@@ -135,13 +142,13 @@ func TestDirectSessionGatesLeaseEgress(t *testing.T) {
 	}
 }
 
-// With both caps off there is no gate and no per-client egress.
+// With both limits off there is no gate and no per-client egress.
 func TestDirectSessionWithoutLimitsLeavesEgressAlone(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
 	broker := &fakeBroker{leaseCapable: true}
 	users := &egressUsers{recordingUsers: newRecordingUsers()}
-	eng, _ := startSessionWithUsers(t, broker, Config{ClientMaxTCP: -1, ClientMaxUDPFlows: -1}, users)
+	eng, _ := startSessionWithUsers(t, broker, Config{ClientMaxTCP: -1, ClientNewDestRate: -1}, users)
 	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 	revision := broker.setLeases(leaseEntry("ffff", "11111111-2222-4333-8444-555555555556", time.Hour))
 	eventually(t, 3*time.Second, "installed", func() bool {

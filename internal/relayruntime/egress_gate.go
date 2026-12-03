@@ -15,6 +15,8 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -25,38 +27,60 @@ import (
 // holds its own credential (an access lease) is identifiable inside xray,
 // though: the engine routes each lease's traffic to a SOCKS5 outbound that
 // presents the lease label to the EgressGate below, a loopback SOCKS5 server
-// in the relay process that counts what each label holds open and dials on
-// its behalf.
+// in the relay process that counts what each label holds open and how fast it
+// reaches new destinations, and dials on its behalf.
 
-// ClientLimits caps what one client may hold open through the relay at once.
-// A zero field means no cap.
+// ClientLimits bounds what one client may do through the relay.
 type ClientLimits struct {
 	// MaxTCP is the most TCP connections one client may have open at once.
+	// Zero means no cap.
 	MaxTCP int
-	// MaxUDPFlows is the most UDP flows one client may have at once. A flow
-	// is a destination address and port with traffic in either direction
-	// within the last UDPFlowIdle.
-	MaxUDPFlows int
+	// NewDestRate and NewDestBurst bound how fast one client may reach new
+	// destinations, TCP and UDP alike: a destination (address and port) the
+	// client has not used within DestMemory takes one token from a bucket
+	// that holds NewDestBurst and refills at NewDestRate a second. A
+	// destination the client already uses costs nothing. A zero rate means
+	// no bound; a zero burst holds one second's refill.
+	NewDestRate  int
+	NewDestBurst int
 }
 
 const (
-	DefaultClientMaxTCP      = 128
-	DefaultClientMaxUDPFlows = 64
-	// UDPFlowIdle is how long a UDP flow counts after its last packet.
+	DefaultClientMaxTCP       = 128
+	DefaultClientNewDestRate  = 2
+	DefaultClientNewDestBurst = 200
+	// DestMemory is how long after its last use a destination still counts
+	// as one the client already uses.
+	DestMemory = 10 * time.Minute
+	// UDPFlowIdle is how long after an association last sent to a destination
+	// it still accepts that destination's replies.
 	UDPFlowIdle = 60 * time.Second
 )
 
-// Enabled reports whether any cap is set.
-func (l ClientLimits) Enabled() bool { return l.MaxTCP > 0 || l.MaxUDPFlows > 0 }
+// Enabled reports whether any limit is set.
+func (l ClientLimits) Enabled() bool { return l.MaxTCP > 0 || l.NewDestRate > 0 }
+
+// burst is the bucket size: NewDestBurst, or one second's refill.
+func (l ClientLimits) burst() int {
+	if l.NewDestBurst > 0 {
+		return l.NewDestBurst
+	}
+	return l.NewDestRate
+}
+
+func (l ClientLimits) newDests() string {
+	if l.NewDestRate <= 0 {
+		return "off"
+	}
+	return fmt.Sprintf("%d/s (burst %d)", l.NewDestRate, l.burst())
+}
 
 func (l ClientLimits) String() string {
-	format := func(n int) string {
-		if n <= 0 {
-			return "off"
-		}
-		return strconv.Itoa(n)
+	tcp := "off"
+	if l.MaxTCP > 0 {
+		tcp = strconv.Itoa(l.MaxTCP)
 	}
-	return fmt.Sprintf("%s TCP connections, %s UDP flows", format(l.MaxTCP), format(l.MaxUDPFlows))
+	return fmt.Sprintf("%s TCP connections, %s new destinations", tcp, l.newDests())
 }
 
 // EgressGateEndpoint is how xray reaches the gate: its loopback address and
@@ -71,6 +95,10 @@ const (
 	gateDialTimeout      = 10 * time.Second
 	gateUDPBufferSize    = 64 * 1024
 	gateRefusalLogEvery  = time.Minute
+	gateSweepEvery       = time.Minute
+	// One association tracks at most this many destinations and names.
+	gateAssociationFlows = 4096
+	gateAssociationNames = 256
 )
 
 // SOCKS5 (RFC 1928, RFC 1929) constants the gate speaks.
@@ -94,8 +122,8 @@ const (
 // EgressGate is the loopback SOCKS5 server that enforces ClientLimits. The
 // SOCKS username is the client label; the password is the gate's secret, so
 // nothing else on the host can borrow it. It refuses the destinations xray's
-// egress guard refuses, after its own name resolution, because xray's
-// per-client routing rule matches before xray resolves a domain.
+// egress guard refuses, checking each address as it is dialled, because
+// xray's per-client routing rule matches before xray resolves a domain.
 type EgressGate struct {
 	Limits ClientLimits
 	// Logf receives limit refusals (client label and which cap, never a
@@ -120,7 +148,11 @@ type EgressGate struct {
 type clientUsage struct {
 	tcp    int
 	assocs int
-	flows  map[netip.AddrPort]time.Time
+	// tokens is the new-destination bucket as of filled; dests holds when
+	// the client last used each destination it has paid for.
+	tokens float64
+	filled time.Time
+	dests  map[netip.AddrPort]time.Time
 	logged map[string]time.Time
 }
 
@@ -166,7 +198,7 @@ func (g *EgressGate) Start(ctx context.Context) error {
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
-		ticker := time.NewTicker(UDPFlowIdle)
+		ticker := time.NewTicker(gateSweepEvery)
 		defer ticker.Stop()
 		for {
 			select {
@@ -371,8 +403,8 @@ func writeSocksReply(w io.Writer, code byte, bound netip.AddrPort) error {
 	return err
 }
 
-// resolve returns the destination's permitted addresses, guarded ones
-// removed.
+// resolve returns a UDP destination's permitted addresses, guarded ones
+// removed, in the resolver's order of preference.
 func (g *EgressGate) resolve(ctx context.Context, dest socksDest) []netip.Addr {
 	addrs := []netip.Addr{dest.addr}
 	if dest.domain != "" {
@@ -386,12 +418,20 @@ func (g *EgressGate) resolve(ctx context.Context, dest socksDest) []netip.Addr {
 	}
 	permitted := addrs[:0]
 	for _, addr := range addrs {
-		addr = addr.Unmap()
+		addr = addr.Unmap().WithZone("")
 		if g.allowGuarded || !egressGuarded(addr) {
 			permitted = append(permitted, addr)
 		}
 	}
 	return permitted
+}
+
+var errGateRefused = errors.New("destination refused")
+
+// plainAddrPort returns addr as the gate keys destinations: an IPv4-mapped
+// address as IPv4, and no zone.
+func plainAddrPort(addr netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(addr.Addr().Unmap().WithZone(""), addr.Port())
 }
 
 func (g *EgressGate) connect(conn net.Conn, client string, dest socksDest) {
@@ -401,23 +441,46 @@ func (g *EgressGate) connect(conn net.Conn, client string, dest socksDest) {
 	}
 	defer g.releaseTCP(client)
 
-	addrs := g.resolve(g.ctx, dest)
-	if len(addrs) == 0 {
-		_ = writeSocksReply(conn, socksReplyNotAllowed, netip.AddrPort{})
-		return
-	}
-	var target net.Conn
-	var err error
-	for _, addr := range addrs {
-		dialer := net.Dialer{Timeout: gateDialTimeout}
-		target, err = dialer.DialContext(g.ctx, "tcp", netip.AddrPortFrom(addr, dest.port).String())
-		if err == nil {
-			break
+	host := dest.domain
+	if host == "" {
+		if !dest.addr.IsValid() {
+			_ = writeSocksReply(conn, socksReplyNotAllowed, netip.AddrPort{})
+			return
 		}
+		host = dest.addr.String()
 	}
+	// The dialer resolves a name and races its addresses across families
+	// within one timeout. Control runs for every address it is about to
+	// connect to, so the guard and the new-destination budget apply to
+	// exactly what is dialled.
+	var refused atomic.Bool
+	dialer := net.Dialer{
+		Timeout: gateDialTimeout,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			target, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return err
+			}
+			target = plainAddrPort(target)
+			if (!g.allowGuarded && egressGuarded(target.Addr())) || !g.admitDest(client, target) {
+				refused.Store(true)
+				return errGateRefused
+			}
+			return nil
+		},
+	}
+	target, err := dialer.DialContext(g.ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(dest.port))))
 	if err != nil {
-		_ = writeSocksReply(conn, socksReplyHostUnreachable, netip.AddrPort{})
+		code := byte(socksReplyHostUnreachable)
+		if refused.Load() {
+			code = socksReplyNotAllowed
+		}
+		_ = writeSocksReply(conn, code, netip.AddrPort{})
 		return
+	}
+	// A destination stays in use for as long as its connection is open.
+	if remote, ok := target.RemoteAddr().(*net.TCPAddr); ok {
+		defer g.touchDest(client, plainAddrPort(remote.AddrPort()))
 	}
 	defer target.Close()
 	if err := writeSocksReply(conn, socksReplySucceeded, netip.AddrPort{}); err != nil {
@@ -469,7 +532,6 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 	defer func() {
 		g.mu.Lock()
 		g.usage(client).assocs--
-		g.pruneLocked(client, g.now())
 		g.mu.Unlock()
 	}()
 
@@ -487,10 +549,11 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 
 	var mu sync.Mutex
 	var peer netip.AddrPort // xray's end, learned from the first datagram
-	// sent holds when this association last sent to each destination; only
-	// those destinations' replies come back, and only within UDPFlowIdle.
-	sent := map[netip.AddrPort]time.Time{}
-	resolved := map[string][]netip.Addr{}
+	// flows holds when this association last sent to each destination, and
+	// when the gate last admitted it. Only those destinations' replies come
+	// back, and only within UDPFlowIdle of the last send.
+	type flow struct{ sent, admitted time.Time }
+	flows := map[netip.AddrPort]flow{}
 
 	go func() {
 		buf := make([]byte, gateUDPBufferSize)
@@ -499,19 +562,60 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 			if err != nil {
 				return
 			}
-			from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+			from = plainAddrPort(from)
 			mu.Lock()
-			to, last := peer, sent[from]
+			to, last := peer, flows[from].sent
 			mu.Unlock()
 			if !to.IsValid() || g.now().Sub(last) >= UDPFlowIdle {
 				continue
 			}
-			g.touchFlow(client, from)
 			packet := appendSocksAddr([]byte{0, 0, 0}, from)
 			packet = append(packet, buf[:n]...)
 			_, _ = local.WriteToUDPAddrPort(packet, to)
 		}
 	}()
+
+	// send relays payload to target if the client may reach it; the error is
+	// the egress socket's. An active flow asks the gate again only once per
+	// UDPFlowIdle, which keeps the destination in use without taking the
+	// gate's lock for every datagram.
+	send := func(target netip.AddrPort, payload []byte) error {
+		now := g.now()
+		mu.Lock()
+		f, known := flows[target]
+		if !known && len(flows) >= gateAssociationFlows {
+			for dest, old := range flows {
+				if now.Sub(old.sent) >= UDPFlowIdle {
+					delete(flows, dest)
+				}
+			}
+			if len(flows) >= gateAssociationFlows {
+				mu.Unlock()
+				return nil
+			}
+		}
+		mu.Unlock()
+		if !known || now.Sub(f.admitted) >= UDPFlowIdle {
+			if !g.admitDest(client, target) {
+				return nil
+			}
+			f.admitted = now
+		}
+		f.sent = now
+		mu.Lock()
+		flows[target] = f
+		mu.Unlock()
+		_, err := egress.WriteToUDPAddrPort(payload, target)
+		return err
+	}
+
+	// names holds each domain's addresses while its flow is active, so a
+	// flow keeps its address and an idle name is resolved afresh.
+	type resolution struct {
+		addrs []netip.Addr
+		used  time.Time
+	}
+	names := map[string]*resolution{}
 
 	buf := make([]byte, gateUDPBufferSize)
 	for {
@@ -532,36 +636,33 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 		if err != nil {
 			continue
 		}
-		addr := dest.addr
-		if dest.domain != "" {
-			addrs, cached := resolved[dest.domain]
-			if !cached {
-				addrs = g.resolve(g.ctx, dest)
-				resolved[dest.domain] = addrs
+		if dest.domain == "" {
+			target := plainAddrPort(netip.AddrPortFrom(dest.addr, dest.port))
+			if g.allowGuarded || !egressGuarded(target.Addr()) {
+				_ = send(target, payload)
 			}
-			if len(addrs) == 0 {
-				continue
-			}
-			addr = addrs[0]
-		} else if !g.allowGuarded && egressGuarded(addr) {
-			continue
-		}
-		target := netip.AddrPortFrom(addr, dest.port)
-		if !g.admitFlow(client, target) {
 			continue
 		}
 		now := g.now()
-		mu.Lock()
-		if len(sent) >= 1024 {
-			for dest, last := range sent {
-				if now.Sub(last) >= UDPFlowIdle {
-					delete(sent, dest)
-				}
+		name := names[dest.domain]
+		if name == nil || now.Sub(name.used) >= UDPFlowIdle {
+			if name == nil && len(names) >= gateAssociationNames {
+				clear(names)
 			}
+			name = &resolution{addrs: g.resolve(g.ctx, dest)}
+			names[dest.domain] = name
 		}
-		sent[target] = now
-		mu.Unlock()
-		_, _ = egress.WriteToUDPAddrPort(payload, target)
+		name.used = now
+		// The resolver lists the address it prefers first, and that one
+		// carries the flow. One the host has no route to gives way to the
+		// next.
+		for len(name.addrs) > 0 {
+			err := send(netip.AddrPortFrom(name.addrs[0], dest.port), payload)
+			if !errors.Is(err, syscall.ENETUNREACH) && !errors.Is(err, syscall.EHOSTUNREACH) {
+				break
+			}
+			name.addrs = name.addrs[1:]
+		}
 	}
 }
 
@@ -590,26 +691,32 @@ func (r *sliceReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// usage returns client's entry, creating it. Callers hold g.mu.
+// usage returns client's entry, creating it with a full bucket. Callers hold
+// g.mu.
 func (g *EgressGate) usage(client string) *clientUsage {
 	u := g.clients[client]
 	if u == nil {
-		u = &clientUsage{flows: map[netip.AddrPort]time.Time{}, logged: map[string]time.Time{}}
+		u = &clientUsage{
+			tokens: float64(g.Limits.burst()),
+			filled: g.now(),
+			dests:  map[netip.AddrPort]time.Time{},
+			logged: map[string]time.Time{},
+		}
 		g.clients[client] = u
 	}
 	return u
 }
 
-// refusedLocked logs a refusal at most once per client and cap per
+// refusedLocked logs a refusal at most once per client and limit per
 // gateRefusalLogEvery. Callers hold g.mu.
-func (g *EgressGate) refusedLocked(client, what string, limit int) {
+func (g *EgressGate) refusedLocked(client, what, limit string) {
 	u := g.usage(client)
 	now := g.now()
 	if last, ok := u.logged[what]; ok && now.Sub(last) < gateRefusalLogEvery {
 		return
 	}
 	u.logged[what] = now
-	g.logf("client %s reached its limit of %d %s", client, limit, what)
+	g.logf("client %s reached its limit of %s %s", client, limit, what)
 }
 
 func (g *EgressGate) acquireTCP(client string) bool {
@@ -617,7 +724,7 @@ func (g *EgressGate) acquireTCP(client string) bool {
 	defer g.mu.Unlock()
 	u := g.usage(client)
 	if g.Limits.MaxTCP > 0 && u.tcp >= g.Limits.MaxTCP {
-		g.refusedLocked(client, "TCP connections", g.Limits.MaxTCP)
+		g.refusedLocked(client, "TCP connections", strconv.Itoa(g.Limits.MaxTCP))
 		return false
 	}
 	u.tcp++
@@ -628,61 +735,68 @@ func (g *EgressGate) releaseTCP(client string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.usage(client).tcp--
-	g.pruneLocked(client, g.now())
 }
 
-// admitFlow records traffic to dest and reports whether it may pass: an
-// existing flow always may, a new one only while the client is under its cap.
-func (g *EgressGate) admitFlow(client string, dest netip.AddrPort) bool {
-	if g.Limits.MaxUDPFlows <= 0 {
+// refillLocked brings client's bucket up to now. Callers hold g.mu.
+func (g *EgressGate) refillLocked(u *clientUsage, now time.Time) {
+	if elapsed := now.Sub(u.filled); elapsed > 0 {
+		u.tokens = min(float64(g.Limits.burst()), u.tokens+elapsed.Seconds()*float64(g.Limits.NewDestRate))
+	}
+	u.filled = now
+}
+
+// admitDest reports whether client may reach dest now and records the use: a
+// destination it used within DestMemory always may, a new one takes a token
+// from its bucket.
+func (g *EgressGate) admitDest(client string, dest netip.AddrPort) bool {
+	if g.Limits.NewDestRate <= 0 {
 		return true
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
 	u := g.usage(client)
-	if _, ok := u.flows[dest]; !ok && len(u.flows) >= g.Limits.MaxUDPFlows {
-		expireFlows(u, now)
-		if len(u.flows) >= g.Limits.MaxUDPFlows {
-			g.refusedLocked(client, "UDP flows", g.Limits.MaxUDPFlows)
+	if last, ok := u.dests[dest]; !ok || now.Sub(last) >= DestMemory {
+		g.refillLocked(u, now)
+		if u.tokens < 1 {
+			g.refusedLocked(client, "new destinations", g.Limits.newDests())
 			return false
 		}
+		u.tokens--
 	}
-	u.flows[dest] = now
+	u.dests[dest] = now
 	return true
 }
 
-// touchFlow keeps a flow alive on reply traffic.
-func (g *EgressGate) touchFlow(client string, dest netip.AddrPort) {
-	if g.Limits.MaxUDPFlows <= 0 {
-		return
-	}
+// touchDest marks a destination client already uses as used now.
+func (g *EgressGate) touchDest(client string, dest netip.AddrPort) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if u := g.clients[client]; u != nil {
-		if _, ok := u.flows[dest]; ok {
-			u.flows[dest] = g.now()
+		if _, ok := u.dests[dest]; ok {
+			u.dests[dest] = g.now()
 		}
 	}
 }
 
-func expireFlows(u *clientUsage, now time.Time) {
-	for dest, last := range u.flows {
-		if now.Sub(last) >= UDPFlowIdle {
-			delete(u.flows, dest)
-		}
-	}
-}
-
-// pruneLocked expires client's idle flows and forgets the client once it
-// holds nothing. Callers hold g.mu.
+// pruneLocked forgets client's destinations past DestMemory, and the client
+// itself once it holds nothing and its bucket is full again. The sweep calls
+// it for every client. Callers hold g.mu.
 func (g *EgressGate) pruneLocked(client string, now time.Time) {
 	u := g.clients[client]
 	if u == nil {
 		return
 	}
-	expireFlows(u, now)
-	if u.tcp == 0 && u.assocs == 0 && len(u.flows) == 0 {
+	for dest, last := range u.dests {
+		if now.Sub(last) >= DestMemory {
+			delete(u.dests, dest)
+		}
+	}
+	if u.tcp > 0 || u.assocs > 0 || len(u.dests) > 0 {
+		return
+	}
+	g.refillLocked(u, now)
+	if u.tokens >= float64(g.Limits.burst()) {
 		delete(g.clients, client)
 	}
 }

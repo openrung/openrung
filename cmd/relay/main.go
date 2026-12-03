@@ -142,7 +142,7 @@ type cliFlags struct {
 	credentialEpoch    string
 	accessLeases       bool
 	clientMaxTCP       string
-	clientMaxUDPFlows  string
+	clientNewDests     string
 }
 
 func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
@@ -187,7 +187,7 @@ func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.StringVar(&f.credentialEpoch, "credential-epoch", os.Getenv("OPENRUNG_CREDENTIAL_EPOCH"), "salt for the rotating-credential derivation; change it to invalidate every derived credential at once without changing the relay identity")
 	fs.BoolVar(&f.accessLeases, "access-leases", !offEnv("OPENRUNG_ACCESS_LEASES"), "install broker-issued per-client credentials (access leases) in direct mode: the relay declares the capability at registration and, when the broker confirms it, keeps its xray in sync with the broker's lease set and acknowledges each applied revision. Needs credential rotation (the managed xray); a broker without lease support leaves the relay serving the shared credential only. OPENRUNG_ACCESS_LEASES=off disables it")
 	fs.StringVar(&f.clientMaxTCP, "client-max-tcp", envOr("OPENRUNG_CLIENT_MAX_TCP", strconv.Itoa(relayruntime.DefaultClientMaxTCP)), "most TCP connections one access-lease client may hold open through the relay at once; each lease's traffic then leaves through a loopback gate in the relay process that counts and dials for it. off removes the cap")
-	fs.StringVar(&f.clientMaxUDPFlows, "client-max-udp-flows", envOr("OPENRUNG_CLIENT_MAX_UDP_FLOWS", strconv.Itoa(relayruntime.DefaultClientMaxUDPFlows)), "most UDP flows (destinations with traffic in the last minute) one access-lease client may hold through the relay at once. off removes the cap")
+	fs.StringVar(&f.clientNewDests, "client-new-dests", envOr("OPENRUNG_CLIENT_NEW_DESTS", fmt.Sprintf("%d/%d", relayruntime.DefaultClientNewDestRate, relayruntime.DefaultClientNewDestBurst)), "how fast one access-lease client may reach new destinations, as RATE/BURST: a destination (address and port, TCP or UDP) it has not used in the last ten minutes takes one token from a bucket of BURST that refills at RATE a second, and one it already uses costs nothing. off removes the limit")
 }
 
 // engineConfig maps the parsed flags onto the engine. Everything it rejects is
@@ -211,9 +211,9 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 	if err != nil {
 		return engine.Config{}, fmt.Errorf("invalid client-max-tcp: %w", err)
 	}
-	clientMaxUDPFlows, err := parseClientLimit(f.clientMaxUDPFlows)
+	clientNewDestRate, clientNewDestBurst, err := parseClientNewDests(f.clientNewDests)
 	if err != nil {
-		return engine.Config{}, fmt.Errorf("invalid client-max-udp-flows: %w", err)
+		return engine.Config{}, fmt.Errorf("invalid client-new-dests: %w", err)
 	}
 	// Per-connection lines carry client addresses, so -connection-log=false
 	// must leave the engine with nowhere to write them at all. Only the log
@@ -268,7 +268,8 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 		CredentialEpoch:           f.credentialEpoch,
 		DisableAccessLeases:       !f.accessLeases,
 		ClientMaxTCP:              clientMaxTCP,
-		ClientMaxUDPFlows:         clientMaxUDPFlows,
+		ClientNewDestRate:         clientNewDestRate,
+		ClientNewDestBurst:        clientNewDestBurst,
 	}
 
 	// Two rules the engine deliberately does not apply, kept per-mode exactly
@@ -374,6 +375,26 @@ func parseClientLimit(value string) (int, error) {
 		return 0, fmt.Errorf("want a positive count or off, got %q", value)
 	}
 	return n, nil
+}
+
+// parseClientNewDests maps -client-new-dests onto the engine's convention:
+// positive RATE and BURST, or a rate of -1 for "off".
+func parseClientNewDests(value string) (rate, burst int, err error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "off" {
+		return -1, 0, nil
+	}
+	rateText, burstText, ok := strings.Cut(value, "/")
+	if ok {
+		rate, err = strconv.Atoi(rateText)
+		if err == nil {
+			burst, err = strconv.Atoi(burstText)
+		}
+	}
+	if !ok || err != nil || rate < 1 || burst < 1 {
+		return 0, 0, fmt.Errorf("want RATE/BURST as positive counts or off, got %q", value)
+	}
+	return rate, burst, nil
 }
 
 // offEnv reports whether an on-by-default switch was explicitly turned off;
