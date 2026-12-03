@@ -268,6 +268,12 @@ Useful to know:
   client IP, duration, and byte counts. The log puts a counting TCP proxy in
   front of Xray, which costs CPU per byte; with it, `-listen-host ::` opens
   separate IPv6 and IPv4 listeners.
+- `-max-client-conns` (`OPENRUNG_MAX_CLIENT_CONNS`, default 128, `0` disables)
+  caps how many connections one client address (an IPv4 address or IPv6 /64)
+  may hold open at once; each proxied TCP stream or UDP association is one
+  connection. The relay enforces it where it accepts client connections
+  itself, which is the `-connection-log` proxy; the relay hub applies the same
+  cap to tunneled relays. Only a per-address counter is kept.
 - The broker currently advertises one `public_host` per relay. For both
   IPv4 and IPv6 discovery, advertise a DNS name with A and AAAA records, or
   run separate registrations.

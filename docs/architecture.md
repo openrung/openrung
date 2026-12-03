@@ -47,7 +47,9 @@ local TCP observer so it can print client connect and disconnect events
 without changing the broker descriptor; the observer opens separate IPv6 and
 IPv4 public listeners for those hosts and forwards both to one loopback Xray
 listener. The desktop volunteer app always runs the observer for its live
-connection counters.
+connection counters. The observer also caps each client address's concurrent
+connections (`-max-client-conns`); the relay hub applies the same cap to the
+connections it forwards into each tunnel.
 
 The same executable serves both operator classes. Community-run relays register
 as `node_class: "volunteer"`; relays presenting the Foundation credential

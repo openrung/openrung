@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"openrung/internal/connlimit"
 	"openrung/internal/relay"
 )
 
@@ -51,8 +52,15 @@ type Hub struct {
 	// clients in the relay descriptor (e.g. "https://203.0.113.1:9444"), so the
 	// client hits the right scheme/host/port instead of deriving one.
 	PunchEndpoint string
+	// MaxConnsPerClient caps how many connections one client address may hold
+	// open at once through each tunnel. Zero means
+	// connlimit.DefaultMaxPerClient; negative disables the cap.
+	MaxConnsPerClient int
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
+
+	// countLocalClients also caps loopback and private sources (tests).
+	countLocalClients bool
 
 	// registry maps a live relay ID to its tunnel so the punch coordinator can
 	// push a directive over the existing control connection. Guarded by
@@ -170,6 +178,7 @@ func (h *Hub) handleControl(ctx context.Context, conn net.Conn) {
 		leaseToken:     registration.LeaseToken,
 		registerReq:    regReq,
 		streamTyping:   streamTyping,
+		clients:        h.clientLimiter(),
 		logger:         logger.With("relay_id", registration.RelayID, "public_port", port, "remote", remote),
 	}
 	// Publish before the blocking accept loop so the punch coordinator can find
@@ -230,6 +239,14 @@ func remoteHost(addr net.Addr) string {
 }
 
 // punchAvailable reports whether this hub is configured to coordinate punches.
+func (h *Hub) clientLimiter() *connlimit.Limiter {
+	max := h.MaxConnsPerClient
+	if max == 0 {
+		max = connlimit.DefaultMaxPerClient
+	}
+	return &connlimit.Limiter{Max: max, CountLocal: h.countLocalClients}
+}
+
 func (h *Hub) punchAvailable() bool {
 	return len(h.ReflectorAddrs) > 0
 }
@@ -276,6 +293,8 @@ type tunnel struct {
 	port           int
 	streamTyping   bool
 	logger         *slog.Logger
+	// clients caps each client address's concurrent connections.
+	clients *connlimit.Limiter
 
 	// registerReq is the request the tunnel was registered with, kept so the
 	// heartbeat loop can re-register verbatim if the broker forgets the relay.
@@ -342,11 +361,18 @@ func (t *tunnel) run(parent context.Context) {
 		if err != nil {
 			break
 		}
+		release, ok := t.clients.Acquire(clientConn.RemoteAddr())
+		if !ok {
+			// This client is at its own cap; other clients are unaffected.
+			_ = clientConn.Close()
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
 		default:
 			// At the per-tunnel cap: shed the excess connection rather than pin
 			// another goroutine + stream. Genuine load stays well under the cap.
+			release()
 			_ = clientConn.Close()
 			continue
 		}
@@ -354,6 +380,7 @@ func (t *tunnel) run(parent context.Context) {
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer release()
 			t.handleClient(clientConn)
 		}()
 	}

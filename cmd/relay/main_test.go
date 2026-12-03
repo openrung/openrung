@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"openrung/internal/connlimit"
 	"openrung/internal/relay"
 	"openrung/internal/relayruntime"
 	"openrung/internal/relayruntime/engine"
@@ -40,6 +41,7 @@ var relayEnvironmentVariables = []string{
 	"OPENRUNG_PUNCH_DISABLE",
 	"OPENRUNG_CREDENTIAL_ROTATION",
 	"OPENRUNG_CREDENTIAL_EPOCH",
+	"OPENRUNG_MAX_CLIENT_CONNS",
 	"OPENRUNG_ACCESS_LEASES",
 	"OPENRUNG_ACCESS_HOST",
 }
@@ -97,6 +99,7 @@ func TestFlagSurfaceAndDefaultsAreStable(t *testing.T) {
 		"max-mbps":             strconv.Itoa(relayruntime.DefaultMaxMbps),
 		"heartbeat-interval":   "30s",
 		"config-out":           "",
+		"max-client-conns":     strconv.Itoa(connlimit.DefaultMaxPerClient),
 		"connection-log":       "false",
 		"print-config-only":    "false",
 		"skip-xray-run":        "false",
@@ -865,5 +868,46 @@ func TestAccessHostFlagMapsOntoEngineConfig(t *testing.T) {
 	}
 	if cfg, err := flags.engineConfig(); err != nil || cfg.AccessHost != "2001:db8:1::20" {
 		t.Fatalf("OPENRUNG_ACCESS_HOST not passed through: %q, %v", cfg.AccessHost, err)
+	}
+}
+
+func TestMaxClientConnsFlag(t *testing.T) {
+	cfg, err := parseFlags(t, "-mode", "direct").engineConfig()
+	if err != nil {
+		t.Fatalf("engineConfig: %v", err)
+	}
+	if cfg.MaxClientConns != connlimit.DefaultMaxPerClient {
+		t.Errorf("default cap = %d, want %d", cfg.MaxClientConns, connlimit.DefaultMaxPerClient)
+	}
+
+	cfg, err = parseFlags(t, "-mode", "direct", "-max-client-conns", "40").engineConfig()
+	if err != nil || cfg.MaxClientConns != 40 {
+		t.Errorf("-max-client-conns 40: cap = %d, err = %v", cfg.MaxClientConns, err)
+	}
+
+	// The engine reads zero as "default", so an explicit 0 must reach it as off.
+	cfg, err = parseFlags(t, "-mode", "direct", "-max-client-conns", "0").engineConfig()
+	if err != nil || cfg.MaxClientConns >= 0 {
+		t.Errorf("-max-client-conns 0: cap = %d, err = %v; want disabled", cfg.MaxClientConns, err)
+	}
+
+	if _, err := parseFlags(t, "-mode", "direct", "-max-client-conns", "-3").engineConfig(); err == nil {
+		t.Error("a negative -max-client-conns was accepted")
+	}
+}
+
+func TestIntEnv(t *testing.T) {
+	t.Setenv("OPENRUNG_TEST_INT", "")
+	if got := intEnv("OPENRUNG_TEST_INT", 9); got != 9 {
+		t.Errorf("unset: got %d, want the fallback", got)
+	}
+	t.Setenv("OPENRUNG_TEST_INT", " 64 ")
+	if got := intEnv("OPENRUNG_TEST_INT", 9); got != 64 {
+		t.Errorf("set: got %d, want 64", got)
+	}
+	// A typo must fail validation rather than silently fall back.
+	t.Setenv("OPENRUNG_TEST_INT", "lots")
+	if got := intEnv("OPENRUNG_TEST_INT", 9); got >= 0 {
+		t.Errorf("malformed: got %d, want a rejected value", got)
 	}
 }

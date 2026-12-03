@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"openrung/internal/connlimit"
 )
 
 const (
@@ -28,6 +30,9 @@ type ConnectionObserver struct {
 	// notifications alongside the textual Output lines. Callbacks run on the
 	// per-connection goroutine and must not block.
 	Events *ConnectionEvents
+	// ClientLimit, when non-nil, caps each client address's concurrent
+	// connections. A connection over the cap is closed without a log line.
+	ClientLimit *connlimit.Limiter
 
 	nextID atomic.Uint64
 }
@@ -105,7 +110,15 @@ func (o *ConnectionObserver) serve(ctx context.Context, listener net.Listener, e
 			}
 			return
 		}
-		go o.handle(ctx, conn)
+		release, ok := o.ClientLimit.Acquire(conn.RemoteAddr())
+		if !ok {
+			_ = conn.Close()
+			continue
+		}
+		go func() {
+			defer release()
+			o.handle(ctx, conn)
+		}()
 	}
 }
 

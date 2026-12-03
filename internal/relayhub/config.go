@@ -49,6 +49,9 @@ type Config struct {
 	ReflectorAdvertise []string
 	// PunchTTL is the punch time budget handed to both peers.
 	PunchTTL time.Duration
+	// MaxClientConns caps how many connections one client address may hold
+	// open at once through each tunnel. Zero disables the cap.
+	MaxClientConns int
 }
 
 // ApplyDefaults fills in zero-valued fields with sensible defaults.
@@ -89,6 +92,9 @@ func (c Config) Validate() error {
 	}
 	if c.HeartbeatInterval < 5*time.Second {
 		return fmt.Errorf("heartbeat-interval must be at least 5s")
+	}
+	if c.MaxClientConns < 0 {
+		return fmt.Errorf("max-client-conns must not be negative")
 	}
 	if (c.TLSCertPath == "") != (c.TLSKeyPath == "") {
 		return fmt.Errorf("tls-cert and tls-key must be set together")

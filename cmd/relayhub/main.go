@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/openrung/openrung/punchcore"
 
 	"openrung/internal/buildinfo"
+	"openrung/internal/connlimit"
 	"openrung/internal/relayhub"
 	"openrung/internal/tunnel"
 )
@@ -71,6 +73,11 @@ func run() error {
 		Registrar:         tunnel.NewBrokerRegistrar(cfg.BrokerURL, cfg.Token, nil),
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		MaxConnsPerClient: cfg.MaxClientConns,
+	}
+	if cfg.MaxClientConns == 0 {
+		// The hub reads zero as "default", so an explicit 0 becomes "off".
+		hub.MaxConnsPerClient = -1
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -179,6 +186,7 @@ func parseConfig() (relayhub.Config, error) {
 	reflectorAddrs := flag.String("reflector-addrs", os.Getenv("OPENRUNG_HUB_REFLECTOR_ADDRS"), "comma-separated UDP reflector BIND host:port addresses (must exist on the NIC; use the private IP or a wildcard on a NAT'd host)")
 	reflectorAdvertise := flag.String("reflector-advertise", os.Getenv("OPENRUNG_HUB_REFLECTOR_ADVERTISE"), "comma-separated PUBLIC reflector host:port addresses announced to peers, matched to -reflector-addrs; empty advertises the bound addresses")
 	punchTTL := flag.Duration("punch-ttl", envDurationDefault("OPENRUNG_HUB_PUNCH_TTL", 6*time.Second), "punch time budget handed to peers")
+	maxClientConns := flag.Int("max-client-conns", envIntDefault("OPENRUNG_HUB_MAX_CLIENT_CONNS", connlimit.DefaultMaxPerClient), "most connections one client address (an IPv4 address or IPv6 /64) may hold open at once through each tunnel; 0 disables it")
 	flag.Parse()
 	if *showVersion {
 		return relayhub.Config{}, errVersionRequested
@@ -204,6 +212,7 @@ func parseConfig() (relayhub.Config, error) {
 		ReflectorAddrs:     relayhub.ParseReflectorAddrs(*reflectorAddrs),
 		ReflectorAdvertise: relayhub.ParseReflectorAddrs(*reflectorAdvertise),
 		PunchTTL:           *punchTTL,
+		MaxClientConns:     *maxClientConns,
 	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -240,6 +249,20 @@ func envDefault(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// envIntDefault returns the integer in an env var, or fallback when it is
+// unset. A malformed value yields -1, which config validation rejects.
+func envIntDefault(key string, fallback int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 func envDurationDefault(key string, fallback time.Duration) time.Duration {

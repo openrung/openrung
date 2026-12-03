@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"openrung/internal/connlimit"
 )
 
 func TestConnectionObserverLogsAndForwardsTraffic(t *testing.T) {
@@ -243,4 +245,65 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.b.String()
+}
+
+func TestConnectionObserverCapsConnectionsPerClient(t *testing.T) {
+	targetListener := startEchoServer(t)
+	listenHost, listenPort := reserveTestPort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	observer := &ConnectionObserver{
+		ListenHost:  listenHost,
+		ListenPort:  listenPort,
+		TargetHost:  "127.0.0.1",
+		TargetPort:  targetListener.Addr().(*net.TCPAddr).Port,
+		ClientLimit: &connlimit.Limiter{Max: 2, CountLocal: true},
+	}
+	if _, err := observer.Start(ctx); err != nil {
+		t.Fatalf("start observer: %v", err)
+	}
+	addr := net.JoinHostPort(listenHost, strconv.Itoa(listenPort))
+	echo := func(conn net.Conn) error {
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			return err
+		}
+		_, err := io.ReadFull(conn, make([]byte, 4))
+		return err
+	}
+	open := func() net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("dial observer: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+
+	first, second := open(), open()
+	for i, conn := range []net.Conn{first, second} {
+		if err := echo(conn); err != nil {
+			t.Fatalf("connection %d under the cap failed: %v", i+1, err)
+		}
+	}
+	if err := echo(open()); err == nil {
+		t.Fatal("third connection was served over a cap of 2")
+	}
+	// The held connections are untouched by the refusal.
+	if err := echo(first); err != nil {
+		t.Fatalf("held connection broke after a refusal: %v", err)
+	}
+
+	_ = second.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := echo(open()); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("slot was not freed after a connection closed: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

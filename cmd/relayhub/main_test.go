@@ -64,3 +64,18 @@ func TestControlListenerBadTLS(t *testing.T) {
 		t.Fatal("expected error loading missing TLS key pair")
 	}
 }
+
+func TestEnvIntDefault(t *testing.T) {
+	if got := envIntDefault("OPENRUNG_TEST_INT_MISSING", 9); got != 9 {
+		t.Fatalf("unset: got %d, want the fallback", got)
+	}
+	t.Setenv("OPENRUNG_TEST_INT", "64")
+	if got := envIntDefault("OPENRUNG_TEST_INT", 9); got != 64 {
+		t.Fatalf("set: got %d, want 64", got)
+	}
+	// A typo must fail validation rather than silently fall back.
+	t.Setenv("OPENRUNG_TEST_INT", "lots")
+	if got := envIntDefault("OPENRUNG_TEST_INT", 9); got >= 0 {
+		t.Fatalf("malformed: got %d, want a rejected value", got)
+	}
+}

@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"openrung/internal/connlimit"
 	"openrung/internal/relay"
 	"openrung/internal/relayruntime"
 	"openrung/internal/tunnel"
@@ -196,6 +197,12 @@ type Config struct {
 	// writes (one line per Write call), so the writer itself does not need to
 	// be goroutine-safe.
 	ConnectionLogOutput io.Writer
+	// MaxClientConns caps how many connections one client address may hold
+	// open at once. Each proxied TCP stream or UDP association is one
+	// connection. The connection observer enforces it, so it applies to
+	// observed direct sessions; a tunnel session's hub applies its own cap.
+	// Zero means connlimit.DefaultMaxPerClient; negative disables the cap.
+	MaxClientConns int
 	// Identity seeds the relay identity; missing parts are generated.
 	Identity Identity
 	// DisableCredentialRotation keeps one static VLESS credential
@@ -266,6 +273,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.HeartbeatInterval == 0 {
 		c.HeartbeatInterval = 30 * time.Second
+	}
+	if c.MaxClientConns == 0 {
+		c.MaxClientConns = connlimit.DefaultMaxPerClient
 	}
 	if c.ConfigDir == "" {
 		c.ConfigDir = os.TempDir()
@@ -1443,11 +1453,12 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 			output = &lockedWriter{w: cfg.ConnectionLogOutput}
 		}
 		observer := &relayruntime.ConnectionObserver{
-			ListenHost: listenHost,
-			ListenPort: cfg.ListenPort,
-			TargetHost: xrayListenHost,
-			TargetPort: xrayListenPort,
-			Output:     output,
+			ListenHost:  listenHost,
+			ListenPort:  cfg.ListenPort,
+			TargetHost:  xrayListenHost,
+			TargetPort:  xrayListenPort,
+			Output:      output,
+			ClientLimit: &connlimit.Limiter{Max: cfg.MaxClientConns},
 			Events: &relayruntime.ConnectionEvents{
 				Opened: func(uint64, string) {
 					e.active.Add(1)

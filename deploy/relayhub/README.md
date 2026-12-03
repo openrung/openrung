@@ -165,6 +165,7 @@ flags — run `relayhub -h`). See `.env.example` for the full list. The essentia
 | `OPENRUNG_HUB_HTTP_ADDR`      | no       | —              | HTTP API address (e.g. `:9444`) — serves the reachability prober and, with reflectors, the punch coordinator; empty disables both |
 | `OPENRUNG_HUB_REFLECTOR_ADDRS`| no       | —              | Comma-separated UDP reflector `host:port` addresses; required to enable punch |
 | `OPENRUNG_HUB_PUNCH_TTL`      | no       | `6s`           | Punch time budget handed to peers                  |
+| `OPENRUNG_HUB_MAX_CLIENT_CONNS` | no     | `128`          | Most connections one client address (IPv4 address or IPv6 /64) may hold open at once through each tunnel; `0` disables the cap |
 
 Open the control port and the entire public port range in your firewall.
 

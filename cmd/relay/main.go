@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"openrung/internal/buildinfo"
+	"openrung/internal/connlimit"
 	"openrung/internal/relay"
 	"openrung/internal/relayruntime"
 	"openrung/internal/relayruntime/engine"
@@ -129,6 +131,7 @@ type cliFlags struct {
 	heartbeatInterval  time.Duration
 	configOut          string
 	connectionLog      bool
+	maxClientConns     int
 	skipXrayRun        bool
 	mode               string
 	tunnel             bool
@@ -170,6 +173,7 @@ func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.IntVar(&f.maxMbps, "max-mbps", relayruntime.DefaultMaxMbps, "advertised max Mbps")
 	fs.DurationVar(&f.heartbeatInterval, "heartbeat-interval", 30*time.Second, "broker heartbeat interval")
 	fs.StringVar(&f.configOut, "config-out", "", "write generated Xray config to this path")
+	fs.IntVar(&f.maxClientConns, "max-client-conns", intEnv("OPENRUNG_MAX_CLIENT_CONNS", connlimit.DefaultMaxPerClient), "most connections one client address (an IPv4 address or IPv6 /64) may hold open at once, each proxied TCP stream or UDP association being one; enforced where the relay accepts client connections itself (-connection-log), while a tunnel-mode relay's hub applies its own cap. 0 disables it")
 	fs.BoolVar(&f.connectionLog, "connection-log", false, "print colored client connect and disconnect events (with client IPs); puts a counting TCP proxy in front of xray, which otherwise binds the public port directly")
 	fs.BoolVar(&f.printConfigOnly, "print-config-only", false, "print generated Xray config and exit")
 	fs.BoolVar(&f.skipXrayRun, "skip-xray-run", false, "register and heartbeat without launching xray")
@@ -210,6 +214,14 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 	if f.connectionLog {
 		connectionLog = os.Stdout
 	}
+	if f.maxClientConns < 0 {
+		return engine.Config{}, errors.New("max-client-conns must not be negative")
+	}
+	// The engine reads zero as "default", so an explicit 0 becomes "off".
+	maxClientConns := f.maxClientConns
+	if maxClientConns == 0 {
+		maxClientConns = -1
+	}
 	configPath := f.configOut
 	if configPath == "" {
 		configPath = filepath.Join(os.TempDir(), "openrung-xray-config.json")
@@ -241,6 +253,7 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 		WSSFronts:           fronts,
 		ObserveConnections:  f.connectionLog,
 		ConnectionLogOutput: connectionLog,
+		MaxClientConns:      maxClientConns,
 		Identity: engine.Identity{
 			ClientID:          f.clientID,
 			RealityPrivateKey: f.realityPrivateKey,
@@ -337,6 +350,20 @@ func boolEnv(key string) bool {
 	default:
 		return false
 	}
+}
+
+// intEnv returns the integer in an env var, or fallback when it is unset. A
+// malformed value yields -1, which flag validation rejects.
+func intEnv(key string, fallback int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 // offEnv reports whether an on-by-default switch was explicitly turned off;
