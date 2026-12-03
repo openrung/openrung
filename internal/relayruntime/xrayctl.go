@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,13 +21,14 @@ type XrayUserManager interface {
 	RemoveUser(ctx context.Context, email string) error
 }
 
-// XrayAPI manages the users of the relay's VLESS inbound through the bundled
-// xray binary's own `xray api` subcommands (HandlerService over the loopback
-// management inbound BuildXrayConfig renders when APIPort is set; it is the
-// only service exposed there). Shelling
-// out to the binary the relay already ships keeps the relay free of xray's
-// protobuf and gRPC dependencies, the same way Reality key generation shells
-// out to `xray x25519`.
+// XrayAPI manages the users of the relay's VLESS inbound, and the per-client
+// outbounds and routing rules beside them, through the bundled xray binary's
+// own `xray api` subcommands (HandlerService and RoutingService over the
+// loopback management inbound BuildXrayConfig renders when APIPort is set;
+// they are the only services exposed there). Shelling out to the binary the
+// relay already ships keeps the relay free of xray's protobuf and gRPC
+// dependencies, the same way Reality key generation shells out to
+// `xray x25519`.
 type XrayAPI struct {
 	// Path locates the xray binary; empty means "xray" via PATH.
 	Path string
@@ -74,25 +77,13 @@ func (a *XrayAPI) AddUser(ctx context.Context, credential Credential) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(a.Dir, "openrung-xray-user-*.json")
+	fragmentPath, cleanup, err := a.writeFragment("user", fragment)
 	if err != nil {
-		return fmt.Errorf("xray api adu: create user fragment: %w", err)
+		return fmt.Errorf("xray api adu: %w", err)
 	}
-	fragmentPath := file.Name()
-	defer os.Remove(fragmentPath)
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("xray api adu: protect user fragment: %w", err)
-	}
-	if _, err := file.Write(fragment); err != nil {
-		_ = file.Close()
-		return fmt.Errorf("xray api adu: write user fragment: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("xray api adu: write user fragment: %w", err)
-	}
+	defer cleanup()
 
-	out, err := a.run(ctx, "adu", "-s", a.Addr, filepath.Clean(fragmentPath))
+	out, err := a.run(ctx, "adu", "-s", a.Addr, fragmentPath)
 	if err != nil {
 		return fmt.Errorf("xray api adu: %w", err)
 	}
@@ -154,6 +145,131 @@ func (a *XrayAPI) ListUsers(ctx context.Context) ([]Credential, error) {
 		users = append(users, Credential{ID: u.Account.ID, Email: u.Email})
 	}
 	return users, nil
+}
+
+// ClientEgressTag is the outbound and routing-rule tag that sends the user
+// labelled email through the egress gate.
+func ClientEgressTag(email string) string { return "egress-" + email }
+
+// ClientEgressManager routes one client's traffic through the egress gate.
+// XrayAPI implements it; the engine applies it to lease credentials.
+type ClientEgressManager interface {
+	AddClientEgress(ctx context.Context, email string, gate EgressGateEndpoint) error
+	RemoveClientEgress(ctx context.Context, email string) error
+}
+
+// AddClientEgress adds a SOCKS5 outbound to gate that presents email as its
+// username, and a routing rule, appended after the egress guard and the
+// peer-to-peer block, that sends the user labelled email to it. Call it
+// before adding the user so the user never egresses ungated. Repeating it is
+// not an error.
+func (a *XrayAPI) AddClientEgress(ctx context.Context, email string, gate EgressGateEndpoint) error {
+	if email == "" {
+		return errors.New("xray api ado: email is required")
+	}
+	host, portText, err := net.SplitHostPort(gate.Addr)
+	if err != nil {
+		return fmt.Errorf("xray api ado: gate address: %w", err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		return fmt.Errorf("xray api ado: gate port: %w", err)
+	}
+	tag := ClientEgressTag(email)
+	outbound, err := json.Marshal(map[string]any{
+		"outbounds": []any{map[string]any{
+			"tag":      tag,
+			"protocol": "socks",
+			"settings": map[string]any{
+				"address": host,
+				"port":    port,
+				"user":    email,
+				"pass":    gate.Secret,
+			},
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	path, cleanup, err := a.writeFragment("outbound", outbound)
+	if err != nil {
+		return fmt.Errorf("xray api ado: %w", err)
+	}
+	defer cleanup()
+	// ado exits non-zero on a duplicate tag; that outbound is this one.
+	if out, err := a.run(ctx, "ado", "-s", a.Addr, path); err != nil && !strings.Contains(out, "existing tag found") {
+		return fmt.Errorf("xray api ado: %w", err)
+	}
+
+	rule, err := json.Marshal(map[string]any{
+		"routing": map[string]any{"rules": []any{map[string]any{
+			"type":        "field",
+			"ruleTag":     tag,
+			"inboundTag":  []string{XrayInboundTag},
+			"user":        []string{email},
+			"outboundTag": tag,
+		}}},
+	})
+	if err != nil {
+		return err
+	}
+	rulePath, cleanupRule, err := a.writeFragment("rule", rule)
+	if err != nil {
+		return fmt.Errorf("xray api adrules: %w", err)
+	}
+	defer cleanupRule()
+	// xray does not deduplicate rule tags, so a retry first drops the copy an
+	// earlier attempt may have added. Without -append, adrules would replace
+	// every rule, the egress guard included.
+	if _, err := a.run(ctx, "rmrules", "-s", a.Addr, tag); err != nil {
+		return fmt.Errorf("xray api rmrules: %w", err)
+	}
+	if _, err := a.run(ctx, "adrules", "-s", a.Addr, "-append", rulePath); err != nil {
+		return fmt.Errorf("xray api adrules: %w", err)
+	}
+	return nil
+}
+
+// RemoveClientEgress drops what AddClientEgress added. Call it after removing
+// the user. Removing what is not there is not an error.
+func (a *XrayAPI) RemoveClientEgress(ctx context.Context, email string) error {
+	if email == "" {
+		return errors.New("xray api rmrules: email is required")
+	}
+	tag := ClientEgressTag(email)
+	if _, err := a.run(ctx, "rmrules", "-s", a.Addr, tag); err != nil {
+		return fmt.Errorf("xray api rmrules: %w", err)
+	}
+	if _, err := a.run(ctx, "rmo", "-s", a.Addr, tag); err != nil {
+		return fmt.Errorf("xray api rmo: %w", err)
+	}
+	return nil
+}
+
+// writeFragment writes a config fragment for an `xray api` call to a 0600
+// temporary file and returns its path and a cleanup that removes it.
+func (a *XrayAPI) writeFragment(kind string, fragment []byte) (string, func(), error) {
+	file, err := os.CreateTemp(a.Dir, "openrung-xray-"+kind+"-*.json")
+	if err != nil {
+		return "", nil, fmt.Errorf("create %s fragment: %w", kind, err)
+	}
+	path := file.Name()
+	cleanup := func() { _ = os.Remove(path) }
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("protect %s fragment: %w", kind, err)
+	}
+	if _, err := file.Write(fragment); err != nil {
+		_ = file.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("write %s fragment: %w", kind, err)
+	}
+	if err := file.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("write %s fragment: %w", kind, err)
+	}
+	return filepath.Clean(path), cleanup, nil
 }
 
 func (a *XrayAPI) run(ctx context.Context, args ...string) (string, error) {

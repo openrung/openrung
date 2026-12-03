@@ -141,6 +141,8 @@ type cliFlags struct {
 	credentialRotation bool
 	credentialEpoch    string
 	accessLeases       bool
+	clientMaxTCP       string
+	clientMaxUDPFlows  string
 }
 
 func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
@@ -184,6 +186,8 @@ func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.BoolVar(&f.credentialRotation, "credential-rotation", !offEnv("OPENRUNG_CREDENTIAL_ROTATION"), "rotate the VLESS credential hourly in direct mode (derived from the identity seed, applied to the managed xray at runtime, announced to the broker on heartbeat); false keeps one static -client-id for the whole run, as does -skip-xray-run (an xray this relay does not run cannot be rotated). OPENRUNG_CREDENTIAL_ROTATION=off disables it")
 	fs.StringVar(&f.credentialEpoch, "credential-epoch", os.Getenv("OPENRUNG_CREDENTIAL_EPOCH"), "salt for the rotating-credential derivation; change it to invalidate every derived credential at once without changing the relay identity")
 	fs.BoolVar(&f.accessLeases, "access-leases", !offEnv("OPENRUNG_ACCESS_LEASES"), "install broker-issued per-client credentials (access leases) in direct mode: the relay declares the capability at registration and, when the broker confirms it, keeps its xray in sync with the broker's lease set and acknowledges each applied revision. Needs credential rotation (the managed xray); a broker without lease support leaves the relay serving the shared credential only. OPENRUNG_ACCESS_LEASES=off disables it")
+	fs.StringVar(&f.clientMaxTCP, "client-max-tcp", envOr("OPENRUNG_CLIENT_MAX_TCP", strconv.Itoa(relayruntime.DefaultClientMaxTCP)), "most TCP connections one access-lease client may hold open through the relay at once; each lease's traffic then leaves through a loopback gate in the relay process that counts and dials for it. off removes the cap")
+	fs.StringVar(&f.clientMaxUDPFlows, "client-max-udp-flows", envOr("OPENRUNG_CLIENT_MAX_UDP_FLOWS", strconv.Itoa(relayruntime.DefaultClientMaxUDPFlows)), "most UDP flows (destinations with traffic in the last minute) one access-lease client may hold through the relay at once. off removes the cap")
 }
 
 // engineConfig maps the parsed flags onto the engine. Everything it rejects is
@@ -202,6 +206,14 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 		if _, err := relay.ParseIdentitySeed(f.identitySeed); err != nil {
 			return engine.Config{}, fmt.Errorf("parse identity seed: %w", err)
 		}
+	}
+	clientMaxTCP, err := parseClientLimit(f.clientMaxTCP)
+	if err != nil {
+		return engine.Config{}, fmt.Errorf("invalid client-max-tcp: %w", err)
+	}
+	clientMaxUDPFlows, err := parseClientLimit(f.clientMaxUDPFlows)
+	if err != nil {
+		return engine.Config{}, fmt.Errorf("invalid client-max-udp-flows: %w", err)
 	}
 	// Per-connection lines carry client addresses, so -connection-log=false
 	// must leave the engine with nowhere to write them at all. Only the log
@@ -255,6 +267,8 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 		DisableCredentialRotation: !f.credentialRotation,
 		CredentialEpoch:           f.credentialEpoch,
 		DisableAccessLeases:       !f.accessLeases,
+		ClientMaxTCP:              clientMaxTCP,
+		ClientMaxUDPFlows:         clientMaxUDPFlows,
 	}
 
 	// Two rules the engine deliberately does not apply, kept per-mode exactly
@@ -337,6 +351,29 @@ func boolEnv(key string) bool {
 	default:
 		return false
 	}
+}
+
+// envOr returns the environment variable key, or def when it is unset or
+// blank.
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// parseClientLimit maps a per-client cap flag onto the engine's convention: a
+// positive count, or -1 for "off" (the engine reads 0 as its default).
+func parseClientLimit(value string) (int, error) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "off" {
+		return -1, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("want a positive count or off, got %q", value)
+	}
+	return n, nil
 }
 
 // offEnv reports whether an on-by-default switch was explicitly turned off;

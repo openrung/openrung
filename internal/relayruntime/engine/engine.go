@@ -220,6 +220,16 @@ type Config struct {
 	// rotation's managed xray, so a static session (rotation off, or an xray
 	// this relay does not run) never declares them. Tunnel mode is untouched.
 	DisableAccessLeases bool
+	// ClientMaxTCP and ClientMaxUDPFlows cap, per access-lease client, the TCP
+	// connections and UDP flows (destinations with traffic in the last
+	// relayruntime.UDPFlowIdle) it may hold through the relay at once. Each
+	// lease's traffic then leaves through the relay's loopback egress gate,
+	// which counts and dials for it.
+	// Zero means the default (relayruntime.DefaultClientMaxTCP and
+	// DefaultClientMaxUDPFlows); a negative value turns that cap off, and
+	// with both off no gate runs.
+	ClientMaxTCP      int
+	ClientMaxUDPFlows int
 	// ConfigDir is where the generated xray config (which contains the Reality
 	// private key) is written, 0600. Defaults to os.TempDir().
 	ConfigDir string
@@ -1407,7 +1417,20 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		if newUsers == nil {
 			newUsers = defaultXrayUsers
 		}
-		credentials, err = newCredentialRotation(identity, cfg.CredentialEpoch, newUsers(cfg, apiAddr), e.logf)
+		users := newUsers(cfg, apiAddr)
+		if limits := cfg.clientLimits(); limits.Enabled() && !cfg.DisableAccessLeases {
+			if egress, ok := users.(relayruntime.ClientEgressManager); ok {
+				gate := &relayruntime.EgressGate{Limits: limits, Logf: e.logf}
+				if err := gate.Start(ctx); err != nil {
+					return fmt.Errorf("per-client limits: %w", err)
+				}
+				// Deferred before xray starts, so it runs after xray stops.
+				defer gate.Close()
+				users = &limitedUsers{XrayUserManager: users, egress: egress, gate: gate.Endpoint()}
+				e.logf("per-client limits: %s per access-lease client", limits)
+			}
+		}
+		credentials, err = newCredentialRotation(identity, cfg.CredentialEpoch, users, e.logf)
 		if err != nil {
 			return fmt.Errorf("credential rotation: %w", err)
 		}

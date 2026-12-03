@@ -81,8 +81,9 @@ type XrayConfigInput struct {
 	// be empty only when APIPort is set: the relay then admits nobody until
 	// it adds credentials at runtime through the management API.
 	ClientID string
-	// APIPort, when non-zero, enables xray's management API (HandlerService,
-	// for runtime user changes — nothing more is exposed) on a loopback
+	// APIPort, when non-zero, enables xray's management API (HandlerService
+	// and RoutingService, for runtime user and per-client routing changes —
+	// nothing more is exposed) on a loopback
 	// inbound at 127.0.0.1:APIPort. Zero renders today's static single-client
 	// config with no API surface at all.
 	APIPort int
@@ -238,12 +239,14 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 		// The standard xray management layout: the "api" object registers the
 		// gRPC service and implicitly creates an outbound handler tagged
 		// "api"; a loopback dokodemo inbound accepts the client connections and
-		// a routing rule steers exactly that inbound to it. Only HandlerService
-		// is registered — rotation needs nothing else, and per-user statistics
-		// would be a counter per retired credential that nothing reads.
+		// a routing rule steers exactly that inbound to it. HandlerService
+		// carries rotation's user changes and the per-client outbounds;
+		// RoutingService carries the per-client routing rules (see
+		// XrayAPI.AddClientEgress). Per-user statistics stay off: they would be
+		// a counter per retired credential that nothing reads.
 		cfg["api"] = map[string]any{
 			"tag":      "api",
-			"services": []string{"HandlerService"},
+			"services": []string{"HandlerService", "RoutingService"},
 		}
 		cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
 			"tag":      xrayAPIInboundTag,
