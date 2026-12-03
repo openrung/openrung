@@ -23,8 +23,8 @@ const relaunchParentWaitMS = 10_000
 var (
 	tunSupported            = true
 	tunDefaultOnFirstLaunch = true
+	initTUNRuntime          = func(*Service) {}
 	prepareTUN              = func(*Service) error { return nil }
-	attachTUNRuntime        = func(*Service) {}
 	cleanupTUN              = func(*Service) {}
 )
 

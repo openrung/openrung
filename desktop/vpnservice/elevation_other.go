@@ -16,9 +16,9 @@ var (
 	relaunchElevated        = func() error {
 		return errors.New("TUN mode is not available in the desktop app on this system")
 	}
-	prepareTUN       = func(*Service) error { return nil }
-	attachTUNRuntime = func(*Service) {}
-	cleanupTUN       = func(*Service) {}
+	initTUNRuntime = func(*Service) {}
+	prepareTUN     = func(*Service) error { return nil }
+	cleanupTUN     = func(*Service) {}
 )
 
 func waitForProcessExit(uint32) {}

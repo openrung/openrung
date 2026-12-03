@@ -217,6 +217,9 @@ func (s *Service) Startup(ctx context.Context) {
 	} else {
 		s.ruleSetDir = dir
 	}
+	// Assign platform TunnelRuntime once before Start so connectcore never
+	// races with runtime hooks during concurrent Connect calls.
+	initTUNRuntime(s)
 	// Crash recovery and persisted recents; the engine's log lines arrive
 	// through the sink.
 	s.engine.Start()

@@ -126,10 +126,24 @@ first TUN connect after a restart), the app spawns a single persistent root
 --disable-internal-agent` over a `stdin`/`stdout` JSON-lines pipe, keeping the
 supervisor alive across disconnects and failover retries for that session. Only
 the bundled `sing-box` child runs as root under that supervisor; any enabled
-fake-IP DNS cache path is relocated into a private `.openrung-dns` directory
-under root's home so root never opens a cache file in a user-writable
-directory, and closing the `stdin` pipe (on switch to proxy mode, app exit, or
+fake-IP DNS cache path is relocated into root's private `.openrung-dns`
+directory using the same `.db`, `.lock`, and `.run` record format as the root
+terminal client (`sudo openrung-client --tun`), so root never opens a database
+in a user-writable directory and both clients share ownership locking and clean
+exit tracking. Closing the `stdin` pipe (on switch to proxy mode, app exit, or
 crash) causes the supervisor to stop the active tunnel and unwind routes and DNS.
+
+**Trust model on Linux:** Because the Linux desktop package is distributed as a
+`tar.gz` that users commonly extract into a directory owned by their user
+account, `pkexec` elevates that executable and `tun-supervisor` runs the
+sing-box configuration supplied by the unprivileged GUI process over its pipe.
+Separating the GUI and tunnel processes keeps WebKitGTK and desktop settings out
+of `root`, but it is **not** a privilege boundary against a compromised
+same-UID local process (equivalent to invoking `sudo openrung-client --tun` on a
+user-owned binary). Users or packagers requiring a strict boundary against
+same-user binary replacement should install the executable in a `root`-owned,
+non-group/world-writable system path (such as `/usr/local/bin/OpenRung` with
+mode `0755`).
 
 macOS has no switch. The app has no way to obtain the rights there; the terminal
 client run as root covers TUN mode on that system.

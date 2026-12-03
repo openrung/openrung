@@ -27,16 +27,16 @@ func stubTUNPlatform(t *testing.T, supported, elevated bool, relaunchErr error) 
 	prevDefault := tunDefaultOnFirstLaunch
 	prevElevated := processElevated
 	prevRelaunch := relaunchElevated
+	prevInit := initTUNRuntime
 	prevPrepare := prepareTUN
-	prevAttach := attachTUNRuntime
 	prevCleanup := cleanupTUN
 	t.Cleanup(func() {
 		tunSupported = prevSupported
 		tunDefaultOnFirstLaunch = prevDefault
 		processElevated = prevElevated
 		relaunchElevated = prevRelaunch
+		initTUNRuntime = prevInit
 		prepareTUN = prevPrepare
-		attachTUNRuntime = prevAttach
 		cleanupTUN = prevCleanup
 	})
 	tunSupported = supported
@@ -46,8 +46,8 @@ func stubTUNPlatform(t *testing.T, supported, elevated bool, relaunchErr error) 
 		platform.relaunches++
 		return relaunchErr
 	}
+	initTUNRuntime = func(*Service) {}
 	prepareTUN = func(*Service) error { return nil }
-	attachTUNRuntime = func(*Service) {}
 	cleanupTUN = func(*Service) {}
 	return platform
 }

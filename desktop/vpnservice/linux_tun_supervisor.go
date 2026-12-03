@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -24,12 +25,20 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/openrung/openrung/connectcore"
 	"github.com/openrung/openrung/connectcore/client"
 	"openrung/internal/singboxruntime"
 )
 
-const supervisorMaxLineBytes = 4 * 1024 * 1024
+const (
+	supervisorMaxLineBytes = 4 * 1024 * 1024
+	fakeIPv4Parent         = "198.18.0.0/15"
+	fakeIPv6Parent         = "fc00::/18"
+	fakeIPBlockBits        = 4
+	fakeIPBlockCount       = 1 << fakeIPBlockBits
+)
 
 type supervisorCmd struct {
 	Cmd     string `json:"cmd"`
@@ -46,29 +55,28 @@ type supervisorEvent struct {
 	Line  string `json:"line,omitempty"`
 }
 
-func (s *Service) ensureLinuxTUNReady() error {
-	if os.Geteuid() == 0 {
-		s.attachLinuxTUNRuntime()
-		return nil
-	}
-	rt := s.getOrCreateLinuxTUNRuntime()
-	if err := rt.ensureSupervisor(); err != nil {
-		return err
-	}
-	s.engine.TunnelRuntime = rt
-	return nil
+// linuxRoutingTunnelRuntime is assigned once to Engine.TunnelRuntime before
+// Engine.Start and dispatches proxy runs directly while routing TUN runs
+// through the persistent elevated supervisor.
+type linuxRoutingTunnelRuntime struct {
+	s *Service
 }
 
-func (s *Service) attachLinuxTUNRuntime() {
-	if os.Geteuid() == 0 {
-		s.engine.TunnelRuntime = nil
-		return
+func (rt *linuxRoutingTunnelRuntime) Run(ctx context.Context, configJSON []byte) (connectcore.TunnelRun, error) {
+	if rt.s.engine.Mode() == connectcore.ModeTUN && os.Geteuid() != 0 {
+		return rt.s.getOrCreateLinuxTUNRuntime().Run(ctx, configJSON)
 	}
-	s.engine.TunnelRuntime = s.getOrCreateLinuxTUNRuntime()
+	return runDirectSubprocess(ctx, rt.s.SingBoxPath, rt.s.SingBoxStopsOnStdinClose, rt.s.appendLog, configJSON)
+}
+
+func (s *Service) ensureLinuxTUNReady() error {
+	if os.Geteuid() == 0 {
+		return nil
+	}
+	return s.getOrCreateLinuxTUNRuntime().ensureSupervisor(context.Background())
 }
 
 func (s *Service) stopLinuxTUNSupervisor() {
-	s.engine.TunnelRuntime = nil
 	s.tunMu.Lock()
 	rt := s.tunState
 	s.tunState = nil
@@ -92,17 +100,124 @@ func (s *Service) getOrCreateLinuxTUNRuntime() *linuxTUNClient {
 	return rt
 }
 
+type directLogWriter struct {
+	onLog func(string)
+}
+
+func (w directLogWriter) Write(p []byte) (int, error) {
+	if w.onLog != nil {
+		for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+			if strings.TrimSpace(line) != "" {
+				w.onLog(line)
+			}
+		}
+	}
+	return len(p), nil
+}
+
+type directSubprocessRun struct {
+	process    *client.SingBoxProcess
+	configPath string
+	done       chan error
+	cleaned    chan struct{}
+}
+
+func (r *directSubprocessRun) forward() {
+	exitErr := <-r.process.Done()
+	_ = os.Remove(r.configPath)
+	close(r.cleaned)
+	r.done <- exitErr
+	close(r.done)
+}
+
+func (r *directSubprocessRun) Done() <-chan error { return r.done }
+
+func (r *directSubprocessRun) ExitedCleanly() bool {
+	select {
+	case <-r.cleaned:
+	default:
+		return false
+	}
+	return r.process.ExitedCleanly()
+}
+
+func (r *directSubprocessRun) Stop(grace time.Duration) error {
+	if err := r.process.Stop(grace); err != nil {
+		return err
+	}
+	<-r.cleaned
+	return nil
+}
+
+func runDirectSubprocess(ctx context.Context, singBoxPath string, stopOnStdinClose bool, onLog func(string), configJSON []byte) (connectcore.TunnelRun, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp("", "openrung-sing-box-*.json")
+	if err != nil {
+		return nil, err
+	}
+	configPath := tmp.Name()
+	if _, err := tmp.Write(configJSON); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(configPath)
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(configPath)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(configPath)
+		return nil, err
+	}
+
+	lw := directLogWriter{onLog: onLog}
+	runner := client.SingBoxRunner{
+		Path:             singBoxPath,
+		Stdout:           lw,
+		Stderr:           lw,
+		StopOnStdinClose: stopOnStdinClose,
+	}
+	proc, err := runner.Start(configPath)
+	if err != nil {
+		_ = os.Remove(configPath)
+		return nil, err
+	}
+	run := &directSubprocessRun{
+		process:    proc,
+		configPath: configPath,
+		done:       make(chan error, 1),
+		cleaned:    make(chan struct{}),
+	}
+	go run.forward()
+	if err := ctx.Err(); err != nil {
+		_ = run.Stop(2 * time.Second)
+		return nil, err
+	}
+	return run, nil
+}
+
 // linuxTUNClient implements connectcore.TunnelRuntime by keeping one elevated
 // tun-supervisor child alive (launched once via pkexec) and multiplexing TUN
 // sing-box runs over its stdin/stdout JSON-lines pipe.
 type linuxTUNClient struct {
 	exePath string
 	onLog   func(string)
+	spawnFn func(exe string) (*exec.Cmd, error)
 
 	nextID atomic.Uint64
 
-	supMu sync.Mutex
-	sup   *supervisorProc
+	supMu    sync.Mutex
+	closed   bool
+	sup      *supervisorProc
+	starting *supervisorAttempt
+}
+
+type supervisorAttempt struct {
+	done chan struct{}
+	sp   *supervisorProc
+	err  error
 }
 
 type supervisorProc struct {
@@ -121,23 +236,121 @@ type supervisorProc struct {
 	runs         map[uint64]*linuxTUNRun
 }
 
-func (c *linuxTUNClient) ensureSupervisor() error {
-	_, err := c.getOrStartSupervisor()
+func (c *linuxTUNClient) ensureSupervisor(ctx context.Context) error {
+	_, err := c.getOrStartSupervisor(ctx)
 	return err
 }
 
-func (c *linuxTUNClient) getOrStartSupervisor() (*supervisorProc, error) {
+func validateSupervisorExecutable(exe string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", fmt.Errorf("resolve executable for TUN supervisor: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("stat executable for TUN supervisor: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("TUN supervisor executable must be a regular file")
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return "", errors.New("refusing to elevate group- or world-writable executable")
+	}
+	return resolved, nil
+}
+
+func defaultSpawnSupervisorCmd(exe string) (*exec.Cmd, error) {
+	resolved, err := validateSupervisorExecutable(exe)
+	if err != nil {
+		return nil, err
+	}
+	if os.Geteuid() == 0 {
+		return exec.Command(resolved, "tun-supervisor"), nil
+	}
+	return exec.Command("pkexec", "--disable-internal-agent", resolved, "tun-supervisor"), nil
+}
+
+func (c *linuxTUNClient) getOrStartSupervisor(ctx context.Context) (*supervisorProc, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		c.supMu.Lock()
+		if c.closed {
+			c.supMu.Unlock()
+			return nil, errors.New("TUN supervisor is closed")
+		}
+		if c.sup != nil && !c.sup.isDead() {
+			sp := c.sup
+			c.supMu.Unlock()
+			return sp, nil
+		}
+		if c.sup != nil {
+			stale := c.sup
+			c.sup = nil
+			c.supMu.Unlock()
+			stale.close()
+			continue
+		}
+		if c.starting != nil {
+			attempt := c.starting
+			c.supMu.Unlock()
+			select {
+			case <-attempt.done:
+				if attempt.err != nil {
+					return nil, attempt.err
+				}
+				if attempt.sp != nil && !attempt.sp.isDead() {
+					return attempt.sp, nil
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		attempt := &supervisorAttempt{done: make(chan struct{})}
+		c.starting = attempt
+		c.supMu.Unlock()
+
+		go c.runSupervisorAttempt(attempt)
+
+		select {
+		case <-attempt.done:
+			if attempt.err != nil {
+				return nil, attempt.err
+			}
+			return attempt.sp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (c *linuxTUNClient) runSupervisorAttempt(attempt *supervisorAttempt) {
+	sp, err := c.startSupervisorProcess()
+
 	c.supMu.Lock()
-	defer c.supMu.Unlock()
-
-	if c.sup != nil && !c.sup.isDead() {
-		return c.sup, nil
+	c.starting = nil
+	if err == nil && c.closed {
+		err = errors.New("TUN supervisor is closed")
 	}
-	if c.sup != nil {
-		c.sup.close()
-		c.sup = nil
+	if err == nil {
+		c.sup = sp
+		attempt.sp = sp
+	} else {
+		attempt.err = err
 	}
+	c.supMu.Unlock()
 
+	if err != nil && sp != nil {
+		sp.close()
+	}
+	close(attempt.done)
+}
+
+func (c *linuxTUNClient) startSupervisorProcess() (*supervisorProc, error) {
 	exe := c.exePath
 	if exe == "" {
 		resolved, err := singboxruntime.SelfPath()
@@ -147,12 +360,15 @@ func (c *linuxTUNClient) getOrStartSupervisor() (*supervisorProc, error) {
 		exe = resolved
 	}
 
-	var cmd *exec.Cmd
-	if os.Geteuid() == 0 {
-		cmd = exec.Command(exe, "tun-supervisor")
-	} else {
-		cmd = exec.Command("pkexec", "--disable-internal-agent", exe, "tun-supervisor")
+	spawn := c.spawnFn
+	if spawn == nil {
+		spawn = defaultSpawnSupervisorCmd
 	}
+	cmd, err := spawn(exe)
+	if err != nil {
+		return nil, err
+	}
+
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("create tun-supervisor stdin pipe: %w", err)
@@ -185,12 +401,12 @@ func (c *linuxTUNClient) getOrStartSupervisor() (*supervisorProc, error) {
 		sp.close()
 		return nil, err
 	}
-	c.sup = sp
 	return sp, nil
 }
 
 func (c *linuxTUNClient) Close() {
 	c.supMu.Lock()
+	c.closed = true
 	sp := c.sup
 	c.sup = nil
 	c.supMu.Unlock()
@@ -203,7 +419,7 @@ func (c *linuxTUNClient) Run(ctx context.Context, configJSON []byte) (connectcor
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sp, err := c.getOrStartSupervisor()
+	sp, err := c.getOrStartSupervisor(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -213,10 +429,11 @@ func (c *linuxTUNClient) Run(ctx context.Context, configJSON []byte) (connectcor
 
 	id := c.nextID.Add(1)
 	run := &linuxTUNRun{
-		id:     id,
-		sp:     sp,
-		done:   make(chan error, 1),
-		exited: make(chan struct{}),
+		id:      id,
+		sp:      sp,
+		done:    make(chan error, 1),
+		exited:  make(chan struct{}),
+		stopped: make(chan struct{}),
 	}
 	startCh := make(chan error, 1)
 
@@ -408,14 +625,21 @@ func (sp *supervisorProc) readLoopWithWait(stdout io.Reader, waitFn func() error
 }
 
 func formatSupervisorExitError(waitErr error, stderr string, scanErr error) error {
+	msg := strings.TrimSpace(stderr)
 	if exitErr, ok := waitErr.(*exec.ExitError); ok {
-		// pkexec exits 126 when the authentication dialog is dismissed, and 127
-		// when authorization fails or pkexec cannot execute.
-		if exitErr.ExitCode() == 126 || exitErr.ExitCode() == 127 {
+		switch exitErr.ExitCode() {
+		case 126:
+			// pkexec exits 126 when the authentication dialog is dismissed or denied.
 			return errors.New("TUN mode requires administrator authentication (cancelled or denied)")
+		case 127:
+			// pkexec exits 127 when pkexec cannot execute or no Polkit agent is available.
+			if msg != "" {
+				return fmt.Errorf("failed to start elevated TUN supervisor via pkexec (exit 127): %s", msg)
+			}
+			return errors.New("failed to start elevated TUN supervisor via pkexec: no authentication agent or executable unavailable (exit 127)")
 		}
 	}
-	if msg := strings.TrimSpace(stderr); msg != "" {
+	if msg != "" {
 		return fmt.Errorf("elevated TUN supervisor exited: %s", msg)
 	}
 	if waitErr != nil {
@@ -431,10 +655,13 @@ type linuxTUNRun struct {
 	id uint64
 	sp *supervisorProc
 
-	once   sync.Once
-	clean  atomic.Bool
-	done   chan error
-	exited chan struct{}
+	once     sync.Once
+	clean    atomic.Bool
+	done     chan error
+	exited   chan struct{}
+	stopOnce sync.Once
+	stopped  chan struct{}
+	stopErr  error
 }
 
 func (r *linuxTUNRun) finish(clean bool, err error) {
@@ -454,37 +681,43 @@ func (r *linuxTUNRun) Stop(grace time.Duration) error {
 	if grace <= 0 {
 		grace = 5 * time.Second
 	}
-	select {
-	case <-r.exited:
-		return nil
-	default:
-	}
+	r.stopOnce.Do(func() {
+		defer close(r.stopped)
 
-	stopCh := make(chan error, 1)
-	r.sp.mu.Lock()
-	if r.sp.dead {
-		deadErr := r.sp.deadErr
-		r.sp.mu.Unlock()
-		<-r.exited
-		return deadErr
-	}
-	r.sp.stopWaiters[r.id] = stopCh
-	r.sp.mu.Unlock()
+		select {
+		case <-r.exited:
+			return
+		default:
+		}
 
-	if err := r.sp.send(supervisorCmd{
-		Cmd:     "stop",
-		ID:      r.id,
-		GraceMS: grace.Milliseconds(),
-	}); err != nil {
+		stopCh := make(chan error, 1)
 		r.sp.mu.Lock()
-		delete(r.sp.stopWaiters, r.id)
+		if r.sp.dead {
+			deadErr := r.sp.deadErr
+			r.sp.mu.Unlock()
+			r.stopErr = deadErr
+			return
+		}
+		r.sp.stopWaiters[r.id] = stopCh
 		r.sp.mu.Unlock()
-		return err
-	}
 
-	err := <-stopCh
+		if err := r.sp.send(supervisorCmd{
+			Cmd:     "stop",
+			ID:      r.id,
+			GraceMS: grace.Milliseconds(),
+		}); err != nil {
+			r.sp.mu.Lock()
+			delete(r.sp.stopWaiters, r.id)
+			r.sp.mu.Unlock()
+			r.stopErr = err
+			return
+		}
+
+		r.stopErr = <-stopCh
+	})
+	<-r.stopped
 	<-r.exited
-	return err
+	return r.stopErr
 }
 
 // RunLinuxTUNSupervisor runs as root (typically launched via pkexec) and
@@ -503,8 +736,11 @@ func RunLinuxTUNSupervisor() error {
 }
 
 type supervisorManagedRun struct {
-	proc       *client.SingBoxProcess
-	configPath string
+	proc        *client.SingBoxProcess
+	configPath  string
+	fakeIPLock  *os.File
+	fakeIPRun   string
+	fakeIPBlock int
 }
 
 type jsonLineLogWriter struct {
@@ -550,7 +786,7 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 		}
 		switch cmd.Cmd {
 		case "start":
-			effectiveConfig, cacheStatePath, cacheRange, err := rewritePrivilegedFakeIPCache([]byte(cmd.Config))
+			effectiveConfig, lockFile, runStatePath, block, err := rewritePrivilegedFakeIPCache([]byte(cmd.Config))
 			if err != nil {
 				emit(supervisorEvent{Type: "start_error", ID: cmd.ID, Error: err.Error()})
 				continue
@@ -558,6 +794,9 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 
 			tmp, err := os.CreateTemp("", "openrung-tun-*.json")
 			if err != nil {
+				if lockFile != nil {
+					_ = lockFile.Close()
+				}
 				emit(supervisorEvent{Type: "start_error", ID: cmd.ID, Error: fmt.Sprintf("create tun config: %v", err)})
 				continue
 			}
@@ -565,11 +804,17 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 			if _, err := tmp.Write(effectiveConfig); err != nil {
 				_ = tmp.Close()
 				_ = os.Remove(tmpPath)
+				if lockFile != nil {
+					_ = lockFile.Close()
+				}
 				emit(supervisorEvent{Type: "start_error", ID: cmd.ID, Error: fmt.Sprintf("write tun config: %v", err)})
 				continue
 			}
 			if err := tmp.Close(); err != nil {
 				_ = os.Remove(tmpPath)
+				if lockFile != nil {
+					_ = lockFile.Close()
+				}
 				emit(supervisorEvent{Type: "start_error", ID: cmd.ID, Error: fmt.Sprintf("close tun config: %v", err)})
 				continue
 			}
@@ -583,11 +828,20 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 			proc, err := runner.Start(tmpPath)
 			if err != nil {
 				_ = os.Remove(tmpPath)
+				if lockFile != nil {
+					_ = lockFile.Close()
+				}
 				emit(supervisorEvent{Type: "start_error", ID: cmd.ID, Error: err.Error()})
 				continue
 			}
 
-			managed := &supervisorManagedRun{proc: proc, configPath: tmpPath}
+			managed := &supervisorManagedRun{
+				proc:        proc,
+				configPath:  tmpPath,
+				fakeIPLock:  lockFile,
+				fakeIPRun:   runStatePath,
+				fakeIPBlock: block,
+			}
 			runsMu.Lock()
 			runs[cmd.ID] = managed
 			runsMu.Unlock()
@@ -595,13 +849,16 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 			emit(supervisorEvent{Type: "started", ID: cmd.ID})
 
 			wg.Add(1)
-			go func(id uint64, managed *supervisorManagedRun, statePath, inet4Range string) {
+			go func(id uint64, managed *supervisorManagedRun) {
 				defer wg.Done()
 				exitErr := <-managed.proc.Done()
 				_ = os.Remove(managed.configPath)
 				clean := managed.proc.ExitedCleanly()
-				if clean && statePath != "" {
-					_ = writeRootFakeIPState(statePath, rootFakeIPState{Inet4Range: inet4Range, Clean: true})
+				if clean && managed.fakeIPRun != "" {
+					_ = writeFakeIPRunStateFile(managed.fakeIPRun, fakeIPRunState{Block: managed.fakeIPBlock, Clean: true})
+				}
+				if managed.fakeIPLock != nil {
+					_ = managed.fakeIPLock.Close()
 				}
 				runsMu.Lock()
 				delete(runs, id)
@@ -616,7 +873,7 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 					Clean: clean,
 					Error: errStr,
 				})
-			}(cmd.ID, managed, cacheStatePath, cacheRange)
+			}(cmd.ID, managed)
 
 		case "stop":
 			runsMu.Lock()
@@ -654,60 +911,59 @@ func serveLinuxTUNSupervisor(in io.Reader, out io.Writer, exe string) error {
 	return nil
 }
 
-type rootFakeIPState struct {
-	Inet4Range string `json:"inet4_range"`
-	Clean      bool   `json:"clean"`
+// fakeIPRunState mirrors connectcore's fakeip_state.go .run record so root
+// desktop TUN runs and `sudo openrung-client --tun` share the same database,
+// lock file, and clean-close block tracking inside /root/.openrung-dns.
+type fakeIPRunState struct {
+	Block int  `json:"block"`
+	Clean bool `json:"clean"`
 }
 
-// rewritePrivilegedFakeIPCache keeps root's sing-box from opening a cache_file
-// path inside an unprivileged user's writable directory (matching
-// internal/clientstate/fakeip_cache_unix.go). It relocates enabled cache_file
-// paths into a private directory under root's home and tracks clean exits.
-func rewritePrivilegedFakeIPCache(configJSON []byte) ([]byte, string, string, error) {
+func rewritePrivilegedFakeIPCache(configJSON []byte) ([]byte, *os.File, string, int, error) {
 	root, err := user.LookupId("0")
 	if err != nil {
-		return nil, "", "", fmt.Errorf("lookup root home for DNS cache: %w", err)
+		return nil, nil, "", 0, fmt.Errorf("lookup root home for DNS cache: %w", err)
 	}
 	return rewritePrivilegedFakeIPCacheInHome(configJSON, root.HomeDir, uint32(os.Geteuid()))
 }
 
-func rewritePrivilegedFakeIPCacheInHome(configJSON []byte, homeDir string, ownerUID uint32) ([]byte, string, string, error) {
+func rewritePrivilegedFakeIPCacheInHome(configJSON []byte, homeDir string, ownerUID uint32) ([]byte, *os.File, string, int, error) {
 	var cfg map[string]any
 	if err := json.Unmarshal(configJSON, &cfg); err != nil {
-		return configJSON, "", "", nil
+		return nil, nil, "", 0, fmt.Errorf("parse sing-box config: %w", err)
 	}
 	exp, ok := cfg["experimental"].(map[string]any)
 	if !ok {
-		return configJSON, "", "", nil
+		return configJSON, nil, "", 0, nil
 	}
 	cacheFile, ok := exp["cache_file"].(map[string]any)
 	if !ok {
-		return configJSON, "", "", nil
+		return configJSON, nil, "", 0, nil
 	}
 	enabled, _ := cacheFile["enabled"].(bool)
 	rawPath, _ := cacheFile["path"].(string)
 	if !enabled || rawPath == "" {
-		return configJSON, "", "", nil
+		return configJSON, nil, "", 0, nil
 	}
 
 	homeInfo, err := os.Stat(homeDir)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("stat protected home for DNS cache: %w", err)
+		return nil, nil, "", 0, fmt.Errorf("stat protected home for DNS cache: %w", err)
 	}
 	if !homeInfo.IsDir() || homeInfo.Mode().Perm()&0o022 != 0 || !statOwnedByUID(homeInfo, ownerUID) {
-		return nil, "", "", errors.New("DNS cache requires a protected root home")
+		return nil, nil, "", 0, errors.New("DNS cache requires a protected root home")
 	}
 
 	cacheDir := filepath.Join(homeDir, ".openrung-dns")
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return nil, "", "", fmt.Errorf("prepare DNS cache directory: %w", err)
+		return nil, nil, "", 0, fmt.Errorf("prepare DNS cache directory: %w", err)
 	}
 	dirInfo, err := os.Stat(cacheDir)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("stat DNS cache directory: %w", err)
+		return nil, nil, "", 0, fmt.Errorf("stat DNS cache directory: %w", err)
 	}
 	if !dirInfo.IsDir() || dirInfo.Mode().Perm()&0o077 != 0 || !statOwnedByUID(dirInfo, ownerUID) {
-		return nil, "", "", errors.New("DNS cache directory is not private")
+		return nil, nil, "", 0, errors.New("DNS cache directory is not private")
 	}
 
 	stateDir := filepath.Dir(rawPath)
@@ -718,34 +974,82 @@ func rewritePrivilegedFakeIPCacheInHome(configJSON []byte, homeDir string, owner
 	}
 	key := sha256.Sum256([]byte(stateDir))
 	rootDBPath := filepath.Join(cacheDir, fmt.Sprintf("%x.db", key[:16]))
-	statePath := rootDBPath + ".state"
-	inet4Range := extractFakeIPInet4Range(cfg)
+	lockPath := rootDBPath + ".lock"
+	runPath := rootDBPath + ".run"
 
-	if prev, err := readRootFakeIPState(statePath); err != nil || !prev.Clean || prev.Inet4Range != inet4Range {
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, nil, "", 0, fmt.Errorf("open VPN ownership lock: %w", err)
+	}
+	lockInfo, err := lockFile.Stat()
+	if err != nil || !lockInfo.Mode().IsRegular() || !statOwnedByUID(lockInfo, ownerUID) {
+		_ = lockFile.Close()
+		return nil, nil, "", 0, errors.New("VPN ownership lock has unexpected file type or owner")
+	}
+	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, nil, "", 0, errors.New("another VPN connection is already using this installation; disconnect it first")
+		}
+		return nil, nil, "", 0, fmt.Errorf("acquire VPN ownership lock: %w", err)
+	}
+
+	block := parseFakeIPBlockFromConfig(cfg)
+	prev, err := readFakeIPRunStateFile(runPath)
+	if err == nil && prev.Clean {
+		block = prev.Block
+	} else {
+		if err == nil {
+			block = (prev.Block + 1) % fakeIPBlockCount
+		}
 		if rmErr := os.Remove(rootDBPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
-			return nil, "", "", fmt.Errorf("reset stale DNS cache: %w", rmErr)
+			_ = lockFile.Close()
+			return nil, nil, "", 0, fmt.Errorf("reset stale DNS cache: %w", rmErr)
 		}
 	}
-	if err := writeRootFakeIPState(statePath, rootFakeIPState{Inet4Range: inet4Range, Clean: false}); err != nil {
-		return nil, "", "", fmt.Errorf("record DNS cache state: %w", err)
+	if err := writeFakeIPRunStateFile(runPath, fakeIPRunState{Block: block, Clean: false}); err != nil {
+		_ = lockFile.Close()
+		return nil, nil, "", 0, fmt.Errorf("record DNS cache state: %w", err)
 	}
 
 	cacheFile["path"] = rootDBPath
+	setFakeIPBlockInConfig(cfg, block)
 	rewritten, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return nil, "", "", err
+		_ = lockFile.Close()
+		return nil, nil, "", 0, err
 	}
-	return rewritten, statePath, inet4Range, nil
+	return rewritten, lockFile, runPath, block, nil
 }
 
-func extractFakeIPInet4Range(cfg map[string]any) string {
+func fakeIPBlockRange(parent string, n int) string {
+	prefix := netip.MustParsePrefix(parent)
+	raw := prefix.Addr().As16()
+	first := prefix.Bits()
+	if prefix.Addr().Is4() {
+		first += 96
+	}
+	for i := range fakeIPBlockBits {
+		if n&(1<<(fakeIPBlockBits-1-i)) != 0 {
+			bit := first + i
+			raw[bit/8] |= 1 << (7 - bit%8)
+		}
+	}
+	addr := netip.AddrFrom16(raw)
+	if prefix.Addr().Is4() {
+		addr = addr.Unmap()
+	}
+	return netip.PrefixFrom(addr, prefix.Bits()+fakeIPBlockBits).String()
+}
+
+func parseFakeIPBlockFromConfig(cfg map[string]any) int {
 	dnsCfg, ok := cfg["dns"].(map[string]any)
 	if !ok {
-		return ""
+		return 0
 	}
 	servers, ok := dnsCfg["servers"].([]any)
 	if !ok {
-		return ""
+		return 0
 	}
 	for _, raw := range servers {
 		srv, ok := raw.(map[string]any)
@@ -753,15 +1057,40 @@ func extractFakeIPInet4Range(cfg map[string]any) string {
 			continue
 		}
 		if typ, _ := srv["type"].(string); typ == "fakeip" {
-			r, _ := srv["inet4_range"].(string)
-			return r
+			inet4, _ := srv["inet4_range"].(string)
+			for b := range fakeIPBlockCount {
+				if fakeIPBlockRange(fakeIPv4Parent, b) == inet4 {
+					return b
+				}
+			}
 		}
 	}
-	return ""
+	return 0
 }
 
-func readRootFakeIPState(path string) (rootFakeIPState, error) {
-	var state rootFakeIPState
+func setFakeIPBlockInConfig(cfg map[string]any, block int) {
+	dnsCfg, ok := cfg["dns"].(map[string]any)
+	if !ok {
+		return
+	}
+	servers, ok := dnsCfg["servers"].([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range servers {
+		srv, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if typ, _ := srv["type"].(string); typ == "fakeip" {
+			srv["inet4_range"] = fakeIPBlockRange(fakeIPv4Parent, block)
+			srv["inet6_range"] = fakeIPBlockRange(fakeIPv6Parent, block)
+		}
+	}
+}
+
+func readFakeIPRunStateFile(path string) (fakeIPRunState, error) {
+	var state fakeIPRunState
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return state, err
@@ -769,15 +1098,19 @@ func readRootFakeIPState(path string) (rootFakeIPState, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return state, err
 	}
+	if state.Block < 0 || state.Block >= fakeIPBlockCount {
+		return state, errors.New("fake-IP run state names no valid block")
+	}
 	return state, nil
 }
 
-func writeRootFakeIPState(path string, state rootFakeIPState) error {
+func writeFakeIPRunStateFile(path string, state fakeIPRunState) error {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -791,10 +1124,21 @@ func writeRootFakeIPState(path string, state rootFakeIPState) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func statOwnedByUID(info os.FileInfo, uid uint32) bool {
