@@ -140,5 +140,5 @@ func (s CredentialSchedule) Credential(bucket time.Time) Credential {
 
 // CredentialEmail is the xray user label for a bucket start.
 func CredentialEmail(bucket time.Time) string {
-	return "cred-" + bucket.UTC().Format(credentialEmailTime)
+	return credentialEmailPrefix + bucket.UTC().Format(credentialEmailTime)
 }

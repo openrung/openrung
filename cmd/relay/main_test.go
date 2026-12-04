@@ -42,6 +42,8 @@ var relayEnvironmentVariables = []string{
 	"OPENRUNG_CREDENTIAL_EPOCH",
 	"OPENRUNG_ACCESS_LEASES",
 	"OPENRUNG_ACCESS_HOST",
+	"OPENRUNG_CLIENT_MAX_TCP",
+	"OPENRUNG_CLIENT_NEW_DESTS",
 }
 
 // parseFlags runs the real registration and parsing path, so what these tests
@@ -111,6 +113,8 @@ func TestFlagSurfaceAndDefaultsAreStable(t *testing.T) {
 		"credential-rotation":  "true",
 		"credential-epoch":     "",
 		"access-leases":        "true",
+		"client-max-tcp":       "128",
+		"client-new-dests":     "2/200",
 	}
 
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
@@ -309,6 +313,12 @@ func TestMalformedFlagValuesAreRejected(t *testing.T) {
 		// silently publish the wrong endpoint behind a port mapping.
 		"zero public port":         {"-public-port", "0"},
 		"out-of-range public port": {"-public-port", "70000"},
+		"zero client tcp cap":      {"-client-max-tcp", "0"},
+		"new dests without burst":  {"-client-new-dests", "2"},
+		"zero new dest rate":       {"-client-new-dests", "0/200"},
+		"negative new dest burst":  {"-client-new-dests", "2/-3"},
+		"non-numeric new dests":    {"-client-new-dests", "fast"},
+		"non-numeric client cap":   {"-client-max-tcp", "lots"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := parseFlags(t, args...).engineConfig(); err == nil {
@@ -865,5 +875,44 @@ func TestAccessHostFlagMapsOntoEngineConfig(t *testing.T) {
 	}
 	if cfg, err := flags.engineConfig(); err != nil || cfg.AccessHost != "2001:db8:1::20" {
 		t.Fatalf("OPENRUNG_ACCESS_HOST not passed through: %q, %v", cfg.AccessHost, err)
+	}
+}
+
+// Per-client limits default on, take a count (RATE/BURST for new
+// destinations) or "off", and read their env vars like every other env-backed
+// default.
+func TestClientLimitFlagsMapOntoEngineConfig(t *testing.T) {
+	cfg, err := parseFlags(t, "-mode", "direct").engineConfig()
+	if err != nil {
+		t.Fatalf("engineConfig: %v", err)
+	}
+	if cfg.ClientMaxTCP != relayruntime.DefaultClientMaxTCP || cfg.ClientNewDestRate != relayruntime.DefaultClientNewDestRate || cfg.ClientNewDestBurst != relayruntime.DefaultClientNewDestBurst {
+		t.Fatalf("default limits = %d TCP, %d/%d new destinations; want %d, %d/%d", cfg.ClientMaxTCP, cfg.ClientNewDestRate, cfg.ClientNewDestBurst, relayruntime.DefaultClientMaxTCP, relayruntime.DefaultClientNewDestRate, relayruntime.DefaultClientNewDestBurst)
+	}
+	cfg, err = parseFlags(t, "-mode", "direct", "-client-max-tcp", "20", "-client-new-dests", "off").engineConfig()
+	if err != nil {
+		t.Fatalf("engineConfig: %v", err)
+	}
+	if cfg.ClientMaxTCP != 20 || cfg.ClientNewDestRate >= 0 {
+		t.Fatalf("limits = %d TCP, new-destination rate %d; want 20 and off", cfg.ClientMaxTCP, cfg.ClientNewDestRate)
+	}
+	for _, name := range relayEnvironmentVariables {
+		t.Setenv(name, "")
+	}
+	t.Setenv("OPENRUNG_CLIENT_MAX_TCP", "off")
+	t.Setenv("OPENRUNG_CLIENT_NEW_DESTS", " 5/60 ")
+	flags := &cliFlags{}
+	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	flags.register(fs, "")
+	if err := fs.Parse([]string{"-mode", "direct"}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg, err = flags.engineConfig()
+	if err != nil {
+		t.Fatalf("engineConfig: %v", err)
+	}
+	if cfg.ClientMaxTCP >= 0 || cfg.ClientNewDestRate != 5 || cfg.ClientNewDestBurst != 60 {
+		t.Fatalf("env limits = %d TCP, %d/%d new destinations; want off and 5/60", cfg.ClientMaxTCP, cfg.ClientNewDestRate, cfg.ClientNewDestBurst)
 	}
 }

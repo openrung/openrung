@@ -57,14 +57,18 @@ func (b *lockedBuffer) String() string {
 
 // startE2ERelay renders and starts a relay xray whose Reality dest is a local
 // TLS server (so the handshake needs no internet) and installs one credential.
-func startE2ERelay(t *testing.T, xrayPath string, guard bool, credential Credential) *e2eRelay {
+func startE2ERelay(t *testing.T, xrayPath string, guard bool, credential Credential, options ...func(*XrayConfigInput)) *e2eRelay {
 	t.Helper()
-	return startE2ERelayOn(t, xrayPath, "127.0.0.1", guard, credential)
+	return startE2ERelayOn(t, xrayPath, "127.0.0.1", guard, credential, options...)
 }
+
+// gatedLeases renders the relay config a session with per-client limits
+// runs: see XrayConfigInput.GatedLeases.
+func gatedLeases(input *XrayConfigInput) { input.GatedLeases = true }
 
 // startE2ERelayOn is startE2ERelay with the public inbound bound to
 // listenHost; clients still dial 127.0.0.1 until the caller changes dialHost.
-func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, credential Credential) *e2eRelay {
+func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, credential Credential, options ...func(*XrayConfigInput)) *e2eRelay {
 	t.Helper()
 	dest := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "dest") }))
 	dest.StartTLS()
@@ -76,7 +80,7 @@ func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, cred
 		t.Fatalf("generate Reality keys: %v", err)
 	}
 	relay := &e2eRelay{dialHost: "127.0.0.1", listenPort: freeLoopbackPort(t), apiPort: freeLoopbackPort(t), publicKey: keys.PublicKey, log: &lockedBuffer{}}
-	config, err := BuildXrayConfig(XrayConfigInput{
+	input := XrayConfigInput{
 		ListenHost:         listenHost,
 		ListenPort:         relay.listenPort,
 		APIPort:            relay.apiPort,
@@ -86,7 +90,11 @@ func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, cred
 		RealityPrivateKey:  keys.PrivateKey,
 		ShortID:            "0123456789abcdef",
 		disableEgressGuard: !guard,
-	})
+	}
+	for _, option := range options {
+		option(&input)
+	}
+	config, err := BuildXrayConfig(input)
 	if err != nil {
 		t.Fatalf("build relay config: %v", err)
 	}
