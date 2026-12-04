@@ -435,21 +435,6 @@ not need to match.
   `off` removes it). The desktop volunteer app never changes the host
   firewall.
 
-- **Per-client limits:** in direct mode the relay caps each access-lease
-  client at 128 concurrent TCP connections, and bounds how fast it may reach
-  new destinations. A destination (address and port, TCP or UDP) the client
-  has not used in the last ten minutes takes one token from a bucket of 200
-  that refills at 2 a second; a destination it already uses costs nothing.
-  Connections and datagrams past a limit are refused; existing ones carry
-  on. The relay sends each lease client's traffic through a loopback SOCKS5
-  gate in the relay process, which counts per client and dials out itself,
-  and logs only the client's lease label and which limit it reached. A
-  connection that outlives its lease reaches nothing new.
-  `OPENRUNG_CLIENT_MAX_TCP` sets the cap and `OPENRUNG_CLIENT_NEW_DESTS` the
-  rate and bucket as `RATE/BURST` (`off` removes either); with both off the
-  gate does not start. It works beside the host's new-destination rate
-  limit above, which covers the relay as a whole.
-
 - **Access address (optional):** `OPENRUNG_ACCESS_HOST` names one
   extra IPv6 (or, see below, IPv4) address, distinct from the relay's primary
   address and its `OPENRUNG_PUBLIC_HOST`, that the relay serves on the same listener and

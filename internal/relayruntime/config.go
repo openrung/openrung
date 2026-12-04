@@ -42,12 +42,6 @@ const xrayAPIInboundTag = "api-in"
 // refused destinations to.
 const xrayBlockOutboundTag = "block"
 
-// xrayDirectOutboundTag names the freedom outbound.
-const xrayDirectOutboundTag = "direct"
-
-// credentialEmailPrefix prefixes the rotating shared credentials' labels.
-const credentialEmailPrefix = "cred-"
-
 // egressGuardCIDRs are destinations a relay never dials on a client's behalf:
 // its own loopback (where the management API listens), the unspecified
 // addresses (which the kernel treats as loopback), and the private,
@@ -87,21 +81,11 @@ type XrayConfigInput struct {
 	// be empty only when APIPort is set: the relay then admits nobody until
 	// it adds credentials at runtime through the management API.
 	ClientID string
-	// APIPort, when non-zero, enables xray's management API (HandlerService
-	// and RoutingService, for runtime user and per-client routing changes —
-	// nothing more is exposed) on a loopback
+	// APIPort, when non-zero, enables xray's management API (HandlerService,
+	// for runtime user changes — nothing more is exposed) on a loopback
 	// inbound at 127.0.0.1:APIPort. Zero renders today's static single-client
 	// config with no API surface at all.
 	APIPort int
-	// GatedLeases is set when each access lease's traffic is to leave through
-	// its own per-client outbound and routing rule (XrayAPI.AddClientEgress).
-	// The config then routes only the shared credentials to the direct
-	// outbound and makes the blackhole the default, so a lease user without
-	// its rule reaches nothing. That covers a lease that was removed while a
-	// connection it authenticated is still open: xray does not close such a
-	// connection, and a multiplexed one can open new streams. Needs APIPort
-	// and no static ClientID.
-	GatedLeases bool
 	// disableEgressGuard drops the routing rules that stop a client from
 	// reaching the relay host's own loopback, private and link-local
 	// destinations — and, with APIPort set, the management port on any
@@ -136,9 +120,6 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 	}
 	if input.APIPort != 0 && input.APIPort == input.ListenPort {
 		return nil, errors.New("api port must differ from the listen port")
-	}
-	if input.GatedLeases && (input.APIPort == 0 || input.ClientID != "") {
-		return nil, errors.New("gated leases need the management API and no static client ID")
 	}
 	if input.Flow == "" {
 		return nil, errors.New("flow is required")
@@ -197,14 +178,16 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 				},
 			},
 		},
-	}
-	// xray sends what no routing rule matches to the first outbound.
-	direct := map[string]any{"tag": xrayDirectOutboundTag, "protocol": "freedom"}
-	block := map[string]any{"tag": xrayBlockOutboundTag, "protocol": "blackhole"}
-	if input.GatedLeases {
-		cfg["outbounds"] = []any{block, direct}
-	} else {
-		cfg["outbounds"] = []any{direct, block}
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "direct",
+				"protocol": "freedom",
+			},
+			map[string]any{
+				"tag":      xrayBlockOutboundTag,
+				"protocol": "blackhole",
+			},
+		},
 	}
 	// The egress guard. A relay's only outbound is freedom, which dials
 	// whatever a client asks for — including the relay host itself. Domain
@@ -255,14 +238,12 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 		// The standard xray management layout: the "api" object registers the
 		// gRPC service and implicitly creates an outbound handler tagged
 		// "api"; a loopback dokodemo inbound accepts the client connections and
-		// a routing rule steers exactly that inbound to it. HandlerService
-		// carries rotation's user changes and the per-client outbounds;
-		// RoutingService carries the per-client routing rules (see
-		// XrayAPI.AddClientEgress). Per-user statistics stay off: they would be
-		// a counter per retired credential that nothing reads.
+		// a routing rule steers exactly that inbound to it. Only HandlerService
+		// is registered — rotation needs nothing else, and per-user statistics
+		// would be a counter per retired credential that nothing reads.
 		cfg["api"] = map[string]any{
 			"tag":      "api",
-			"services": []string{"HandlerService", "RoutingService"},
+			"services": []string{"HandlerService"},
 		}
 		cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
 			"tag":      xrayAPIInboundTag,
@@ -277,17 +258,6 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 			"type":        "field",
 			"inboundTag":  []string{xrayAPIInboundTag},
 			"outboundTag": "api",
-		})
-	}
-	if input.GatedLeases {
-		// The only static route out for a client: the shared credentials.
-		// Each lease's own rule is appended after this one at runtime, and
-		// anything left over meets the blackhole default.
-		rules = append(rules, map[string]any{
-			"type":        "field",
-			"inboundTag":  []string{XrayInboundTag},
-			"user":        []string{"regexp:^" + credentialEmailPrefix},
-			"outboundTag": xrayDirectOutboundTag,
 		})
 	}
 	cfg["routing"] = map[string]any{
