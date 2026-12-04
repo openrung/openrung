@@ -52,8 +52,8 @@ const (
 	// DestMemory is how long after its last use a destination still counts
 	// as one the client already uses.
 	DestMemory = 10 * time.Minute
-	// UDPFlowIdle is how long after an association last sent to a destination
-	// it still accepts that destination's replies.
+	// UDPFlowIdle is how long after a UDP flow's last datagram, in either
+	// direction, its association still accepts the destination's replies.
 	UDPFlowIdle = 60 * time.Second
 )
 
@@ -149,10 +149,12 @@ type clientUsage struct {
 	tcp    int
 	assocs int
 	// tokens is the new-destination bucket as of filled; dests holds when
-	// the client last used each destination it has paid for.
+	// the client last used each destination it has paid for; open counts its
+	// TCP connections to a destination, which stays in use while any is open.
 	tokens float64
 	filled time.Time
 	dests  map[netip.AddrPort]time.Time
+	open   map[netip.AddrPort]int
 	logged map[string]time.Time
 }
 
@@ -478,9 +480,11 @@ func (g *EgressGate) connect(conn net.Conn, client string, dest socksDest) {
 		_ = writeSocksReply(conn, code, netip.AddrPort{})
 		return
 	}
-	// A destination stays in use for as long as its connection is open.
+	// A destination stays in use for as long as a connection to it is open.
 	if remote, ok := target.RemoteAddr().(*net.TCPAddr); ok {
-		defer g.touchDest(client, plainAddrPort(remote.AddrPort()))
+		dest := plainAddrPort(remote.AddrPort())
+		g.holdDest(client, dest, 1)
+		defer g.holdDest(client, dest, -1)
 	}
 	defer target.Close()
 	if err := writeSocksReply(conn, socksReplySucceeded, netip.AddrPort{}); err != nil {
@@ -549,10 +553,11 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 
 	var mu sync.Mutex
 	var peer netip.AddrPort // xray's end, learned from the first datagram
-	// flows holds when this association last sent to each destination, and
-	// when the gate last admitted it. Only those destinations' replies come
-	// back, and only within UDPFlowIdle of the last send.
-	type flow struct{ sent, admitted time.Time }
+	// flows holds when this association last exchanged a datagram with each
+	// destination it sent to, and when the gate last admitted it. Only those
+	// destinations' replies come back, and only while the flow is active:
+	// within UDPFlowIdle of its last datagram in either direction.
+	type flow struct{ active, admitted time.Time }
 	flows := map[netip.AddrPort]flow{}
 
 	go func() {
@@ -563,11 +568,26 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 				return
 			}
 			from = plainAddrPort(from)
+			now := g.now()
 			mu.Lock()
-			to, last := peer, flows[from].sent
+			to := peer
+			f, known := flows[from]
+			live := known && now.Sub(f.active) < UDPFlowIdle
+			keep := live && now.Sub(f.admitted) >= UDPFlowIdle
+			if live {
+				f.active = now
+				if keep {
+					f.admitted = now
+				}
+				flows[from] = f
+			}
 			mu.Unlock()
-			if !to.IsValid() || g.now().Sub(last) >= UDPFlowIdle {
+			if !to.IsValid() || !live {
 				continue
+			}
+			if keep {
+				// A flow that only receives is still using its destination.
+				g.keepDest(client, from)
 			}
 			packet := appendSocksAddr([]byte{0, 0, 0}, from)
 			packet = append(packet, buf[:n]...)
@@ -585,7 +605,7 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 		f, known := flows[target]
 		if !known && len(flows) >= gateAssociationFlows {
 			for dest, old := range flows {
-				if now.Sub(old.sent) >= UDPFlowIdle {
+				if now.Sub(old.active) >= UDPFlowIdle {
 					delete(flows, dest)
 				}
 			}
@@ -601,8 +621,8 @@ func (g *EgressGate) associate(ctrl net.Conn, client string) {
 			}
 			f.admitted = now
 		}
-		f.sent = now
 		mu.Lock()
+		f.active = now
 		flows[target] = f
 		mu.Unlock()
 		_, err := egress.WriteToUDPAddrPort(payload, target)
@@ -700,6 +720,7 @@ func (g *EgressGate) usage(client string) *clientUsage {
 			tokens: float64(g.Limits.burst()),
 			filled: g.now(),
 			dests:  map[netip.AddrPort]time.Time{},
+			open:   map[netip.AddrPort]int{},
 			logged: map[string]time.Time{},
 		}
 		g.clients[client] = u
@@ -756,7 +777,7 @@ func (g *EgressGate) admitDest(client string, dest netip.AddrPort) bool {
 	defer g.mu.Unlock()
 	now := g.now()
 	u := g.usage(client)
-	if last, ok := u.dests[dest]; !ok || now.Sub(last) >= DestMemory {
+	if last, ok := u.dests[dest]; u.open[dest] == 0 && (!ok || now.Sub(last) >= DestMemory) {
 		g.refillLocked(u, now)
 		if u.tokens < 1 {
 			g.refusedLocked(client, "new destinations", g.Limits.newDests())
@@ -768,14 +789,31 @@ func (g *EgressGate) admitDest(client string, dest netip.AddrPort) bool {
 	return true
 }
 
-// touchDest marks a destination client already uses as used now.
-func (g *EgressGate) touchDest(client string, dest netip.AddrPort) {
+// keepDest marks a destination client already uses as used now.
+func (g *EgressGate) keepDest(client string, dest netip.AddrPort) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if u := g.clients[client]; u != nil {
 		if _, ok := u.dests[dest]; ok {
 			u.dests[dest] = g.now()
 		}
+	}
+}
+
+// holdDest counts a TCP connection of client's to dest opening (+1) or
+// closing (-1). The destination was admitted when the connection was dialled;
+// it is not forgotten while a connection is open, and its DestMemory runs
+// from when the last one closes.
+func (g *EgressGate) holdDest(client string, dest netip.AddrPort, delta int) {
+	if g.Limits.NewDestRate <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	u := g.usage(client)
+	u.dests[dest] = g.now()
+	if u.open[dest] += delta; u.open[dest] <= 0 {
+		delete(u.open, dest)
 	}
 }
 
@@ -788,7 +826,7 @@ func (g *EgressGate) pruneLocked(client string, now time.Time) {
 		return
 	}
 	for dest, last := range u.dests {
-		if now.Sub(last) >= DestMemory {
+		if now.Sub(last) >= DestMemory && u.open[dest] == 0 {
 			delete(u.dests, dest)
 		}
 	}

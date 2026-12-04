@@ -5,11 +5,15 @@ package relayruntime
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +63,7 @@ func TestClientEgressCapsALeaseOnRealXray(t *testing.T) {
 		t.Fatalf("echo: %v", err)
 	}
 
-	relay := startE2ERelay(t, xrayPath, false, shared)
+	relay := startE2ERelay(t, xrayPath, false, shared, gatedLeases)
 	gate := &EgressGate{Limits: ClientLimits{MaxTCP: 2}, allowGuarded: true}
 	if err := gate.Start(context.Background()); err != nil {
 		t.Fatalf("start gate: %v", err)
@@ -90,12 +94,24 @@ func TestClientEgressCapsALeaseOnRealXray(t *testing.T) {
 		t.Fatal("a third lease connection passed a cap of two")
 	}
 
-	// Removing the lease's egress leaves it on the default outbound.
+	// The shared credential leaves directly, uncounted.
+	sharedProxy := startE2EClient(t, xrayPath, relay, shared.ID)
+	for i := range 3 {
+		if _, ok := holdThrough(t, sharedProxy, echo); !ok {
+			t.Fatalf("shared-credential connection %d failed:\n%s", i+1, relay.log.String())
+		}
+	}
+	if !waitForRoute(relay, echo, xrayDirectOutboundTag, 3) {
+		t.Fatalf("shared-credential traffic did not leave directly:\n%s", relay.log.String())
+	}
+
+	// A lease without its egress reaches nothing: it does not fall back to
+	// the direct outbound.
 	if err := relay.api.RemoveClientEgress(ctx, lease.Email); err != nil {
 		t.Fatalf("RemoveClientEgress: %v", err)
 	}
-	if _, ok := holdThrough(t, proxy, echo); !ok {
-		t.Fatal("lease connection failed after its egress was removed")
+	if _, ok := holdThrough(t, proxy, echo); ok {
+		t.Fatal("a lease connected after its egress was removed")
 	}
 }
 
@@ -109,7 +125,7 @@ func TestClientEgressKeepsTheGuardOnRealXray(t *testing.T) {
 	shared := Credential{ID: "11111111-2222-4333-8444-555555555555", Email: "cred-20260917T140000Z"}
 	lease := Credential{ID: "44444444-2222-4333-8444-555555555555", Email: "lease-0123456789abcdef0123456789abcdef"}
 
-	relay := startE2ERelay(t, xrayPath, true, shared)
+	relay := startE2ERelay(t, xrayPath, true, shared, gatedLeases)
 	gate := &EgressGate{Limits: ClientLimits{MaxTCP: 8}}
 	if err := gate.Start(context.Background()); err != nil {
 		t.Fatalf("start gate: %v", err)
@@ -151,7 +167,7 @@ func TestClientEgressBudgetsNewDestinationsOnRealXray(t *testing.T) {
 		echoes[i] = echo
 	}
 
-	relay := startE2ERelay(t, xrayPath, false, shared)
+	relay := startE2ERelay(t, xrayPath, false, shared, gatedLeases)
 	// The rate is as low as it goes, so no token returns during the test.
 	gate := &EgressGate{Limits: ClientLimits{NewDestRate: 1, NewDestBurst: 2}, allowGuarded: true, now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
 	if err := gate.Start(context.Background()); err != nil {
@@ -183,5 +199,125 @@ func TestClientEgressBudgetsNewDestinationsOnRealXray(t *testing.T) {
 	sharedProxy := startE2EClient(t, xrayPath, relay, shared.ID)
 	if _, ok := holdThrough(t, sharedProxy, echoes[2]); !ok {
 		t.Fatal("the shared credential's connection failed")
+	}
+}
+
+// startE2EMuxUDPClient runs a client xray that carries UDP to each of dests
+// over one multiplexed connection to the relay, and returns the local UDP
+// address that forwards to each.
+func startE2EMuxUDPClient(t *testing.T, xrayPath string, relay *e2eRelay, clientID string, dests ...netip.AddrPort) []*net.UDPAddr {
+	t.Helper()
+	var inbounds []any
+	var locals []*net.UDPAddr
+	for i, dest := range dests {
+		probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("reserve udp port: %v", err)
+		}
+		local := probe.LocalAddr().(*net.UDPAddr)
+		probe.Close()
+		locals = append(locals, local)
+		inbounds = append(inbounds, map[string]any{
+			"tag": fmt.Sprint("udp-in-", i), "listen": "127.0.0.1", "port": local.Port, "protocol": "dokodemo-door",
+			"settings": map[string]any{"address": dest.Addr().String(), "port": dest.Port(), "network": "udp"},
+		})
+	}
+	config, err := json.Marshal(map[string]any{
+		"log":      map[string]any{"loglevel": "warning"},
+		"inbounds": inbounds,
+		"outbounds": []any{map[string]any{
+			"protocol": "vless",
+			"settings": map[string]any{"vnext": []any{map[string]any{
+				"address": relay.dialHost, "port": relay.listenPort,
+				"users": []any{map[string]any{"id": clientID, "encryption": "none", "flow": "xtls-rprx-vision"}},
+			}}},
+			"streamSettings": map[string]any{
+				"network": "tcp", "security": "reality",
+				"realitySettings": map[string]any{
+					"serverName": "www.cloudflare.com", "fingerprint": "chrome",
+					"publicKey": relay.publicKey, "shortId": "0123456789abcdef",
+				},
+			},
+			"mux": map[string]any{"enabled": true, "concurrency": -1, "xudpConcurrency": 16, "xudpProxyUDP443": "allow"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal client config: %v", err)
+	}
+	configPath := filepath.Join(t.TempDir(), "client.json")
+	if err := os.WriteFile(configPath, config, 0o600); err != nil {
+		t.Fatalf("write client config: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := NewXrayCommand(ctx, xrayPath, "run", "-config", configPath)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start client xray: %v", err)
+	}
+	t.Cleanup(func() { cancel(); _ = cmd.Wait() })
+	return locals
+}
+
+// udpEchoes reports whether a datagram sent to addr comes back, trying for
+// up to wait.
+func udpEchoes(t *testing.T, addr *net.UDPAddr, payload string, wait time.Duration) bool {
+	t.Helper()
+	conn, err := net.DialUDP("udp4", nil, addr)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer conn.Close()
+	buf := make([]byte, 2048)
+	for deadline := time.Now().Add(wait); time.Now().Before(deadline); {
+		if _, err := conn.Write([]byte(payload)); err != nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if n, err := conn.Read(buf); err == nil && string(buf[:n]) == payload {
+			return true
+		}
+	}
+	return false
+}
+
+// Removing a lease does not close the connections it already holds, and a
+// multiplexed one can open new streams. Those must not leave ungated.
+func TestClientEgressFailsClosedAfterLeaseRemovalOnRealXray(t *testing.T) {
+	xrayPath := requireXray(t)
+	shared := Credential{ID: "11111111-2222-4333-8444-555555555555", Email: "cred-20260917T140000Z"}
+	lease := Credential{ID: "44444444-2222-4333-8444-555555555555", Email: "lease-0123456789abcdef0123456789abcdef"}
+	a, b, c := startUDPEcho(t), startUDPEcho(t), startUDPEcho(t)
+
+	relay := startE2ERelay(t, xrayPath, false, shared, gatedLeases)
+	gate := &EgressGate{Limits: ClientLimits{NewDestRate: 1, NewDestBurst: 1}, allowGuarded: true, now: func() time.Time { return time.Unix(1_700_000_000, 0) }}
+	if err := gate.Start(context.Background()); err != nil {
+		t.Fatalf("start gate: %v", err)
+	}
+	defer gate.Close()
+	ctx := context.Background()
+	if err := relay.api.AddClientEgress(ctx, lease.Email, gate.Endpoint()); err != nil {
+		t.Fatalf("AddClientEgress: %v", err)
+	}
+	if err := relay.api.AddUser(ctx, lease); err != nil {
+		t.Fatalf("install lease: %v", err)
+	}
+
+	locals := startE2EMuxUDPClient(t, xrayPath, relay, lease.ID, a, b, c)
+	if !udpEchoes(t, locals[0], "first", 10*time.Second) {
+		t.Fatalf("lease UDP within its budget failed:\n%s", relay.log.String())
+	}
+	if udpEchoes(t, locals[1], "second", 2*time.Second) {
+		t.Fatal("a second new destination passed a bucket of one")
+	}
+
+	if err := relay.api.RemoveUser(ctx, lease.Email); err != nil {
+		t.Fatalf("remove lease: %v", err)
+	}
+	if err := relay.api.RemoveClientEgress(ctx, lease.Email); err != nil {
+		t.Fatalf("RemoveClientEgress: %v", err)
+	}
+	if udpEchoes(t, locals[2], "after removal", 3*time.Second) {
+		t.Fatalf("a removed lease's open connection reached a new destination:\n%s", relay.log.String())
 	}
 }

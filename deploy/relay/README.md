@@ -443,7 +443,8 @@ not need to match.
   Connections and datagrams past a limit are refused; existing ones carry
   on. The relay sends each lease client's traffic through a loopback SOCKS5
   gate in the relay process, which counts per client and dials out itself,
-  and logs only the client's lease label and which limit it reached.
+  and logs only the client's lease label and which limit it reached. A
+  connection that outlives its lease reaches nothing new.
   `OPENRUNG_CLIENT_MAX_TCP` sets the cap and `OPENRUNG_CLIENT_NEW_DESTS` the
   rate and bucket as `RATE/BURST` (`off` removes either); with both off the
   gate does not start. It works beside the host's new-destination rate

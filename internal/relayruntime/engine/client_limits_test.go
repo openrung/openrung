@@ -4,7 +4,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -140,6 +143,30 @@ func TestDirectSessionGatesLeaseEgress(t *testing.T) {
 	if gate.Addr == "" || gate.Secret == "" {
 		t.Fatalf("lease egress got no gate endpoint: %+v", gate)
 	}
+	// The session's xray drops what no rule routes, so a lease without its
+	// egress cannot leave directly.
+	if first := firstOutbound(t, eng); first != "blackhole" {
+		t.Fatalf("default outbound of a gated session = %q, want blackhole", first)
+	}
+}
+
+// firstOutbound returns the protocol of the default outbound in the xray
+// config the session wrote.
+func firstOutbound(t *testing.T, eng *Engine) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(eng.cfg.ConfigDir, "openrung-volunteer-xray.json"))
+	if err != nil {
+		t.Fatalf("read xray config: %v", err)
+	}
+	var cfg struct {
+		Outbounds []struct {
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.Outbounds) == 0 {
+		t.Fatalf("xray config outbounds: %v", err)
+	}
+	return cfg.Outbounds[0].Protocol
 }
 
 // With both limits off there is no gate and no per-client egress.
@@ -160,5 +187,8 @@ func TestDirectSessionWithoutLimitsLeavesEgressAlone(t *testing.T) {
 		if strings.HasPrefix(call, "egress ") {
 			t.Fatalf("limits off but a lease got a gated egress: %q", calls)
 		}
+	}
+	if first := firstOutbound(t, eng); first != "freedom" {
+		t.Fatalf("default outbound of an ungated session = %q, want freedom", first)
 	}
 }

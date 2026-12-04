@@ -345,40 +345,82 @@ func TestEgressGateBudgetsNewDestinationsPerClient(t *testing.T) {
 	}
 }
 
-// An open connection keeps its destination in use, however long it lasts.
+// An open connection keeps its destination in use, however long it lasts and
+// whatever the sweep does meanwhile; the destination's memory runs from when
+// its last connection closes.
 func TestEgressGateKeepsAnOpenDestinationInUse(t *testing.T) {
 	clock := newTestClock()
 	gate, _ := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 1}, clock.Now)
 	ep := gate.Endpoint()
 	a := startGateEchoServer(t)
-	held, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, a)
+	connect := func(dest netip.AddrPort) (net.Conn, byte) {
+		t.Helper()
+		conn, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, dest)
+		if code == socksReplySucceeded {
+			echoOnce(t, conn, "ping")
+		}
+		return conn, code
+	}
+	open := func() int {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		return gate.clients["lease-a"].open[a]
+	}
+	waitOpen := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); open() != want; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("open connections to the destination = %d, want %d", open(), want)
+			}
+		}
+	}
+
+	held, code := connect(a)
 	if code != socksReplySucceeded {
 		t.Fatalf("connect reply %d", code)
 	}
-	echoOnce(t, held, "held")
+	waitOpen(1)
 	clock.Advance(2 * DestMemory)
-	held.Close()
-	// The close marks a as used; wait for the gate to see it.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		gate.mu.Lock()
-		last := gate.clients["lease-a"].dests[a]
-		tcp := gate.clients["lease-a"].tcp
-		gate.mu.Unlock()
-		if tcp == 0 && last.Equal(clock.Now()) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("closing the connection did not mark its destination used")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// The bucket refilled meanwhile; spend it, then a must still be free.
-	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, startGateEchoServer(t)); code != socksReplySucceeded {
+	gate.sweep()
+	// The bucket refilled meanwhile; spend it, so only a free destination
+	// can connect.
+	if conn, code := connect(startGateEchoServer(t)); code != socksReplySucceeded {
 		t.Fatalf("new destination reply %d", code)
+	} else {
+		conn.Close()
 	}
-	if _, code, _ := socksDial(t, ep, "lease-a", ep.Secret, socksCmdConnect, a); code != socksReplySucceeded {
-		t.Fatalf("reconnect to a destination just in use got reply %d", code)
+	second, code := connect(a)
+	if code != socksReplySucceeded {
+		t.Fatalf("a second connection to a destination in use got reply %d", code)
+	}
+	waitOpen(2)
+
+	held.Close()
+	second.Close()
+	waitOpen(0)
+	// Closed just now: still in use for DestMemory, then new again.
+	clock.Advance(DestMemory - time.Second)
+	gate.sweep()
+	if conn, code := connect(startGateEchoServer(t)); code != socksReplySucceeded {
+		t.Fatalf("new destination reply %d", code)
+	} else {
+		conn.Close()
+	}
+	if conn, code := connect(a); code != socksReplySucceeded {
+		t.Fatalf("reconnect within DestMemory of the close got reply %d", code)
+	} else {
+		conn.Close()
+	}
+	waitOpen(0)
+	clock.Advance(DestMemory)
+	gate.sweep()
+	if conn, code := connect(startGateEchoServer(t)); code != socksReplySucceeded {
+		t.Fatalf("new destination reply %d", code)
+	} else {
+		conn.Close()
+	}
+	if _, code := connect(a); code != socksReplyNotAllowed {
+		t.Fatalf("a destination closed for DestMemory got reply %d from an empty bucket, want not allowed", code)
 	}
 }
 
@@ -579,6 +621,78 @@ func TestEgressGateResolvesUDPNames(t *testing.T) {
 		} else if at != first {
 			t.Fatalf("the flow moved from %v to %v", first, at)
 		}
+	}
+}
+
+// A flow stays open to replies while datagrams move in either direction, so
+// one that only receives is not cut off; once idle it closes.
+func TestEgressGateKeepsAReceivingUDPFlowOpen(t *testing.T) {
+	clock := newTestClock()
+	gate, _ := startTestGate(t, ClientLimits{NewDestRate: 1, NewDestBurst: 1}, clock.Now)
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer server.Close()
+	dest := server.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	assoc := openAssociation(t, gate, "lease-a")
+	packet := append(appendSocksAddr([]byte{0, 0, 0}, dest), "hello"...)
+	if _, err := assoc.conn.WriteToUDPAddrPort(packet, assoc.relay); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	buf := make([]byte, 2048)
+	_ = server.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, client, err := server.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("server never heard from the client: %v", err)
+	}
+	// reply sends one datagram from the server and reports whether the
+	// client receives it.
+	reply := func(payload string) bool {
+		t.Helper()
+		if _, err := server.WriteToUDPAddrPort([]byte(payload), client); err != nil {
+			t.Fatalf("server send: %v", err)
+		}
+		_ = assoc.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		for {
+			n, _, err := assoc.conn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return false
+			}
+			if _, got, err := parseSocksUDP(buf[:n]); err == nil && string(got) == payload {
+				return true
+			}
+		}
+	}
+
+	if !reply("at 0s") {
+		t.Fatal("the first reply was dropped")
+	}
+	// Receive-only for ten minutes, a reply every half minute.
+	for i := 1; i <= 20; i++ {
+		clock.Advance(UDPFlowIdle / 2)
+		if !reply(fmt.Sprint("reply ", i)) {
+			t.Fatalf("reply %d was dropped %v after the client last sent", i, time.Duration(i)*UDPFlowIdle/2)
+		}
+	}
+	// The destination stayed in use all along: sending again is free even
+	// though the bucket of one is spent and DestMemory has passed.
+	gate.mu.Lock()
+	gate.clients["lease-a"].tokens = 0
+	gate.clients["lease-a"].filled = clock.Now()
+	gate.mu.Unlock()
+	if _, err := assoc.conn.WriteToUDPAddrPort(packet, assoc.relay); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	_ = server.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := server.ReadFromUDPAddrPort(buf); err != nil {
+		t.Fatalf("a datagram to a destination in use was refused: %v", err)
+	}
+
+	clock.Advance(UDPFlowIdle)
+	if reply("late") {
+		t.Fatal("a reply passed after the flow went idle")
 	}
 }
 

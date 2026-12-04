@@ -35,7 +35,10 @@ func (c Config) clientLimits() relayruntime.ClientLimits {
 
 // limitedUsers sends every lease credential's traffic through the session's
 // egress gate. A lease's outbound and routing rule go in before its user and
-// come out after it, so the user never egresses ungated.
+// come out after it. The session's xray drops a lease user's traffic that no
+// rule routes (relayruntime.XrayConfigInput.GatedLeases), so neither a lease
+// whose egress is not in yet nor a connection that outlives its removed
+// lease egresses ungated.
 type limitedUsers struct {
 	relayruntime.XrayUserManager
 	egress relayruntime.ClientEgressManager
