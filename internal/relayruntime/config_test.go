@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewXrayCommandSanitizesOpenRungEnvironment(t *testing.T) {
@@ -144,7 +145,7 @@ func TestGenerateUUID(t *testing.T) {
 }
 
 // With APIPort set the config gains xray's management layout — the api
-// object with HandlerService only, a loopback dokodemo inbound and the
+// object with HandlerService and RoutingService only, a loopback dokodemo inbound and the
 // routing rule to it — and may omit the static client entirely, leaving an
 // empty (not null) client list for runtime credentials. Without it the config
 // carries no API surface.
@@ -181,8 +182,8 @@ func TestBuildXrayConfigWithManagementAPI(t *testing.T) {
 			t.Fatalf("config carries %q, which nothing reads: %s", key, raw)
 		}
 	}
-	if services := cfg["api"].(map[string]any)["services"].([]any); len(services) != 1 || services[0] != "HandlerService" {
-		t.Fatalf("api services = %v, want HandlerService only", services)
+	if services := cfg["api"].(map[string]any)["services"].([]any); len(services) != 2 || services[0] != "HandlerService" || services[1] != "RoutingService" {
+		t.Fatalf("api services = %v, want HandlerService and RoutingService only", services)
 	}
 	assertEgressGuard(t, cfg, 10085)
 	inbounds := cfg["inbounds"].([]any)
@@ -347,4 +348,84 @@ func TestBuildXrayConfigBlocksP2PWithoutTheEgressGuard(t *testing.T) {
 		t.Fatalf("unguarded config has %d rules, want the three peer-to-peer rules only: %v", len(rules), rules)
 	}
 	assertP2PBlock(t, rules)
+}
+
+// With gated leases the blackhole is the default outbound and the shared
+// credentials are the only users routed out directly, so a lease user with no
+// rule of its own reaches nothing.
+func TestBuildXrayConfigWithGatedLeases(t *testing.T) {
+	input := XrayConfigInput{
+		ListenPort:        443,
+		APIPort:           10085,
+		GatedLeases:       true,
+		Flow:              "xtls-rprx-vision",
+		Dest:              "www.cloudflare.com:443",
+		ServerName:        "www.cloudflare.com",
+		RealityPrivateKey: "private",
+		ShortID:           "0123456789abcdef",
+	}
+	raw, err := BuildXrayConfig(input)
+	if err != nil {
+		t.Fatalf("BuildXrayConfig: %v", err)
+	}
+	var cfg struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+		Routing struct {
+			Rules []struct {
+				InboundTag  []string `json:"inboundTag"`
+				User        []string `json:"user"`
+				OutboundTag string   `json:"outboundTag"`
+			} `json:"rules"`
+		} `json:"routing"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(cfg.Outbounds) != 2 || cfg.Outbounds[0].Protocol != "blackhole" || cfg.Outbounds[1].Tag != "direct" {
+		t.Fatalf("outbounds = %+v, want the blackhole first", cfg.Outbounds)
+	}
+	last := cfg.Routing.Rules[len(cfg.Routing.Rules)-1]
+	if last.OutboundTag != "direct" || len(last.User) != 1 || last.User[0] != "regexp:^cred-" || len(last.InboundTag) != 1 || last.InboundTag[0] != XrayInboundTag {
+		t.Fatalf("last rule = %+v, want the shared credentials routed direct", last)
+	}
+	for _, rule := range cfg.Routing.Rules[:len(cfg.Routing.Rules)-1] {
+		if rule.OutboundTag == "direct" {
+			t.Fatalf("another rule routes direct: %+v", rule)
+		}
+	}
+	if label := CredentialEmail(time.Unix(1_700_000_000, 0)); !strings.HasPrefix(label, "cred-") {
+		t.Fatalf("shared credential label %q does not match the direct rule", label)
+	}
+
+	// Without them the config is unchanged: direct is the default.
+	input.GatedLeases = false
+	raw, err = BuildXrayConfig(input)
+	if err != nil {
+		t.Fatalf("BuildXrayConfig: %v", err)
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if cfg.Outbounds[0].Tag != "direct" {
+		t.Fatalf("ungated outbounds = %+v, want direct first", cfg.Outbounds)
+	}
+	for _, rule := range cfg.Routing.Rules {
+		if len(rule.User) != 0 {
+			t.Fatalf("ungated config has a user rule: %+v", rule)
+		}
+	}
+
+	// Gating needs the management API and cannot serve a static client.
+	input.GatedLeases, input.APIPort = true, 0
+	input.ClientID = "11111111-2222-4333-8444-555555555555"
+	if _, err := BuildXrayConfig(input); err == nil {
+		t.Fatal("gated leases without the management API were accepted")
+	}
+	input.APIPort = 10085
+	if _, err := BuildXrayConfig(input); err == nil {
+		t.Fatal("gated leases with a static client ID were accepted")
+	}
 }

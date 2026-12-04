@@ -220,6 +220,20 @@ type Config struct {
 	// rotation's managed xray, so a static session (rotation off, or an xray
 	// this relay does not run) never declares them. Tunnel mode is untouched.
 	DisableAccessLeases bool
+	// ClientMaxTCP caps the TCP connections one access-lease client may hold
+	// through the relay at once. ClientNewDestRate and ClientNewDestBurst
+	// bound how fast it may reach destinations it has not used within
+	// relayruntime.DestMemory, TCP and UDP alike: a token bucket of
+	// ClientNewDestBurst refilled at ClientNewDestRate a second. Each
+	// lease's traffic then leaves through the relay's loopback egress gate,
+	// which counts and dials for it.
+	// Zero means the default (relayruntime.DefaultClientMaxTCP,
+	// DefaultClientNewDestRate and DefaultClientNewDestBurst); a negative
+	// ClientMaxTCP or ClientNewDestRate turns that limit off, and with both
+	// off no gate runs.
+	ClientMaxTCP       int
+	ClientNewDestRate  int
+	ClientNewDestBurst int
 	// ConfigDir is where the generated xray config (which contains the Reality
 	// private key) is written, 0600. Defaults to os.TempDir().
 	ConfigDir string
@@ -1238,8 +1252,10 @@ func (e *Engine) probeClient(cfg Config) *http.Client {
 // listenHost:listenPort, returning the process handle and its exit channel.
 // apiPort > 0 renders the loopback management inbound; staticClient bakes the
 // identity's ClientID into the config (a rotating session leaves it out and
-// installs every credential at runtime instead).
-func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, listenHost string, listenPort int, apiPort int, staticClient bool) (*exec.Cmd, <-chan error, error) {
+// installs every credential at runtime instead). gatedLeases renders the
+// config for a session whose lease users each get a per-client egress (see
+// relayruntime.XrayConfigInput.GatedLeases).
+func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, listenHost string, listenPort int, apiPort int, staticClient, gatedLeases bool) (*exec.Cmd, <-chan error, error) {
 	clientID := ""
 	if staticClient {
 		clientID = identity.ClientID
@@ -1249,6 +1265,7 @@ func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, l
 		ListenPort:        listenPort,
 		ClientID:          clientID,
 		APIPort:           apiPort,
+		GatedLeases:       gatedLeases,
 		Flow:              relayFlow,
 		Dest:              cfg.RealityDest,
 		ServerName:        cfg.ServerName,
@@ -1389,6 +1406,7 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 	var credentials *credentialRotation
 	var err error
 	apiPort := 0
+	gatedLeases := false
 	rotate := !cfg.DisableCredentialRotation
 	if rotate && cfg.DisableXray && e.newXrayUsers == nil {
 		// Nothing here manages the xray that will serve this relay, so a
@@ -1407,7 +1425,21 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		if newUsers == nil {
 			newUsers = defaultXrayUsers
 		}
-		credentials, err = newCredentialRotation(identity, cfg.CredentialEpoch, newUsers(cfg, apiAddr), e.logf)
+		users := newUsers(cfg, apiAddr)
+		if limits := cfg.clientLimits(); limits.Enabled() && !cfg.DisableAccessLeases {
+			if egress, ok := users.(relayruntime.ClientEgressManager); ok {
+				gate := &relayruntime.EgressGate{Limits: limits, Logf: e.logf}
+				if err := gate.Start(ctx); err != nil {
+					return fmt.Errorf("per-client limits: %w", err)
+				}
+				// Deferred before xray starts, so it runs after xray stops.
+				defer gate.Close()
+				users = &limitedUsers{XrayUserManager: users, egress: egress, gate: gate.Endpoint()}
+				gatedLeases = true
+				e.logf("per-client limits: %s per access-lease client", limits)
+			}
+		}
+		credentials, err = newCredentialRotation(identity, cfg.CredentialEpoch, users, e.logf)
 		if err != nil {
 			return fmt.Errorf("credential rotation: %w", err)
 		}
@@ -1416,7 +1448,7 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		}
 	}
 
-	xrayCmd, xrayErr, err := e.startXray(ctx, cfg, identity, xrayListenHost, xrayListenPort, apiPort, credentials == nil)
+	xrayCmd, xrayErr, err := e.startXray(ctx, cfg, identity, xrayListenHost, xrayListenPort, apiPort, credentials == nil, gatedLeases)
 	if err != nil {
 		return err
 	}
@@ -1858,7 +1890,7 @@ func (e *Engine) runTunnelSession(ctx context.Context, cfg Config, label string,
 		return err
 	}
 
-	xrayCmd, xrayErr, err := e.startXray(sessionCtx, cfg, identity, loopHost, loopPort, 0, true)
+	xrayCmd, xrayErr, err := e.startXray(sessionCtx, cfg, identity, loopHost, loopPort, 0, true, false)
 	if err != nil {
 		return err
 	}

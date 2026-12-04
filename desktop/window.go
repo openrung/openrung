@@ -8,22 +8,21 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-// fitWindowToScreen shortens the window on a screen that cannot show the full
-// phone height (a 768-pixel-tall laptop panel, for one). The width never
-// changes, so the layout only loses vertical room for the map.
+// fitWindowToScreen shrinks the opening window on a screen smaller than the
+// default size (a 768-pixel-tall laptop panel, for one). The user can resize
+// it freely from there.
 func fitWindowToScreen(ctx context.Context) {
-	screens, err := wailsruntime.ScreenGetAll(ctx)
-	if err != nil {
-		return
-	}
-	screenHeight := 0
-	for _, screen := range screens {
-		if screen.IsCurrent || (screenHeight == 0 && screen.IsPrimary) {
-			screenHeight = screen.Size.Height
+	screenWidth, screenHeight := 0, 0
+	if screens, err := wailsruntime.ScreenGetAll(ctx); err == nil {
+		for _, screen := range screens {
+			if screen.IsCurrent || (screenHeight == 0 && screen.IsPrimary) {
+				screenWidth, screenHeight = screen.Size.Width, screen.Size.Height
+			}
 		}
 	}
-	if height := phoneWindowHeightFor(screenHeight); height != phoneWindowHeight {
-		wailsruntime.WindowSetSize(ctx, phoneWindowWidth, height)
+	width, height := windowSizeFor(screenWidth, screenHeight)
+	if width != defaultWindowWidth || height != defaultWindowHeight {
+		wailsruntime.WindowSetSize(ctx, width, height)
 		wailsruntime.WindowCenter(ctx)
 	}
 }
