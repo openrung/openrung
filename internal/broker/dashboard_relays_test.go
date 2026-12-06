@@ -140,6 +140,7 @@ func TestBuildRelaysPanelMergesRegistryAndTelemetry(t *testing.T) {
 			ID: "relay-online", Label: "tokyo-1", NodeClass: relay.NodeClassFoundation,
 			PublicHost: "203.0.113.5", PublicPort: 443,
 			GeoLocation:  relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"},
+			ExitNetwork:  "AS64500 Example Hosting",
 			Transport:    relay.TransportDirect,
 			RelayVersion: "0.1.4", MaxSessions: 100, MaxMbps: 500, PunchCapable: true,
 			WSSFronts:    []relay.WSSFrontDescriptor{{ID: "front-1", URL: "https://front.example"}},
@@ -190,7 +191,7 @@ func TestBuildRelaysPanelMergesRegistryAndTelemetry(t *testing.T) {
 	if !online.Online || online.Label != "tokyo-1" || online.NodeClass != relay.NodeClassFoundation {
 		t.Errorf("online row basics wrong: %+v", online)
 	}
-	if online.Endpoint != "203.0.113.5:443" || online.City != "Tokyo" || online.CountryCode != "JP" || online.RelayVersion != "0.1.4" {
+	if online.Endpoint != "203.0.113.5:443" || online.City != "Tokyo" || online.CountryCode != "JP" || online.Network != "AS64500 Example Hosting" || online.RelayVersion != "0.1.4" {
 		t.Errorf("online row registry fields wrong: %+v", online)
 	}
 	if online.Successes != 9 || online.ActiveSessions != 3 || online.Clients != 4 {
@@ -307,7 +308,7 @@ func TestDashboardRelaysEndpointAndPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register relay: %v", err)
 	}
-	if err := store.UpdateGeo(registered.ID, registered.LeaseToken, relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"}); err != nil {
+	if err := store.UpdateGeo(registered.ID, registered.LeaseToken, RelayGeo{GeoLocation: relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"}, Network: "AS64500 Example Hosting"}); err != nil {
 		t.Fatalf("update geo: %v", err)
 	}
 	// A second registered relay whose only window telemetry is unstamped, as
@@ -387,7 +388,7 @@ func TestDashboardRelaysEndpointAndPage(t *testing.T) {
 		t.Fatalf("expected 3 rows (relay_bogus filtered), got %d: %+v", len(panel.Relays), panel.Relays)
 	}
 	online := panel.Relays[0]
-	if online.RelayID != registered.ID || !online.Online || online.Label != "tokyo-1" || online.City != "Tokyo" || online.RelayVersion != "0.1.4" {
+	if online.RelayID != registered.ID || !online.Online || online.Label != "tokyo-1" || online.City != "Tokyo" || online.Network != "AS64500 Example Hosting" || online.RelayVersion != "0.1.4" {
 		t.Errorf("online row wrong: %+v", online)
 	}
 	if online.Successes != 1 || online.ActiveSessions != 1 || online.ActiveClients != 1 {

@@ -56,7 +56,7 @@ type RelayStore interface {
 	// credential from such a heartbeat would let any caller authorized to
 	// renew leases replace a legacy relay's UUID with one nobody accepts.
 	Heartbeat(id, leaseToken, maxClass, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error)
-	UpdateGeo(id, leaseToken string, geo relay.GeoLocation) error
+	UpdateGeo(id, leaseToken string, geo RelayGeo) error
 	// UpdateReachability records the outcome of an inbound probe of the
 	// relay's advertised endpoint, scoped like UpdateGeo to the registration
 	// holding leaseToken so a late result never describes a replacement
@@ -210,7 +210,7 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 	// containing duplicate rows cannot be partially modified when one of those
 	// rows is a live foundation relay.
 	replacedIDs := make([]string, 0, 1)
-	var preservedGeo relay.GeoLocation
+	var preservedGeo RelayGeo
 	var preservedGeoRegisteredAt time.Time
 	hasPreservedGeo := false
 	for existingID, existing := range s.relays {
@@ -228,13 +228,13 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 		// by a relay with a different exit host.
 		if existing.ExitHost == desc.ExitHost &&
 			(!hasPreservedGeo || existing.RegisteredAt.After(preservedGeoRegisteredAt)) {
-			preservedGeo = existing.GeoLocation
+			preservedGeo = relayGeoOf(existing)
 			preservedGeoRegisteredAt = existing.RegisteredAt
 			hasPreservedGeo = true
 		}
 	}
 	if hasPreservedGeo {
-		desc.GeoLocation = preservedGeo
+		desc.GeoLocation, desc.ExitNetwork = preservedGeo.GeoLocation, preservedGeo.Network
 	}
 	for _, replacedID := range replacedIDs {
 		delete(s.relays, replacedID)
@@ -285,7 +285,7 @@ func (s *Store) Heartbeat(id, leaseToken, maxClass, clientID string, now time.Ti
 	return cloneRelayDescriptor(desc), nil
 }
 
-func (s *Store) UpdateGeo(id, leaseToken string, geo relay.GeoLocation) error {
+func (s *Store) UpdateGeo(id, leaseToken string, geo RelayGeo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -300,7 +300,7 @@ func (s *Store) UpdateGeo(id, leaseToken string, geo relay.GeoLocation) error {
 	if desc.IdentityPublicKey != "" && (desc.LeaseToken == "" || subtle.ConstantTimeCompare([]byte(desc.LeaseToken), []byte(leaseToken)) != 1) {
 		return ErrRelayNotFound
 	}
-	desc.GeoLocation = geo
+	desc.GeoLocation, desc.ExitNetwork = geo.GeoLocation, geo.Network
 	s.relays[id] = desc
 	return nil
 }

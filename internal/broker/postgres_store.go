@@ -42,6 +42,7 @@ const descriptorColumns = `
 	latitude,
 	longitude,
 	exit_host,
+	exit_network,
 	node_class,
 	identity_public_key,
 	lease_token,
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS relay_descriptors (
 	latitude double precision NOT NULL DEFAULT 0,
 	longitude double precision NOT NULL DEFAULT 0,
 	exit_host text NOT NULL DEFAULT '',
+	exit_network text NOT NULL DEFAULT '',
 	node_class text NOT NULL DEFAULT 'volunteer',
 	identity_public_key text NOT NULL DEFAULT '',
 	lease_token text NOT NULL DEFAULT '',
@@ -131,6 +133,9 @@ ALTER TABLE relay_descriptors
 
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS exit_host text NOT NULL DEFAULT '';
+
+ALTER TABLE relay_descriptors
+	ADD COLUMN IF NOT EXISTS exit_network text NOT NULL DEFAULT '';
 
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS node_class text NOT NULL DEFAULT 'volunteer';
@@ -474,6 +479,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			country_code = CASE WHEN relay_descriptors.exit_host = EXCLUDED.exit_host THEN relay_descriptors.country_code ELSE '' END,
 			latitude = CASE WHEN relay_descriptors.exit_host = EXCLUDED.exit_host THEN relay_descriptors.latitude ELSE 0 END,
 			longitude = CASE WHEN relay_descriptors.exit_host = EXCLUDED.exit_host THEN relay_descriptors.longitude ELSE 0 END,
+			exit_network = CASE WHEN relay_descriptors.exit_host = EXCLUDED.exit_host THEN relay_descriptors.exit_network ELSE '' END,
 			exit_host = EXCLUDED.exit_host,
 			node_class = EXCLUDED.node_class,
 			identity_public_key = EXCLUDED.identity_public_key,
@@ -608,16 +614,16 @@ func heartbeatMissError(row pgx.Row, maxClass string) error {
 	return ErrRelayNotFound
 }
 
-func (s *PostgresStore) UpdateGeo(id, leaseToken string, geo relay.GeoLocation) error {
+func (s *PostgresStore) UpdateGeo(id, leaseToken string, geo RelayGeo) error {
 	ctx, cancel := postgresOperationContext()
 	defer cancel()
 
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE relay_descriptors
-		SET city = $3, country = $4, country_code = $5, latitude = $6, longitude = $7
+		SET city = $3, country = $4, country_code = $5, latitude = $6, longitude = $7, exit_network = $8
 		WHERE id = $1
 			AND (identity_public_key = '' OR (lease_token <> '' AND lease_token = $2))
-	`, id, leaseToken, geo.City, geo.Country, geo.CountryCode, geo.Latitude, geo.Longitude)
+	`, id, leaseToken, geo.City, geo.Country, geo.CountryCode, geo.Latitude, geo.Longitude, geo.Network)
 	if err != nil {
 		return err
 	}
@@ -1151,6 +1157,7 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 		&desc.Latitude,
 		&desc.Longitude,
 		&desc.ExitHost,
+		&desc.ExitNetwork,
 		&desc.NodeClass,
 		&desc.IdentityPublicKey,
 		&desc.LeaseToken,

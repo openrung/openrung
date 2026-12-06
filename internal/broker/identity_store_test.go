@@ -227,7 +227,7 @@ func TestStoreIdentityStaleGeoCannotUpdateReplacement(t *testing.T) {
 			t.Fatalf("register replacement endpoint: %v", err)
 		}
 
-		staleGeo := relay.GeoLocation{City: "Old City", Country: "Old Country", CountryCode: "OC"}
+		staleGeo := RelayGeo{GeoLocation: relay.GeoLocation{City: "Old City", Country: "Old Country", CountryCode: "OC"}, Network: "AS64500 Example Hosting"}
 		if err := store.UpdateGeo(first.ID, first.LeaseToken, staleGeo); !errors.Is(err, ErrRelayNotFound) {
 			t.Fatalf("stale geo update = %v, want ErrRelayNotFound", err)
 		}
@@ -235,11 +235,11 @@ func TestStoreIdentityStaleGeoCannotUpdateReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatalf("list replacement after stale geo: %v", err)
 		}
-		if len(listed) != 1 || listed[0].PublicHost != secondReq.PublicHost || listed[0].GeoLocation != (relay.GeoLocation{}) {
+		if len(listed) != 1 || listed[0].PublicHost != secondReq.PublicHost || relayGeoOf(listed[0]) != (RelayGeo{}) {
 			t.Fatalf("stale geo contaminated replacement: %+v", listed)
 		}
 
-		freshGeo := relay.GeoLocation{City: "New City", Country: "New Country", CountryCode: "NC"}
+		freshGeo := RelayGeo{GeoLocation: relay.GeoLocation{City: "New City", Country: "New Country", CountryCode: "NC"}, Network: "AS64500 Example Hosting"}
 		if err := store.UpdateGeo(second.ID, second.LeaseToken, freshGeo); err != nil {
 			t.Fatalf("current geo update: %v", err)
 		}
@@ -247,7 +247,7 @@ func TestStoreIdentityStaleGeoCannotUpdateReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatalf("list replacement after current geo: %v", err)
 		}
-		if len(listed) != 1 || listed[0].GeoLocation != freshGeo {
+		if len(listed) != 1 || relayGeoOf(listed[0]) != freshGeo {
 			t.Fatalf("current geo was not stored: %+v", listed)
 		}
 	})

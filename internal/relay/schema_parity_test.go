@@ -84,7 +84,7 @@ func parityDescriptorPair() (relay.Descriptor, brokerapi.RelayDescriptor) {
 		ID: "relay-1", Label: "seoul-1", PublicHost: "203.0.113.5", PublicPort: 443,
 		GeoLocation: geo,
 		// Server-only, json:"-": must never reach the wire.
-		ExitHost: "198.51.100.7", IdentityPublicKey: "identity-key", LeaseToken: "lease-token",
+		ExitHost: "198.51.100.7", ExitNetwork: "AS64500 Example Hosting", IdentityPublicKey: "identity-key", LeaseToken: "lease-token",
 		NodeClass: "foundation", Protocol: "vless", ClientID: "client-uuid",
 		RealityPublicKey: "reality-pub", ShortID: "abcd1234", ServerName: "www.example.com",
 		Flow: "xtls-rprx-vision", ExitMode: "direct", MaxSessions: 64, MaxMbps: 400,

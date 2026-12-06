@@ -371,7 +371,7 @@ func TestPostgresStoreGeoSurvivesReRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register relay: %v", err)
 	}
-	geo := relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"}
+	geo := RelayGeo{GeoLocation: relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"}, Network: "AS64500 Example Hosting"}
 	if err := store.UpdateGeo(desc.ID, desc.LeaseToken, geo); err != nil {
 		t.Fatalf("update geo: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestPostgresStoreGeoSurvivesReRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list relays: %v", err)
 	}
-	if len(listed) != 1 || listed[0].GeoLocation != geo {
+	if len(listed) != 1 || relayGeoOf(listed[0]) != geo {
 		t.Fatalf("expected listed relay to carry geo, got %+v", listed)
 	}
 
@@ -388,7 +388,7 @@ func TestPostgresStoreGeoSurvivesReRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-register relay: %v", err)
 	}
-	if replacement.GeoLocation != geo {
+	if relayGeoOf(replacement) != geo {
 		t.Fatalf("expected re-registered relay to keep geo, got %+v", replacement.GeoLocation)
 	}
 
@@ -411,7 +411,7 @@ func TestPostgresStoreExitHostChangeClearsGeo(t *testing.T) {
 	if desc.ExitHost != "198.51.100.7" {
 		t.Fatalf("expected stored exit host, got %q", desc.ExitHost)
 	}
-	geo := relay.GeoLocation{City: "Tehran", Country: "Iran", CountryCode: "IR"}
+	geo := RelayGeo{GeoLocation: relay.GeoLocation{City: "Tehran", Country: "Iran", CountryCode: "IR"}, Network: "AS64500 Example Hosting"}
 	if err := store.UpdateGeo(desc.ID, desc.LeaseToken, geo); err != nil {
 		t.Fatalf("update geo: %v", err)
 	}
@@ -421,7 +421,7 @@ func TestPostgresStoreExitHostChangeClearsGeo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-register same exit: %v", err)
 	}
-	if sameExit.GeoLocation != geo {
+	if relayGeoOf(sameExit) != geo {
 		t.Fatalf("expected geo to survive same-exit re-registration, got %+v", sameExit.GeoLocation)
 	}
 
@@ -431,7 +431,7 @@ func TestPostgresStoreExitHostChangeClearsGeo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-register new exit: %v", err)
 	}
-	if newExit.GeoLocation != (relay.GeoLocation{}) {
+	if relayGeoOf(newExit) != (RelayGeo{}) {
 		t.Fatalf("expected geo cleared after exit host change, got %+v", newExit.GeoLocation)
 	}
 	if newExit.ExitHost != "198.51.100.99" {

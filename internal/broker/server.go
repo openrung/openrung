@@ -510,19 +510,26 @@ func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger) http.
 	}
 }
 
-// resolveRelayGeo best-effort resolves and persists the location of a relay's
-// public endpoint. It only performs a lookup when the descriptor has no geo
-// yet, and never fails the surrounding request: on lookup or store errors the
-// descriptor simply keeps its empty geo until a later attempt succeeds. The
-// resolver caches failures, so heartbeat-driven retries stay rate-limited.
+// resolveRelayGeo best-effort resolves and persists the location and network
+// of a relay's public endpoint. It only performs a lookup while the descriptor
+// lacks either, and never fails the surrounding request: on lookup or store
+// errors the descriptor simply keeps what it has until a later attempt
+// succeeds. The resolver caches results and failures, so heartbeat-driven
+// retries stay rate-limited.
 func resolveRelayGeo(ctx context.Context, store RelayStore, resolver GeoIPResolver, desc *relay.Descriptor) {
-	if resolver == nil || desc.GeoLocation != (relay.GeoLocation{}) {
+	current := relayGeoOf(*desc)
+	if resolver == nil || (current.GeoLocation != (relay.GeoLocation{}) && current.Network != "") {
 		return
 	}
 	host := geoLookupHost(desc)
 	geo, err := resolver.Lookup(ctx, host)
 	if err != nil {
 		slog.Warn("could not resolve relay location", "relay_id", desc.ID, "host", host, "error", err)
+		return
+	}
+	if geo == current {
+		// The endpoint reports nothing the descriptor lacks (it names no
+		// network): skip the write this heartbeat would otherwise repeat.
 		return
 	}
 	if err := store.UpdateGeo(desc.ID, desc.LeaseToken, geo); err != nil {
@@ -534,8 +541,8 @@ func resolveRelayGeo(ctx context.Context, store RelayStore, resolver GeoIPResolv
 		slog.Warn("could not store relay location", "relay_id", desc.ID, "error", err)
 		return
 	}
-	desc.GeoLocation = geo
-	slog.Info("relay location resolved", "relay_id", desc.ID, "city", geo.City, "country", geo.Country)
+	desc.GeoLocation, desc.ExitNetwork = geo.GeoLocation, geo.Network
+	slog.Info("relay location resolved", "relay_id", desc.ID, "city", geo.City, "country", geo.Country, "network", geo.Network)
 }
 
 // geoLookupHost picks the address whose location clients care about: the

@@ -18,12 +18,15 @@ func TestHTTPGeoIPResolverParsesIpwhoisAndCaches(t *testing.T) {
 			t.Errorf("unexpected lookup path %q", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ip":"203.0.113.10","success":true,"country":"Japan","country_code":"JP","city":"Tokyo","latitude":35.6895,"longitude":139.6917}`))
+		_, _ = w.Write([]byte(`{"ip":"203.0.113.10","success":true,"country":"Japan","country_code":"JP","city":"Tokyo","latitude":35.6895,"longitude":139.6917,"connection":{"asn":64500,"org":"Example Customer","isp":"Example Hosting","domain":"hosting.example"}}`))
 	}))
 	defer server.Close()
 
 	resolver := NewHTTPGeoIPResolver(server.URL)
-	want := relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP", Latitude: 35.6895, Longitude: 139.6917}
+	want := RelayGeo{
+		GeoLocation: relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP", Latitude: 35.6895, Longitude: 139.6917},
+		Network:     "AS64500 Example Hosting",
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		geo, err := resolver.Lookup(context.Background(), "203.0.113.10")
 		if err != nil {
@@ -41,7 +44,7 @@ func TestHTTPGeoIPResolverParsesIpwhoisAndCaches(t *testing.T) {
 func TestHTTPGeoIPResolverParsesIPAPIShape(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","country":"Germany","countryCode":"DE","city":"Berlin","lat":52.52,"lon":13.405}`))
+		_, _ = w.Write([]byte(`{"status":"success","country":"Germany","countryCode":"DE","city":"Berlin","lat":52.52,"lon":13.405,"isp":"Example Hosting","org":"Example Customer","as":"AS64500 Example Hosting GmbH"}`))
 	}))
 	defer server.Close()
 
@@ -49,7 +52,10 @@ func TestHTTPGeoIPResolverParsesIPAPIShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lookup: %v", err)
 	}
-	want := relay.GeoLocation{City: "Berlin", Country: "Germany", CountryCode: "DE", Latitude: 52.52, Longitude: 13.405}
+	want := RelayGeo{
+		GeoLocation: relay.GeoLocation{City: "Berlin", Country: "Germany", CountryCode: "DE", Latitude: 52.52, Longitude: 13.405},
+		Network:     "AS64500 Example Hosting GmbH",
+	}
 	if geo != want {
 		t.Fatalf("lookup = %+v, want %+v", geo, want)
 	}
