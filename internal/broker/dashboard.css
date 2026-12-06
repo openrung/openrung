@@ -105,6 +105,8 @@ main{width:100%;max-width:1560px;padding:22px var(--gutter) 60px;margin:0 auto}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line2);white-space:nowrap;vertical-align:middle}
 th{color:var(--muted);font-weight:400;text-transform:uppercase;font-size:10px;letter-spacing:.04em}
+th[aria-sort]{cursor:pointer;user-select:none}th[aria-sort]:hover,th[aria-sort]:focus-visible{color:var(--text)}
+th[aria-sort=ascending]::after{content:" \25B2"}th[aria-sort=descending]::after{content:" \25BC"}
 tbody tr:hover td{background:#0c1d12}
 td.truncate{max-width:220px;overflow:hidden;text-overflow:ellipsis}
 .scroll{overflow:auto}
