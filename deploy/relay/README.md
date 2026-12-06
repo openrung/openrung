@@ -336,10 +336,13 @@ docker run -d --name openrung-relay --restart unless-stopped \
 If you publish via the CI workflow, pull instead of building:
 
 ```sh
-docker pull ghcr.io/openrung/openrung-relay:main
+docker pull ghcr.io/openrung/openrung-relay:stable
 ```
 
-The cloud provisioning helpers pull this public canonical package by default.
+`stable` is the release recommended for volunteers and the default image of
+`volunteer-up.sh`. `X.Y.Z` pins one release, and `main` tracks the development
+branch. The cloud provisioning helpers pull this public canonical package by
+default.
 
 ### Relay releases and build identity
 
@@ -349,6 +352,17 @@ be named `relay-vX.Y.Z` and match that file. The image workflow publishes the
 corresponding `X.Y.Z` image tag, while ordinary `main` images report a
 development build containing the source commit (for example,
 `relay/0.1.0-dev+sha.c4b2c65`).
+
+A release does not move `stable`. Promote it by running the `relay-stable`
+workflow with the version:
+
+```sh
+gh workflow run relay-stable.yml -f version=X.Y.Z
+```
+
+The workflow points `stable` at the existing `X.Y.Z` image without rebuilding
+it; running it with an earlier version rolls back. Relays pick the new image up
+the next time their operator re-runs `volunteer-up.sh`.
 
 The version and full revision are compiled into the binary and attached to the
 image as OCI metadata. Inspect a binary directly with:

@@ -1,0 +1,59 @@
+name: relay-stable
+
+# Point the relay image's `stable` tag at an already published release.
+# Releases do not move `stable` on their own: run this by hand once a release
+# is ready for volunteers. Running it again with an older version rolls back.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Relay release to promote (X.Y.Z, already published by relay-image)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: relay-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/openrung-relay
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Validate the version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "invalid version \"$VERSION\" (want X.Y.Z)" >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote the release to stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only release builds publish X.Y.Z, so a missing tag fails here.
+          want="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          docker buildx imagetools create --tag "$IMAGE:stable" "$IMAGE:$VERSION"
+          got="$(docker buildx imagetools inspect "$IMAGE:stable" --format '{{.Manifest.Digest}}')"
+          if [ "$got" != "$want" ]; then
+            echo "digest mismatch for $IMAGE:stable: got $got, want $want" >&2
+            exit 1
+          fi
+          echo "$IMAGE:stable -> $VERSION ($got)" >> "$GITHUB_STEP_SUMMARY"
