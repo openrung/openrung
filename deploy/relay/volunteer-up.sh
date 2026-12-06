@@ -20,7 +20,7 @@
 #
 # Overridable via env — pass through sudo, e.g. to name your relay:
 #   curl -fsSL .../volunteer-up.sh | sudo env OPENRUNG_LABEL=my-relay sh
-#   OPENRUNG_IMAGE        image to run (default ghcr.io/openrung/openrung-relay:main)
+#   OPENRUNG_IMAGE        image to run (default ghcr.io/openrung/openrung-relay:stable)
 #   OPENRUNG_BROKER_URL   broker to register with (default the broker's direct
 #                         TLS origin — the CDN front challenges datacenter IPs)
 #   OPENRUNG_PUBLIC_HOST  public IP/DNS clients use to reach this relay
@@ -1076,7 +1076,7 @@ verify_candidate() {
 }
 
 main() {
-    IMAGE="${OPENRUNG_IMAGE:-ghcr.io/openrung/openrung-relay:main}"
+    IMAGE="${OPENRUNG_IMAGE:-ghcr.io/openrung/openrung-relay:stable}"
     BROKER_URL="${OPENRUNG_BROKER_URL:-https://broker-origin.openrung.org}"
     ENV_FILE=/etc/openrung/relay.env
     DMI_DIR=/sys/class/dmi/id

@@ -1801,7 +1801,7 @@ test_egress_limit_loaded_after_promotion() {
     else
         fail "egress limit: expected the script and its boot unit installed, rc=$RUN_RC"
     fi
-    if grep -qx 'run --rm --network none --cap-drop ALL --entrypoint cat ghcr.io/openrung/openrung-relay:main /usr/local/bin/egress-limit' "$DOCKER_LOG"; then
+    if grep -qx 'run --rm --network none --cap-drop ALL --entrypoint cat ghcr.io/openrung/openrung-relay:stable /usr/local/bin/egress-limit' "$DOCKER_LOG"; then
         pass
     else
         fail "egress limit: the script was not copied out of the image by a capability-less, network-less container"
