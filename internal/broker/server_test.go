@@ -344,7 +344,7 @@ func TestRegisterRejectsOversizedBody(t *testing.T) {
 }
 
 func TestRegisterResolvesRelayLocation(t *testing.T) {
-	resolver := &stubGeoResolver{geo: relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP", Latitude: 35.6895, Longitude: 139.6917}}
+	resolver := &stubGeoResolver{geo: RelayGeo{GeoLocation: relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP", Latitude: 35.6895, Longitude: 139.6917}, Network: "AS64500 Example Hosting"}}
 	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed(), GeoIP: resolver})
 
 	body, _ := json.Marshal(validRegisterRequest())
@@ -357,7 +357,7 @@ func TestRegisterResolvesRelayLocation(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &desc); err != nil {
 		t.Fatalf("decode descriptor: %v", err)
 	}
-	if desc.GeoLocation != resolver.geo {
+	if desc.GeoLocation != resolver.geo.GeoLocation {
 		t.Fatalf("expected register response to carry geo, got %+v", desc.GeoLocation)
 	}
 
@@ -372,7 +372,7 @@ func TestRegisterResolvesRelayLocation(t *testing.T) {
 }
 
 func TestRegisterGeolocatesTunnelRelayByExitHostWithoutExposingIt(t *testing.T) {
-	resolver := &stubGeoResolver{geo: relay.GeoLocation{City: "Tehran", Country: "Iran", CountryCode: "IR"}}
+	resolver := &stubGeoResolver{geo: RelayGeo{GeoLocation: relay.GeoLocation{City: "Tehran", Country: "Iran", CountryCode: "IR"}, Network: "AS64500 Example Hosting"}}
 	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed(), GeoIP: resolver})
 
 	req := validRegisterRequest()
@@ -395,10 +395,14 @@ func TestRegisterGeolocatesTunnelRelayByExitHostWithoutExposingIt(t *testing.T) 
 	if !strings.Contains(listBody, `"city":"Tehran"`) {
 		t.Fatalf("expected exit-host geo in list response: %s", listBody)
 	}
-	// The relay's observed exit IP must never leak through the public API.
+	// The relay's observed exit IP and its network must never leak through
+	// the public API.
 	for _, response := range []string{recorder.Body.String(), listBody} {
 		if strings.Contains(response, "198.51.100.7") {
 			t.Fatalf("exit host leaked into API response: %s", response)
+		}
+		if strings.Contains(response, "Example Hosting") {
+			t.Fatalf("exit network leaked into API response: %s", response)
 		}
 	}
 }
@@ -422,7 +426,7 @@ func TestHeartbeatBackfillsRelayLocation(t *testing.T) {
 	}
 
 	resolver.err = nil
-	resolver.geo = relay.GeoLocation{City: "Osaka", Country: "Japan", CountryCode: "JP"}
+	resolver.geo = RelayGeo{GeoLocation: relay.GeoLocation{City: "Osaka", Country: "Japan", CountryCode: "JP"}, Network: "AS64500 Example Hosting"}
 	heartbeat := func() {
 		t.Helper()
 		heartbeatRecorder := httptest.NewRecorder()
@@ -443,6 +447,46 @@ func TestHeartbeatBackfillsRelayLocation(t *testing.T) {
 	heartbeat()
 	if resolver.lookups != lookupsAfterBackfill {
 		t.Fatalf("expected no further lookups once geo is stored, got %d after %d", resolver.lookups, lookupsAfterBackfill)
+	}
+}
+
+func TestHeartbeatBackfillsRelayNetwork(t *testing.T) {
+	// A descriptor located before the broker recorded networks has a location
+	// and no network: the next heartbeat looks it up again.
+	store := NewStore()
+	resolver := &stubGeoResolver{geo: RelayGeo{GeoLocation: relay.GeoLocation{City: "Osaka", Country: "Japan", CountryCode: "JP"}}}
+	server := NewServer(store, Config{SigningSeed: testSigningSeed(), GeoIP: resolver})
+
+	body, _ := json.Marshal(validRegisterRequest())
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v1/relays/register", bytes.NewReader(body)))
+	if recorder.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var desc relay.Descriptor
+	if err := json.Unmarshal(recorder.Body.Bytes(), &desc); err != nil {
+		t.Fatalf("decode descriptor: %v", err)
+	}
+	stored := func() RelayGeo {
+		t.Helper()
+		listed, err := store.List(time.Now(), 10)
+		if err != nil || len(listed) != 1 {
+			t.Fatalf("list relays: %v (%d relays)", err, len(listed))
+		}
+		return relayGeoOf(listed[0])
+	}
+	if got := stored(); got != resolver.geo {
+		t.Fatalf("stored geo = %+v, want %+v", got, resolver.geo)
+	}
+
+	resolver.geo.Network = "AS64500 Example Hosting"
+	heartbeatRecorder := httptest.NewRecorder()
+	server.ServeHTTP(heartbeatRecorder, httptest.NewRequest(http.MethodPost, "/api/v1/relays/"+desc.ID+"/heartbeat", nil))
+	if heartbeatRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200 heartbeat, got %d: %s", heartbeatRecorder.Code, heartbeatRecorder.Body.String())
+	}
+	if got := stored(); got != resolver.geo {
+		t.Fatalf("stored geo after heartbeat = %+v, want %+v", got, resolver.geo)
 	}
 }
 
@@ -651,13 +695,13 @@ func TestHeartbeatCannotRotateLegacyRelayCredential(t *testing.T) {
 }
 
 type stubGeoResolver struct {
-	geo     relay.GeoLocation
+	geo     RelayGeo
 	err     error
 	lookups int
 	hosts   []string
 }
 
-func (s *stubGeoResolver) Lookup(_ context.Context, host string) (relay.GeoLocation, error) {
+func (s *stubGeoResolver) Lookup(_ context.Context, host string) (RelayGeo, error) {
 	s.lookups++
 	s.hosts = append(s.hosts, host)
 	return s.geo, s.err

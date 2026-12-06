@@ -28,11 +28,26 @@ const (
 	geoIPMaxResponseBytes = 64 << 10
 )
 
-// GeoIPResolver resolves the physical location of a relay's public endpoint.
-// Lookups are best-effort: the broker registers and heartbeats relays normally
-// when a lookup fails.
+// RelayGeo is what one lookup learns about a relay's exit address: its
+// location, which clients see in the relay list, and the network that
+// announces it, which only the admin dashboard shows.
+type RelayGeo struct {
+	relay.GeoLocation
+	// Network is the announcing network as "AS<number> <name>"; either part
+	// may be missing, and endpoints that report neither leave it empty.
+	Network string
+}
+
+// relayGeoOf returns what a descriptor has resolved so far.
+func relayGeoOf(desc relay.Descriptor) RelayGeo {
+	return RelayGeo{GeoLocation: desc.GeoLocation, Network: desc.ExitNetwork}
+}
+
+// GeoIPResolver resolves the physical location and network of a relay's
+// public endpoint. Lookups are best-effort: the broker registers and
+// heartbeats relays normally when a lookup fails.
 type GeoIPResolver interface {
-	Lookup(ctx context.Context, host string) (relay.GeoLocation, error)
+	Lookup(ctx context.Context, host string) (RelayGeo, error)
 }
 
 // HTTPGeoIPResolver queries an ip-geolocation HTTP endpoint (ipwho.is by
@@ -49,7 +64,7 @@ type HTTPGeoIPResolver struct {
 }
 
 type geoCacheEntry struct {
-	geo       relay.GeoLocation
+	geo       RelayGeo
 	err       error
 	expiresAt time.Time
 }
@@ -70,10 +85,10 @@ func NewHTTPGeoIPResolver(endpoint string) *HTTPGeoIPResolver {
 	}
 }
 
-func (r *HTTPGeoIPResolver) Lookup(ctx context.Context, host string) (relay.GeoLocation, error) {
+func (r *HTTPGeoIPResolver) Lookup(ctx context.Context, host string) (RelayGeo, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return relay.GeoLocation{}, errors.New("geoip lookup requires a host")
+		return RelayGeo{}, errors.New("geoip lookup requires a host")
 	}
 
 	if entry, ok := r.cached(host); ok {
@@ -99,7 +114,7 @@ func (r *HTTPGeoIPResolver) cached(host string) (geoCacheEntry, bool) {
 	return entry, true
 }
 
-func (r *HTTPGeoIPResolver) store(host string, geo relay.GeoLocation, err error) {
+func (r *HTTPGeoIPResolver) store(host string, geo RelayGeo, err error) {
 	ttl := geoIPSuccessCacheTTL
 	if err != nil {
 		ttl = geoIPFailureCacheTTL
@@ -121,31 +136,32 @@ func (r *HTTPGeoIPResolver) store(host string, geo relay.GeoLocation, err error)
 	r.cache[host] = geoCacheEntry{geo: geo, err: err, expiresAt: now.Add(ttl)}
 }
 
-func (r *HTTPGeoIPResolver) fetch(ctx context.Context, host string) (relay.GeoLocation, error) {
+func (r *HTTPGeoIPResolver) fetch(ctx context.Context, host string) (RelayGeo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.endpoint+url.PathEscape(host), nil)
 	if err != nil {
-		return relay.GeoLocation{}, err
+		return RelayGeo{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return relay.GeoLocation{}, err
+		return RelayGeo{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return relay.GeoLocation{}, fmt.Errorf("geoip endpoint returned status %d", resp.StatusCode)
+		return RelayGeo{}, fmt.Errorf("geoip endpoint returned status %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, geoIPMaxResponseBytes))
 	if err != nil {
-		return relay.GeoLocation{}, err
+		return RelayGeo{}, err
 	}
 	return decodeGeoLocation(body)
 }
 
 // geoIPLookupResponse covers both ipwho.is ("success"/"country_code"/
-// "latitude") and ip-api.com ("status"/"countryCode"/"lat") response shapes.
+// "latitude"/"connection") and ip-api.com ("status"/"countryCode"/"lat"/"as")
+// response shapes.
 type geoIPLookupResponse struct {
 	Success          *bool   `json:"success"`
 	Status           string  `json:"status"`
@@ -158,12 +174,33 @@ type geoIPLookupResponse struct {
 	Longitude        float64 `json:"longitude"`
 	Lat              float64 `json:"lat"`
 	Lon              float64 `json:"lon"`
+	AS               string  `json:"as"`
+	ISP              string  `json:"isp"`
+	Org              string  `json:"org"`
+	Connection       struct {
+		ASN int64  `json:"asn"`
+		ISP string `json:"isp"`
+		Org string `json:"org"`
+	} `json:"connection"`
 }
 
-func decodeGeoLocation(body []byte) (relay.GeoLocation, error) {
+// network names the announcing network as "AS<number> <name>". ip-api.com
+// reports that string whole; ipwho.is reports its parts.
+func (p geoIPLookupResponse) network() string {
+	if as := strings.TrimSpace(p.AS); as != "" {
+		return as
+	}
+	name := strings.TrimSpace(firstNonEmpty(p.Connection.ISP, p.Connection.Org, p.ISP, p.Org))
+	if p.Connection.ASN > 0 {
+		return strings.TrimSpace(fmt.Sprintf("AS%d %s", p.Connection.ASN, name))
+	}
+	return name
+}
+
+func decodeGeoLocation(body []byte) (RelayGeo, error) {
 	var parsed geoIPLookupResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return relay.GeoLocation{}, fmt.Errorf("decode geoip response: %w", err)
+		return RelayGeo{}, fmt.Errorf("decode geoip response: %w", err)
 	}
 	failed := (parsed.Success != nil && !*parsed.Success) ||
 		(parsed.Status != "" && parsed.Status != "success")
@@ -172,21 +209,24 @@ func decodeGeoLocation(body []byte) (relay.GeoLocation, error) {
 		if message == "" {
 			message = "lookup failed"
 		}
-		return relay.GeoLocation{}, fmt.Errorf("geoip endpoint rejected lookup: %s", message)
+		return RelayGeo{}, fmt.Errorf("geoip endpoint rejected lookup: %s", message)
 	}
 
-	geo := relay.GeoLocation{
-		City:        strings.TrimSpace(parsed.City),
-		Country:     strings.TrimSpace(parsed.Country),
-		CountryCode: strings.TrimSpace(firstNonEmpty(parsed.CountryCode, parsed.CountryCodeCamel)),
-		Latitude:    parsed.Latitude,
-		Longitude:   parsed.Longitude,
+	geo := RelayGeo{
+		GeoLocation: relay.GeoLocation{
+			City:        strings.TrimSpace(parsed.City),
+			Country:     strings.TrimSpace(parsed.Country),
+			CountryCode: strings.TrimSpace(firstNonEmpty(parsed.CountryCode, parsed.CountryCodeCamel)),
+			Latitude:    parsed.Latitude,
+			Longitude:   parsed.Longitude,
+		},
+		Network: parsed.network(),
 	}
 	if geo.Latitude == 0 && geo.Longitude == 0 {
 		geo.Latitude, geo.Longitude = parsed.Lat, parsed.Lon
 	}
-	if geo == (relay.GeoLocation{}) {
-		return relay.GeoLocation{}, errors.New("geoip endpoint returned no location fields")
+	if geo == (RelayGeo{}) {
+		return RelayGeo{}, errors.New("geoip endpoint returned no location fields")
 	}
 	return geo, nil
 }

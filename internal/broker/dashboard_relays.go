@@ -325,11 +325,14 @@ type relayPanelRow struct {
 	AccessReachable *bool `json:"access_reachable,omitempty"`
 	// Reachable is the latest inbound probe of the endpoint: absent until the
 	// broker has probed the relay, false while it is withheld from clients.
-	Reachable       *bool      `json:"reachable,omitempty"`
-	Transport       string     `json:"transport,omitempty"`
-	City            string     `json:"city,omitempty"`
-	Country         string     `json:"country,omitempty"`
-	CountryCode     string     `json:"country_code,omitempty"`
+	Reachable   *bool  `json:"reachable,omitempty"`
+	Transport   string `json:"transport,omitempty"`
+	City        string `json:"city,omitempty"`
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	// Network is the network announcing the relay's exit address, which for
+	// a hosted relay names its provider. Operator-only.
+	Network         string     `json:"network,omitempty"`
 	RelayVersion    string     `json:"relay_version,omitempty"`
 	MaxSessions     int        `json:"max_sessions,omitempty"`
 	MaxMbps         int        `json:"max_mbps,omitempty"`
@@ -384,6 +387,7 @@ func buildRelaysPanel(descriptors []relay.Descriptor, stats relayTelemetryStats,
 			City:            desc.City,
 			Country:         desc.Country,
 			CountryCode:     desc.CountryCode,
+			Network:         desc.ExitNetwork,
 			RelayVersion:    desc.RelayVersion,
 			MaxSessions:     desc.MaxSessions,
 			MaxMbps:         desc.MaxMbps,

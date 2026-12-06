@@ -384,8 +384,8 @@ registered (`offline_relays`), live sessions across the fleet, and the distinct
 count of clients currently connected through any relay.
 
 Each relay row carries the registry half for online relays — label, class,
-public endpoint, access address and operator contact (when the relay registered them), transport, exit location (city/country as resolved by the
-broker), relay software version, capacity, punch/WSS capability, registration
+public endpoint, access address and operator contact (when the relay registered them), transport, exit location and network (city/country and the network announcing the
+exit address, as resolved by the broker), relay software version, capacity, punch/WSS capability, registration
 and last-heartbeat times — merged with per-relay telemetry for the window:
 currently connected clients and active sessions, unique clients and sessions,
 successful and failed attempts with the modal failure reason, and average
