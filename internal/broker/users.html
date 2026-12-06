@@ -73,7 +73,8 @@
   </div>
   <script src="/admin/dashboard/dashboard.js"></script>
   <script>
-    // The table is paged and sorted by the server; the detail panel is driven
+    // The table is paged and sorted by the server (a header click re-sorts
+    // only the page on screen); the detail panel is driven
     // by ?user= in the URL so a lookup can be shared or reloaded.
     // Loads are latest-wins: each list or detail request takes a sequence
     // number and a response that is no longer the latest is dropped, so a
@@ -93,7 +94,8 @@
     function openUser(ref){const url=new URL(location);if(ref)url.searchParams.set('user',ref);else url.searchParams.delete('user');history.replaceState(null,'',url);resetDraft('');return loadDetail()}
     function renderRows(data){
       const rows=data.users||[],total=data.total,offset=data.offset;
-      $('users').innerHTML=rows.length?rows.map(x=>`<tr class="${x.user_id===selected?'selected':''}"><td><button type="button" class="open-user" data-user="${esc(x.user_id)}" title="Open ${esc(x.user_id)}">${esc(x.user_id)}</button></td><td>${badge(x.status)}</td><td>${timeCell(x.created_at,'enrolled')}</td><td>${timeCell(x.last_auth_at,'last authenticated')}</td><td>${number(x.live_leases)}</td><td>${number(x.leases_issued_24h)}</td><td>${number(x.relays_24h)}</td><td class="reason" title="${esc(x.disabled_reason||'')}">${esc(x.disabled_reason||'—')}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">${offset?'No users on this page':'No users match the filter'}</td></tr>`;
+      $('users').innerHTML=rows.length?rows.map(x=>`<tr class="${x.user_id===selected?'selected':''}"><td><button type="button" class="open-user" data-user="${esc(x.user_id)}" title="Open ${esc(x.user_id)}">${esc(x.user_id)}</button></td><td>${badge(x.status)}</td><td>${timeCell(x.created_at,'enrolled')}</td><td>${timeCell(x.last_auth_at,'last authenticated')}</td><td${sortAttr(x.live_leases)}>${number(x.live_leases)}</td><td${sortAttr(x.leases_issued_24h)}>${number(x.leases_issued_24h)}</td><td${sortAttr(x.relays_24h)}>${number(x.relays_24h)}</td><td class="reason" title="${esc(x.disabled_reason||'')}">${esc(x.disabled_reason||'—')}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">${offset?'No users on this page':'No users match the filter'}</td></tr>`;
+      applySort('users');
       $('shown').textContent=`${number(total)} ${total===1?'user':'users'}`;
       $('range').textContent=rows.length?`${number(offset+1)}–${number(offset+rows.length)} of ${number(total)}`:'';
       $('prev').disabled=offset===0;$('next').disabled=offset+rows.length>=total;
@@ -115,13 +117,13 @@
       const timeline=[['Enrolled',timeCell(u.created_at,'enrolled')+` <span class="muted">${esc(dateTime(u.created_at))}</span>`],['Last authenticated',timeCell(u.last_auth_at,'last authenticated')+` <span class="muted">${esc(dateTime(u.last_auth_at))}</span>`]];
       if(u.disabled_at)timeline.push(['Disabled',timeCell(u.disabled_at,'disabled')+` <span class="muted">${esc(dateTime(u.disabled_at))}</span>`],['Reason',esc(u.disabled_reason||'—')]);
       const matched=data.matched_lease?`<span class="hint">opened from lease-${esc(data.matched_lease)}</span>`:'';
-      const leaseRows=leases.length?leases.map(l=>`<tr class="${l.lease_id===data.matched_lease?'matched':''}"><td>${copyable(l.label,l.label.slice(0,14)+'…')}</td><td class="truncate" title="${esc(l.relay_id)}">${esc(l.relay_label||l.relay_id)}</td><td>${leaseBadge(l.status)}</td><td>${timeCell(l.created_at,'created')}</td><td>${timeCell(l.renewed_at,'renewed')}</td><td>${expiresCell(l.expires_at)}</td></tr>`).join(''):'<tr><td colspan="6" class="empty">No retained leases</td></tr>';
+      const leaseRows=leases.length?leases.map(l=>`<tr class="${l.lease_id===data.matched_lease?'matched':''}"><td${sortAttr(l.label)}>${copyable(l.label,l.label.slice(0,14)+'…')}</td><td class="truncate" title="${esc(l.relay_id)}">${esc(l.relay_label||l.relay_id)}</td><td>${leaseBadge(l.status)}</td><td>${timeCell(l.created_at,'created')}</td><td>${timeCell(l.renewed_at,'renewed')}</td><td${sortAttr(Date.parse(l.expires_at))}>${expiresCell(l.expires_at)}</td></tr>`).join(''):'<tr><td colspan="6" class="empty">No retained leases</td></tr>';
       const shown=leases.length<data.leases_total?`Showing the ${number(leases.length)} most recent of ${number(data.leases_total)} retained leases. `:'';
       $('detail').innerHTML=`<div class="detail-head"><h2>User</h2>${copyable(u.user_id,u.user_id)}${badge(u.status)}${matched}<button type="button" class="close" id="closeDetail">Close</button></div>
         <div class="detail-grid"><div><dl class="timeline">${timeline.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl><div class="counters" style="margin-top:14px"><article class="card"><div class="label">Live leases</div><div class="value good">${number(u.live_leases)}</div></article><article class="card"><div class="label">Issued 24 h</div><div class="value">${number(u.leases_issued_24h)}</div></article><article class="card"><div class="label">Relays 24 h</div><div class="value">${number(u.relays_24h)}</div></article></div></div>${decisionBox(u)}</div>
-        <h2 style="margin-top:18px">Leases</h2><div class="scroll"><table><thead><tr><th>Lease</th><th>Relay</th><th>Status</th><th>Created</th><th>Renewed</th><th>Expires</th></tr></thead><tbody>${leaseRows}</tbody></table></div>
+        <h2 style="margin-top:18px">Leases</h2><div class="scroll"><table><thead><tr><th>Lease</th><th>Relay</th><th>Status</th><th>Created</th><th>Renewed</th><th>Expires</th></tr></thead><tbody id="leases">${leaseRows}</tbody></table></div>
         <div class="muted" style="margin-top:8px;font-size:11px">${shown}Leases are retained for ${number(data.lease_retention_days)} days after they expire, then deleted; older activity is not available. Relay names appear while the relay is registered.</div>`;
-      $('detail').hidden=false;$('detail').dataset.user=u.user_id;
+      $('detail').hidden=false;$('detail').dataset.user=u.user_id;applySort('leases');
       if($('reason'))$('reason').value=draft.reason;
       // A pending confirmation is kept only while it still matches the
       // action the user's current status offers.

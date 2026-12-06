@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Shared helpers for the admin dashboard pages (overview and relays):
 // escaping and formatting, relay class markers, relative times, donut
-// breakdowns, tap-to-copy, the history window carried in the URL, and the
+// breakdowns, tap-to-copy, click-to-sort tables, the history window carried in the URL, and the
 // top bar's freshness label with optional auto-refresh. Loaded as a classic
 // script ahead of each page's own code.
 const $=id=>document.getElementById(id), esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -78,6 +78,40 @@ function pair(sides){
 // context; the textarea fallback covers plain-HTTP previews.
 async function copyText(text){try{await navigator.clipboard.writeText(text);return true}catch{const area=document.createElement('textarea');area.value=text;area.style.cssText='position:fixed;opacity:0';document.body.append(area);area.select();let ok=false;try{ok=document.execCommand('copy')}catch{}area.remove();return ok}}
 function copyable(full,shown){return full?`<button type="button" class="copyable" data-copy="${esc(full)}" title="${esc(full)} — tap to copy">${esc(shown)}</button>`:'—'}
+
+// Click-to-sort for every table whose <tbody> has an id: a header click sorts
+// the rendered rows ascending, a second click descending, a third restores the
+// order they arrived in. Only rows on screen move, so a server-paged table
+// sorts within its current page. A cell sorts by its data-sort attribute
+// (sortAttr) when its text is formatted, by its timestamp when it holds a
+// relative time, and by its text otherwise; empty cells always sort last.
+// Pages call applySort(id) after rendering rows so the choice survives reloads.
+const sorts={};
+const sortAttr=value=>` data-sort="${esc(value??'')}"`;
+function sortValue(td){if(td.dataset.sort!==undefined)return td.dataset.sort;const time=td.querySelector('time[data-rel]');if(time)return String(Date.parse(time.dataset.rel));const text=td.textContent.trim();return text==='—'?'':text}
+function applySort(id){
+  const body=$(id),head=body?.parentElement.tHead?.rows[0];if(!head)return;
+  const state=sorts[id];
+  for(const th of head.cells){th.tabIndex=0;th.setAttribute('aria-sort',state?.col===th.cellIndex?(state.dir>0?'ascending':'descending'):'none')}
+  const rows=[...body.rows].filter(row=>row.cells.length===head.cells.length);
+  rows.forEach((row,i)=>{if(row.dataset.order===undefined)row.dataset.order=i});
+  const keyed=rows.map(row=>({row,order:Number(row.dataset.order),value:state?sortValue(row.cells[state.col]):''}));
+  keyed.sort((a,b)=>{
+    if(!state||a.value===b.value)return a.order-b.order;
+    if(a.value===''||b.value==='')return a.value===''?1:-1;
+    const x=Number(a.value),y=Number(b.value);
+    return (Number.isFinite(x)&&Number.isFinite(y)?x-y:a.value.localeCompare(b.value,undefined,{numeric:true,sensitivity:'base'}))*state.dir||a.order-b.order;
+  });
+  body.append(...keyed.map(x=>x.row));
+}
+function toggleSort(th){
+  const table=th.closest('table'),id=table?.tBodies[0]?.id;if(!id||th.parentElement!==table.tHead?.rows[0])return;
+  const state=sorts[id];
+  if(state?.col!==th.cellIndex)sorts[id]={col:th.cellIndex,dir:1};else if(state.dir>0)state.dir=-1;else delete sorts[id];
+  applySort(id);
+}
+document.addEventListener('click',event=>{const th=event.target.closest?.('th');if(th)toggleSort(th)});
+document.addEventListener('keydown',event=>{if((event.key==='Enter'||event.key===' ')&&event.target.matches?.('th')){event.preventDefault();toggleSort(event.target)}});
 
 // One delegated listener serves every page: tapping a donut value or slice
 // swaps the whole panel between shares and raw counts, and tapping a
