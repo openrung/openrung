@@ -138,6 +138,11 @@ component's `VERSION` file. Release builds publish the `X.Y.Z` image tag.
 Builds from `main` publish `main` plus `sha-*` and embed a development
 identity such as `0.1.0-dev+sha.c4b2c65`.
 
+The relay image also has a `stable` tag, the default for `volunteer-up.sh`. It
+moves only when the manually run `relay-stable` workflow points it at a
+published `X.Y.Z` release; it is never rebuilt, so it reports that release's
+version.
+
 `sha-*` is a dev-build identity, published only for non-release builds. A
 release build of a commit `main` already built is not the same artifact — it
 injects a different build version, so it produces different bits — and

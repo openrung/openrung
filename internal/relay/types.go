@@ -189,6 +189,10 @@ type Descriptor struct {
 	// a CGNAT relay's observed exit IP through the public API would defeat the
 	// privacy the hub provides.
 	ExitHost string `json:"-"`
+	// ExitNetwork names the network that announces the relay's exit address
+	// ("AS64500 Example Hosting"), resolved together with its location. It is
+	// shown to operators on the admin relays page and never serialized.
+	ExitNetwork string `json:"-"`
 	// IdentityPublicKey is the base64 Ed25519 key a stable-identity relay
 	// proved possession of at registration (empty for legacy registrations).
 	// Stored for operations and future per-relay auth; not serialized — the

@@ -66,7 +66,7 @@ func (h *accessHarness) addRelayTTL(name string, seed byte, country string, ttl 
 		h.t.Fatalf("register %s: %v", name, err)
 	}
 	if country != "" {
-		if err := h.store.UpdateGeo(desc.ID, desc.LeaseToken, relay.GeoLocation{Country: country, CountryCode: country}); err != nil {
+		if err := h.store.UpdateGeo(desc.ID, desc.LeaseToken, RelayGeo{GeoLocation: relay.GeoLocation{Country: country, CountryCode: country}}); err != nil {
 			h.t.Fatal(err)
 		}
 	}

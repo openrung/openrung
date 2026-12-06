@@ -154,11 +154,11 @@ func TestStoreUpdateGeo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register relay: %v", err)
 	}
-	if desc.GeoLocation != (relay.GeoLocation{}) {
+	if relayGeoOf(desc) != (RelayGeo{}) {
 		t.Fatalf("expected freshly registered relay without geo, got %+v", desc.GeoLocation)
 	}
 
-	geo := relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"}
+	geo := RelayGeo{GeoLocation: relay.GeoLocation{City: "Tokyo", Country: "Japan", CountryCode: "JP"}, Network: "AS64500 Example Hosting"}
 	if err := store.UpdateGeo(desc.ID, desc.LeaseToken, geo); err != nil {
 		t.Fatalf("update geo: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestStoreUpdateGeo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list relays: %v", err)
 	}
-	if len(listed) != 1 || listed[0].GeoLocation != geo {
+	if len(listed) != 1 || relayGeoOf(listed[0]) != geo {
 		t.Fatalf("expected listed relay to carry geo, got %+v", listed)
 	}
 
