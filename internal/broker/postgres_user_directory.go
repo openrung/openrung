@@ -13,18 +13,54 @@ import (
 // CTE filters, orders and limits users, then each kept row is joined
 // laterally to an aggregate over its own access_leases (served by
 // access_leases_by_user_idx), so the counters are computed for at most one
-// page of users. Only the leases_24h ordering needs a figure before the page
-// is chosen; it ranks through the grouped join r, which the planner
-// removes under the time orderings because nothing there references it.
+// page of users. Only the lease-counter orderings need a figure before the
+// page is chosen; they rank through the grouped join r, which the planner
+// removes under every other ordering because nothing there references it.
 
-// userListOrders maps each UserSort to its ORDER BY clauses: one ranking the
-// page CTE, one restoring the same order over the joined rows (l.issued is
-// coalesce(r.issued, 0) by the same definition). The clauses are chosen from
-// this fixed table, never built from input.
-var userListOrders = map[string][2]string{
-	UserSortLastAuth:  {`u.last_auth_at DESC, u.id DESC`, `u.last_auth_at DESC, u.id DESC`},
-	UserSortLeases24h: {`coalesce(r.issued, 0) DESC, u.last_auth_at DESC, u.id DESC`, `l.issued DESC, u.last_auth_at DESC, u.id DESC`},
-	UserSortEnrolled:  {`u.created_at DESC, u.id DESC`, `u.created_at DESC, u.id DESC`},
+// userListOrder is one UserSort's ORDER BY: rank is the sort expression over
+// the page CTE's inputs and joined the same value over the joined rows
+// (l.live, l.issued and l.relays are coalesce(r.…, 0) by the same
+// definitions); empty means rank serves both. nullable marks an expression
+// that is NULL for a missing value, which sorts last in either direction.
+type userListOrder struct {
+	rank, joined string
+	nullable     bool
+	tie          string
+}
+
+const userListDefaultTie = `u.last_auth_at DESC, u.id DESC`
+
+// userListOrders maps each UserSort to its ordering. Clauses are assembled
+// from this fixed table and the direction flag, never from input.
+var userListOrders = map[string]userListOrder{
+	UserSortLastAuth:       {rank: `u.last_auth_at`},
+	UserSortLeases24h:      {rank: `coalesce(r.issued, 0)`, joined: `l.issued`},
+	UserSortEnrolled:       {rank: `u.created_at`, tie: `u.id DESC`},
+	UserSortUser:           {rank: `u.id COLLATE "C"`},
+	UserSortStatus:         {rank: `u.status`},
+	UserSortLiveLeases:     {rank: `coalesce(r.live, 0)`, joined: `l.live`},
+	UserSortRelays24h:      {rank: `coalesce(r.relays, 0)`, joined: `l.relays`},
+	UserSortDisabledReason: {rank: `NULLIF(u.disabled_reason, '') COLLATE "C"`, nullable: true},
+}
+
+// clauses returns the ORDER BY for the page CTE and for the joined rows.
+func (o userListOrder) clauses(ascending bool) (rank, joined string) {
+	suffix := " DESC"
+	if ascending {
+		suffix = " ASC"
+	}
+	if o.nullable {
+		suffix += " NULLS LAST"
+	}
+	tie := o.tie
+	if tie == "" {
+		tie = userListDefaultTie
+	}
+	suffix += ", " + tie
+	if o.joined == "" {
+		return o.rank + suffix, o.rank + suffix
+	}
+	return o.rank + suffix, o.joined + suffix
 }
 
 func (s *PostgresStore) ListUsers(parent context.Context, q UserListQuery, now time.Time) (UserListPage, error) {
@@ -32,6 +68,7 @@ func (s *PostgresStore) ListUsers(parent context.Context, q UserListQuery, now t
 	if !ok {
 		return UserListPage{}, fmt.Errorf("unknown user sort %q", q.Sort)
 	}
+	rankOrder, joinedOrder := order.clauses(q.Ascending)
 	ctx, cancel := context.WithTimeout(parent, postgresOperationTimeout)
 	defer cancel()
 
@@ -46,12 +83,15 @@ func (s *PostgresStore) ListUsers(parent context.Context, q UserListQuery, now t
 			SELECT u.id, u.status, u.created_at, u.last_auth_at, u.disabled_at, u.disabled_reason
 			FROM users u
 			LEFT JOIN (
-				SELECT user_id, count(*) AS issued FROM access_leases
-				WHERE created_at > $4
+				SELECT user_id,
+					count(*) FILTER (WHERE revoked_at IS NULL AND expires_at > $3) AS live,
+					count(*) FILTER (WHERE created_at > $4) AS issued,
+					count(DISTINCT relay_id) FILTER (WHERE renewed_at > $4) AS relays
+				FROM access_leases
 				GROUP BY user_id
 			) r ON r.user_id = u.id
 			WHERE ($1 = '' OR u.status = $1) AND ($2 = '' OR u.id = $2)
-			ORDER BY `+order[0]+`
+			ORDER BY `+rankOrder+`
 			LIMIT $5 OFFSET $6
 		)
 		SELECT u.id, u.status, u.created_at, u.last_auth_at, u.disabled_at, u.disabled_reason,
@@ -65,7 +105,7 @@ func (s *PostgresStore) ListUsers(parent context.Context, q UserListQuery, now t
 			FROM access_leases a
 			WHERE a.user_id = u.id
 		) l
-		ORDER BY `+order[1],
+		ORDER BY `+joinedOrder,
 		q.Status, q.UserID, now, now.Add(-userActivityWindow), q.Limit, q.Offset)
 	if err != nil {
 		return UserListPage{}, fmt.Errorf("list users: %w", err)

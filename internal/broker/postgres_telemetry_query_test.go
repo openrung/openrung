@@ -268,11 +268,11 @@ func TestPostgresTelemetryQuerierMatchesInMemorySessions(t *testing.T) {
 		{6, 2},    // tail page
 		{100, 10}, // offset beyond the window's sessions
 	} {
-		wantSessions, wantTotal, err := memory.TelemetrySessions(now, window, page.offset, page.limit)
+		wantSessions, wantTotal, err := memory.TelemetrySessions(now, window, page.offset, page.limit, sessionSort{})
 		if err != nil {
 			t.Fatalf("in-memory sessions (offset=%d): %v", page.offset, err)
 		}
-		gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, page.offset, page.limit)
+		gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, page.offset, page.limit, sessionSort{})
 		if err != nil {
 			t.Fatalf("postgres sessions (offset=%d): %v", page.offset, err)
 		}
@@ -280,6 +280,50 @@ func TestPostgresTelemetryQuerierMatchesInMemorySessions(t *testing.T) {
 			t.Fatalf("sessions total mismatch at offset=%d: in-memory %d, postgres %d", page.offset, wantTotal, gotTotal)
 		}
 		assertSameJSON(t, fmt.Sprintf("sessions offset=%d limit=%d", page.offset, page.limit), wantSessions, gotSessions)
+	}
+}
+
+// Every column sort must page identically on both queriers, on the rollup
+// path (24h) and on the event path (1h), in both directions.
+func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	records := parityTelemetryRecords(now)
+	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	memoryStore := &dashboardTelemetryStore{}
+	if err := memoryStore.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry to in-memory store: %v", err)
+	}
+	references := map[time.Duration]telemetryReaderQuerier{
+		time.Hour:      newTelemetryReaderQuerier(memoryStore),
+		24 * time.Hour: newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)),
+	}
+	if sink.useRollup(time.Hour) || !sink.useRollup(24*time.Hour) {
+		t.Fatal("expected the 1h window on the event path and the 24h window on the rollup")
+	}
+	for window, reference := range references {
+		for key := range sessionSortKeys {
+			for _, desc := range []bool{false, true} {
+				order := sessionSort{Key: key, Desc: desc}
+				for _, page := range []struct{ offset, limit int }{{0, 100}, {2, 3}, {100, 10}} {
+					name := fmt.Sprintf("window=%s sort=%s desc=%v offset=%d", window, key, desc, page.offset)
+					want, wantTotal, err := reference.TelemetrySessions(now, window, page.offset, page.limit, order)
+					if err != nil {
+						t.Fatalf("in-memory %s: %v", name, err)
+					}
+					got, gotTotal, err := sink.TelemetrySessions(now, window, page.offset, page.limit, order)
+					if err != nil {
+						t.Fatalf("postgres %s: %v", name, err)
+					}
+					if wantTotal != gotTotal {
+						t.Fatalf("%s: total in-memory %d, postgres %d", name, wantTotal, gotTotal)
+					}
+					assertSameJSON(t, name, want, got)
+				}
+			}
+		}
 	}
 }
 
@@ -464,11 +508,11 @@ func assertRollupMatchesReference(t *testing.T, sink *PostgresTelemetrySink, rec
 		}
 		assertSameJSON(t, fmt.Sprintf("rollup overview window=%s", window), want, got)
 
-		wantSessions, wantTotal, err := reference.TelemetrySessions(now, window, 0, 100)
+		wantSessions, wantTotal, err := reference.TelemetrySessions(now, window, 0, 100, sessionSort{})
 		if err != nil {
 			t.Fatalf("reference sessions (%s): %v", window, err)
 		}
-		gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, 0, 100)
+		gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, 0, 100, sessionSort{})
 		if err != nil {
 			t.Fatalf("rollup sessions (%s): %v", window, err)
 		}
@@ -547,12 +591,12 @@ func TestPostgresTelemetryRollupMergeIsOrderIndependent(t *testing.T) {
 				t.Fatalf("backfill chunk %d: %v", i, err)
 			}
 		}
-		sessions, _, err := sink.TelemetrySessions(now, 24*time.Hour, 0, 10)
+		sessions, _, err := sink.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{})
 		if err != nil {
 			t.Fatalf("rollup sessions: %v", err)
 		}
 		memory := newTelemetryReaderQuerier(rollupReferenceStore(t, append(append([]TelemetryRecord{}, history...), live), now))
-		want, _, err := memory.TelemetrySessions(now, 24*time.Hour, 0, 10)
+		want, _, err := memory.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{})
 		if err != nil {
 			t.Fatalf("reference sessions: %v", err)
 		}
@@ -608,7 +652,7 @@ func TestPostgresTelemetryRollupMergeBreaksReceiptTiesOnOccurrence(t *testing.T)
 		if err != nil {
 			t.Fatalf("event-path overview (%s): %v", window, err)
 		}
-		wantSessions, _, err := sink.TelemetrySessions(now, window, 0, 10)
+		wantSessions, _, err := sink.TelemetrySessions(now, window, 0, 10, sessionSort{})
 		if err != nil {
 			t.Fatalf("event-path sessions (%s): %v", window, err)
 		}
@@ -621,7 +665,7 @@ func TestPostgresTelemetryRollupMergeBreaksReceiptTiesOnOccurrence(t *testing.T)
 		if err != nil {
 			t.Fatalf("rollup overview (%s): %v", window, err)
 		}
-		gotSessions, _, err := sink.TelemetrySessions(now, window, 0, 10)
+		gotSessions, _, err := sink.TelemetrySessions(now, window, 0, 10, sessionSort{})
 		if err != nil {
 			t.Fatalf("rollup sessions (%s): %v", window, err)
 		}
@@ -807,7 +851,7 @@ func TestPostgresTelemetryRollupPrune(t *testing.T) {
 	if len(overview.TopISPs) != 1 || overview.TopISPs[0] != (countSummary{Name: "ExampleNet", Count: 1}) {
 		t.Fatalf("14d top ISPs = %+v, want only the recent session's ISP", overview.TopISPs)
 	}
-	sessions, total, err := sink.TelemetrySessions(now, 14*24*time.Hour, 0, 10)
+	sessions, total, err := sink.TelemetrySessions(now, 14*24*time.Hour, 0, 10, sessionSort{})
 	if err != nil {
 		t.Fatalf("14d sessions: %v", err)
 	}
@@ -884,11 +928,11 @@ func TestPostgresTelemetryQuerierMatchesInMemoryWhenEmpty(t *testing.T) {
 	}
 	assertSameJSON(t, "empty overview", want, got)
 
-	wantSessions, wantTotal, err := memory.TelemetrySessions(now, time.Hour, 0, 25)
+	wantSessions, wantTotal, err := memory.TelemetrySessions(now, time.Hour, 0, 25, sessionSort{})
 	if err != nil {
 		t.Fatalf("in-memory empty sessions: %v", err)
 	}
-	gotSessions, gotTotal, err := sink.TelemetrySessions(now, time.Hour, 0, 25)
+	gotSessions, gotTotal, err := sink.TelemetrySessions(now, time.Hour, 0, 25, sessionSort{})
 	if err != nil {
 		t.Fatalf("postgres empty sessions: %v", err)
 	}
@@ -945,7 +989,7 @@ func TestPostgresTelemetryFailureDiagnostics(t *testing.T) {
 	}
 	// The overview no longer carries the session list; the per-session failure
 	// fields come from the sessions endpoint the dashboard reads.
-	sessions, _, err := sink.TelemetrySessions(now, time.Hour, 0, 100)
+	sessions, _, err := sink.TelemetrySessions(now, time.Hour, 0, 100, sessionSort{})
 	if err != nil {
 		t.Fatalf("postgres sessions: %v", err)
 	}

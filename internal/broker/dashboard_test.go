@@ -571,7 +571,18 @@ func TestDashboardSessionsPagination(t *testing.T) {
 		t.Fatalf("offset past the end should clamp and return no sessions: %+v", beyond)
 	}
 
-	for _, query := range []string{"window=30d", "offset=-1", "limit=0", "limit=101", "offset=abc"} {
+	_, sorted := fetch("window=24h&sort=session&order=asc&limit=2")
+	if sorted.Sort != "session" || sorted.Order != "asc" || len(sorted.Sessions) != 2 || sorted.Sessions[0].SessionID != "session-mid" || sorted.Sessions[1].SessionID != "session-new" {
+		t.Fatalf("unexpected sorted page: %+v", sorted)
+	}
+	if _, descending := fetch("window=24h&sort=session"); descending.Order != "desc" || descending.Sessions[0].SessionID != "session-old" {
+		t.Fatalf("a sort without an order should descend: %+v", descending)
+	}
+	if first.Sort != "" || first.Order != "" {
+		t.Fatalf("the default order should echo no sort: %+v", first)
+	}
+
+	for _, query := range []string{"window=30d", "offset=-1", "limit=0", "limit=101", "offset=abc", "sort=nope", "sort=session&order=up", "order=asc"} {
 		if response, _ := fetch(query); response.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for %q, got %d", query, response.Code)
 		}
@@ -884,5 +895,44 @@ func TestRelayDisplayResolverCarriesLabelAndClass(t *testing.T) {
 	}
 	if got := displays[volDesc.ID]; got.Label != "" || got.NodeClass != relay.NodeClassVolunteer {
 		t.Errorf("unlabeled volunteer display = %+v, want empty label/volunteer class", got)
+	}
+}
+
+// A column sort puts sessions without a value last in either direction and
+// keeps the default order among ties; every key has a Postgres definition.
+func TestSortSessions(t *testing.T) {
+	at := func(minutes int) time.Time { return time.Date(2026, 6, 24, 12, minutes, 0, 0, time.UTC) }
+	sessions := []sessionSummary{ // default order: newest last-seen first
+		{SessionID: "a", LastSeenAt: at(4), DurationMS: 50, City: "Lyon", Country: "France"},
+		{SessionID: "b", LastSeenAt: at(3)},
+		{SessionID: "c", LastSeenAt: at(2), DurationMS: 900, Country: "Chile"},
+		{SessionID: "d", LastSeenAt: at(1), DurationMS: 50, City: "Lyon", Country: "France"},
+	}
+	for name, want := range map[string]string{
+		"duration asc":  "adcb",
+		"duration desc": "cadb",
+		"location asc":  "cadb",
+		"location desc": "adcb",
+		"session desc":  "dcba",
+		" asc":          "abcd",
+	} {
+		key, direction, _ := strings.Cut(name, " ")
+		sorted := append([]sessionSummary{}, sessions...)
+		sortSessions(sorted, sessionSort{Key: key, Desc: direction == "desc"})
+		var got string
+		for _, session := range sorted {
+			got += session.SessionID
+		}
+		if got != want {
+			t.Errorf("%s: order %s, want %s", name, got, want)
+		}
+	}
+	for key := range sessionSortKeys {
+		if _, ok := sessionSortSQL[key]; !ok || !strings.Contains(sessionSortNames, key) {
+			t.Errorf("sort key %q lacks a Postgres definition or its name in the error message", key)
+		}
+	}
+	if len(sessionSortSQL) != len(sessionSortKeys) {
+		t.Errorf("sessionSortSQL has %d keys, sessionSortKeys %d", len(sessionSortSQL), len(sessionSortKeys))
 	}
 }

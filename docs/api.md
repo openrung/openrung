@@ -333,13 +333,23 @@ The overview embeds only the 25 most recent sessions; the full session list for
 a window is paged through:
 
 ```http
-GET /admin/api/dashboard/sessions?window=24h&offset=0&limit=25
+GET /admin/api/dashboard/sessions?window=24h&offset=0&limit=25&sort=&order=
 ```
 
 `offset` is the zero-based position into the window's sessions ordered newest
 first, and `limit` accepts 1 to 100 (default 25). The response reports `total`
 alongside the page so clients can render pagination controls; an offset past
 the end returns an empty page rather than an error.
+
+`sort` orders the whole window by one of the table's columns before it is
+paged: `status`, `failure`, `session`, `client`, `device`, `app_version`,
+`source_ip`, `location`, `relay` (the relay ID), `last_heartbeat`, `started`,
+`duration` or `data`. `order` is `asc` or `desc` (default `desc`) and is only
+accepted with `sort`. Sessions with no value for the column come last in
+either direction, ties keep the newest-first order, and text compares by byte.
+The response echoes `sort` and `order` when a column sort applied. On the
+page, clicking a column header cycles ascending, descending and the default
+order.
 
 Recent session entries include the Android API level, city, ISP, organization,
 ASN, and — when the client reports traffic counters — `bytes_sent` and
@@ -413,7 +423,7 @@ The sidebar's Users page (`/admin/dashboard/users`) is the operator's view of
 [access leases](#relay-lease-sync), backed by:
 
 ```http
-GET /admin/api/dashboard/users?status=&sort=last_auth&offset=0&limit=50
+GET /admin/api/dashboard/users?status=&sort=last_auth&order=desc&offset=0&limit=50
 GET /admin/api/dashboard/users/{ref}
 PUT /admin/api/dashboard/users/{id}/status
 ```
@@ -1511,14 +1521,17 @@ share the operational API's limiter and exist only when both
 `OPENRUNG_API_TOKEN` and `OPENRUNG_USER_TOKEN_KEY` are configured.
 
 ```http
-GET /admin/api/users?status=disabled&sort=leases_24h&offset=0&limit=50
+GET /admin/api/users?status=disabled&sort=leases_24h&order=desc&offset=0&limit=50
 Authorization: Bearer <OPENRUNG_API_TOKEN>
 ```
 
 Lists users one page at a time. `status` (`enabled` or `disabled`) filters;
-`sort` is `last_auth` (default: most recently authenticated first),
-`leases_24h` (most leases issued in the last 24 hours first) or `enrolled`
-(newest first), with the user ID as the final tiebreak; `limit` is 1–100
+`sort` picks the column: `last_auth` (default), `leases_24h` (leases issued
+in the last 24 hours), `enrolled`, `user` (the user ID), `status`,
+`live_leases`, `relays_24h` or `disabled_reason`. `order` is `desc` (default:
+newest or largest first) or `asc`. Ties fall back to the most recently
+authenticated and then the user ID, and users with no disabled reason come
+last under `disabled_reason` in either direction. `limit` is 1–100
 (default 50) and `offset` is zero or more. Invalid parameters are `400`.
 Each row is the operator view above plus three counters derived from access
 leases — the broker keeps no per-user traffic volume, so lease activity is the
@@ -1528,6 +1541,7 @@ only volume signal:
 {
   "generated_at": "2026-10-16T16:00:00Z",
   "sort": "leases_24h",
+  "order": "desc",
   "total": 1,
   "offset": 0,
   "limit": 50,
