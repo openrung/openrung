@@ -431,3 +431,34 @@ func TestRewritePrivilegedFakeIPCacheRelocatesLocksAndFailsClosed(t *testing.T) 
 		t.Fatal("expected group/world-writable home directory to be rejected")
 	}
 }
+
+func TestValidateSupervisorExecutable(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "OpenRung")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateSupervisorExecutable(exe); err != nil {
+		t.Fatalf("0755 executable rejected: %v", err)
+	}
+
+	if err := os.Chmod(exe, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isUserPrivateGroupFile(info) {
+		if _, err := validateSupervisorExecutable(exe); err != nil {
+			t.Fatalf("0775 user-private-group executable rejected: %v", err)
+		}
+	}
+
+	if err := os.Chmod(exe, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateSupervisorExecutable(exe); err == nil {
+		t.Fatal("expected 0777 world-writable executable to be rejected")
+	}
+}

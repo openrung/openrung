@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -253,10 +254,32 @@ func validateSupervisorExecutable(exe string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", errors.New("TUN supervisor executable must be a regular file")
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return "", errors.New("refusing to elevate group- or world-writable executable")
+	perm := info.Mode().Perm()
+	if perm&0o002 != 0 {
+		return "", errors.New("refusing to elevate world-writable executable")
+	}
+	if perm&0o020 != 0 && !isUserPrivateGroupFile(info) {
+		return "", errors.New("refusing to elevate group-writable executable")
 	}
 	return resolved, nil
+}
+
+// isUserPrivateGroupFile reports whether info is owned by the current user and
+// their matching private primary group (standard Ubuntu/Fedora umask 0002).
+func isUserPrivateGroupFile(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Geteuid()) || st.Gid != uint32(os.Getegid()) {
+		return false
+	}
+	u, err := user.Current()
+	if err != nil {
+		return false
+	}
+	g, err := user.LookupGroupId(strconv.FormatUint(uint64(st.Gid), 10))
+	if err != nil {
+		return false
+	}
+	return u.Username != "" && g.Name == u.Username
 }
 
 func defaultSpawnSupervisorCmd(exe string) (*exec.Cmd, error) {
