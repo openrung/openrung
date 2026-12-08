@@ -312,12 +312,15 @@ func (d *dashboardServer) overview(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionsPage struct {
-	GeneratedAt time.Time        `json:"generated_at"`
-	Window      string           `json:"window"`
-	Total       int              `json:"total"`
-	Offset      int              `json:"offset"`
-	Limit       int              `json:"limit"`
-	Sessions    []sessionSummary `json:"sessions"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Window      string    `json:"window"`
+	Total       int       `json:"total"`
+	Offset      int       `json:"offset"`
+	Limit       int       `json:"limit"`
+	// Sort and Order echo a column sort; both are absent in the default order.
+	Sort     string           `json:"sort,omitempty"`
+	Order    string           `json:"order,omitempty"`
+	Sessions []sessionSummary `json:"sessions"`
 }
 
 func (d *dashboardServer) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -337,9 +340,24 @@ func (d *dashboardServer) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("limit must be between 1 and %d", sessionsMaxPageSize))
 		return
 	}
+	order := sessionSort{Key: query.Get("sort")}
+	if _, known := sessionSortKeys[order.Key]; order.Key != "" && !known {
+		writeError(w, http.StatusBadRequest, "sort must be "+sessionSortNames)
+		return
+	}
+	ascending, ok := parseSortOrder(query.Get("order"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, sortOrderError)
+		return
+	}
+	if order.Key == "" && query.Get("order") != "" {
+		writeError(w, http.StatusBadRequest, "order needs sort")
+		return
+	}
+	order.Desc = !ascending
 
 	now := d.now().UTC()
-	page, total, err := d.querier.TelemetrySessions(now, window, offset, limit)
+	page, total, err := d.querier.TelemetrySessions(now, window, offset, limit, order)
 	if err != nil {
 		slog.Error("could not list telemetry sessions", "error", err)
 		writeError(w, http.StatusInternalServerError, "could not list telemetry sessions")
@@ -351,10 +369,14 @@ func (d *dashboardServer) listSessions(w http.ResponseWriter, r *http.Request) {
 	if d.relayDisplays != nil {
 		applySessionRelayDisplays(page, d.relayDisplays())
 	}
-	writeJSON(w, http.StatusOK, sessionsPage{
+	response := sessionsPage{
 		GeneratedAt: now, Window: window.String(),
 		Total: total, Offset: offset, Limit: limit, Sessions: page,
-	})
+	}
+	if order.Key != "" {
+		response.Sort, response.Order = order.Key, sortOrderName(ascending)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func queryInt(raw string, fallback int) (int, error) {

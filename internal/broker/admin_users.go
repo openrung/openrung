@@ -191,13 +191,14 @@ type userListResponse struct {
 	GeneratedAt time.Time     `json:"generated_at"`
 	Status      string        `json:"status,omitempty"`
 	Sort        string        `json:"sort"`
+	Order       string        `json:"order"`
 	Total       int           `json:"total"`
 	Offset      int           `json:"offset"`
 	Limit       int           `json:"limit"`
 	Users       []userListRow `json:"users"`
 }
 
-// parseUserListQuery reads ?status=&sort=&offset=&limit=; the message names
+// parseUserListQuery reads ?status=&sort=&order=&offset=&limit=; the message names
 // the offending parameter.
 func parseUserListQuery(values url.Values) (UserListQuery, string) {
 	q := UserListQuery{Status: strings.ToLower(strings.TrimSpace(values.Get("status"))), Sort: values.Get("sort")}
@@ -208,8 +209,13 @@ func parseUserListQuery(values url.Values) (UserListQuery, string) {
 		q.Sort = UserSortLastAuth
 	}
 	if !validUserSort(q.Sort) {
-		return UserListQuery{}, "sort must be last_auth, leases_24h or enrolled"
+		return UserListQuery{}, "sort must be " + userSortNames
 	}
+	ascending, ok := parseSortOrder(values.Get("order"))
+	if !ok {
+		return UserListQuery{}, sortOrderError
+	}
+	q.Ascending = ascending
 	var err error
 	if q.Offset, err = queryInt(values.Get("offset"), 0); err != nil || q.Offset < 0 {
 		return UserListQuery{}, "offset must be a non-negative integer"
@@ -233,7 +239,7 @@ func serveUserList(w http.ResponseWriter, r *http.Request, directory userDirecto
 		writeError(w, http.StatusServiceUnavailable, "could not list users")
 		return
 	}
-	response := userListResponse{GeneratedAt: now, Status: q.Status, Sort: q.Sort, Total: page.Total, Offset: q.Offset, Limit: q.Limit, Users: make([]userListRow, 0, len(page.Users))}
+	response := userListResponse{GeneratedAt: now, Status: q.Status, Sort: q.Sort, Order: sortOrderName(q.Ascending), Total: page.Total, Offset: q.Offset, Limit: q.Limit, Users: make([]userListRow, 0, len(page.Users))}
 	for _, entry := range page.Users {
 		response.Users = append(response.Users, userListRowOf(entry))
 	}

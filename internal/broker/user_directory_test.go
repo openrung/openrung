@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,24 @@ func userDirectoryConformance(t *testing.T, store directoryStore) {
 	expectIDs("enrolled", list(UserListQuery{Sort: UserSortEnrolled}), 4, userD, userC, userB, userA)
 	// A and D tie on one issued lease; last_auth breaks it.
 	expectIDs("leases_24h", list(UserListQuery{Sort: UserSortLeases24h}), 4, userB, userA, userD, userC)
+	// Every column sorts both ways; ties keep last_auth, newest first.
+	expectIDs("last_auth asc", list(UserListQuery{Ascending: true}), 4, userC, userD, userA, userB)
+	expectIDs("enrolled asc", list(UserListQuery{Sort: UserSortEnrolled, Ascending: true}), 4, userA, userB, userC, userD)
+	expectIDs("leases_24h asc", list(UserListQuery{Sort: UserSortLeases24h, Ascending: true}), 4, userC, userA, userD, userB)
+	expectIDs("live_leases", list(UserListQuery{Sort: UserSortLiveLeases}), 4, userB, userA, userC, userD)
+	expectIDs("live_leases asc", list(UserListQuery{Sort: UserSortLiveLeases, Ascending: true}), 4, userD, userB, userA, userC)
+	expectIDs("relays_24h", list(UserListQuery{Sort: UserSortRelays24h}), 4, userB, userA, userD, userC)
+	expectIDs("relays_24h asc", list(UserListQuery{Sort: UserSortRelays24h, Ascending: true}), 4, userA, userD, userC, userB)
+	expectIDs("status", list(UserListQuery{Sort: UserSortStatus}), 4, userB, userA, userC, userD)
+	expectIDs("status asc", list(UserListQuery{Sort: UserSortStatus, Ascending: true}), 4, userD, userB, userA, userC)
+	// Users without a disabled reason come last in either direction.
+	expectIDs("disabled_reason", list(UserListQuery{Sort: UserSortDisabledReason}), 4, userD, userB, userA, userC)
+	expectIDs("disabled_reason asc", list(UserListQuery{Sort: UserSortDisabledReason, Ascending: true}), 4, userD, userB, userA, userC)
+	byID := []string{userA, userB, userC, userD}
+	slices.Sort(byID)
+	expectIDs("user asc", list(UserListQuery{Sort: UserSortUser, Ascending: true}), 4, byID...)
+	slices.Reverse(byID)
+	expectIDs("user", list(UserListQuery{Sort: UserSortUser}), 4, byID...)
 	expectIDs("disabled", list(UserListQuery{Status: brokerapi.UserStatusDisabled}), 1, userD)
 	expectIDs("enabled", list(UserListQuery{Status: brokerapi.UserStatusEnabled}), 3, userB, userA, userC)
 	expectIDs("page", list(UserListQuery{Offset: 1, Limit: 2}), 4, userA, userD)
@@ -198,6 +217,10 @@ func TestParseUserListQuery(t *testing.T) {
 		"status=Disabled":                  false,
 		"sort=leases_24h":                  false,
 		"sort=enrolled&limit=100&offset=5": false,
+		"sort=live_leases&order=asc":       false,
+		"sort=disabled_reason&order=desc":  false,
+		"order=asc":                        false,
+		"order=up":                         true,
 		"status=banned":                    true,
 		"sort=public_key":                  true,
 		"limit=0":                          true,
@@ -215,6 +238,9 @@ func TestParseUserListQuery(t *testing.T) {
 		}
 		if raw == "" && (q.Sort != UserSortLastAuth || q.Limit != userListDefaultLimit || q.Offset != 0 || q.Status != "") {
 			t.Errorf("defaults = %+v", q)
+		}
+		if q.Ascending != strings.Contains(raw, "order=asc") {
+			t.Errorf("%q: ascending = %v", raw, q.Ascending)
 		}
 		if raw == "status=Disabled" && q.Status != brokerapi.UserStatusDisabled {
 			t.Errorf("status not normalized: %+v", q)

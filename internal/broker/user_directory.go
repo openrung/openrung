@@ -3,6 +3,7 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sort"
@@ -29,21 +30,42 @@ const (
 	userActivityWindow = 24 * time.Hour
 )
 
-// User list orderings. Every one is descending with the user ID (descending)
-// as the deterministic final tiebreak, identically on both stores.
+// User list orderings: one per directory column, descending unless the query
+// asks for ascending, identically on both stores. Ties fall back to
+// last_auth_at and then the user ID, both descending whatever the direction.
 const (
 	// UserSortLastAuth orders by last_auth_at: the default.
 	UserSortLastAuth = "last_auth"
-	// UserSortLeases24h orders by leases issued in the activity window, then
-	// by last_auth_at.
+	// UserSortLeases24h orders by leases issued in the activity window.
 	UserSortLeases24h = "leases_24h"
-	// UserSortEnrolled orders by created_at, then by user ID: newest
-	// enrollments first.
+	// UserSortEnrolled orders by created_at. Its only tiebreak is the user
+	// ID: enrollment never consults last_auth_at, so re-authentication cannot
+	// reorder it.
 	UserSortEnrolled = "enrolled"
+	// UserSortUser orders by user ID.
+	UserSortUser = "user"
+	// UserSortStatus orders by status.
+	UserSortStatus = "status"
+	// UserSortLiveLeases orders by leases neither revoked nor expired.
+	UserSortLiveLeases = "live_leases"
+	// UserSortRelays24h orders by distinct relays among leases issued or
+	// renewed in the activity window.
+	UserSortRelays24h = "relays_24h"
+	// UserSortDisabledReason orders by the disabled reason; users without
+	// one come last in either direction.
+	UserSortDisabledReason = "disabled_reason"
 )
 
+// userSortNames lists the accepted sort values for error messages.
+const userSortNames = "last_auth, leases_24h, enrolled, user, status, live_leases, relays_24h or disabled_reason"
+
 func validUserSort(sort string) bool {
-	return sort == UserSortLastAuth || sort == UserSortLeases24h || sort == UserSortEnrolled
+	switch sort {
+	case UserSortLastAuth, UserSortLeases24h, UserSortEnrolled, UserSortUser, UserSortStatus,
+		UserSortLiveLeases, UserSortRelays24h, UserSortDisabledReason:
+		return true
+	}
+	return false
 }
 
 // UserListQuery selects one page of the directory.
@@ -52,6 +74,9 @@ type UserListQuery struct {
 	Status string
 	// Sort is one of the UserSort constants.
 	Sort string
+	// Ascending reverses the sort column's direction; the default is
+	// descending.
+	Ascending bool
 	// UserID narrows the result to one user ("" for all): the detail view
 	// reads its summary row through the same query as the table.
 	UserID string
@@ -172,7 +197,7 @@ func (s *Store) ListUsers(_ context.Context, q UserListQuery, now time.Time) (Us
 		}
 		entries = append(entries, entry)
 	}
-	sortUserListEntries(entries, q.Sort)
+	sortUserListEntries(entries, q.Sort, q.Ascending)
 
 	page := UserListPage{Total: len(entries), Users: []UserListEntry{}}
 	if q.Offset < len(entries) {
@@ -183,23 +208,35 @@ func (s *Store) ListUsers(_ context.Context, q UserListQuery, now time.Time) (Us
 }
 
 // sortUserListEntries applies a UserSort ordering (see the constants).
-func sortUserListEntries(entries []UserListEntry, by string) {
-	sort.Slice(entries, func(i, j int) bool {
-		a, b := entries[i], entries[j]
+func sortUserListEntries(entries []UserListEntry, by string, ascending bool) {
+	column := func(a, b UserListEntry) int {
 		switch by {
 		case UserSortLeases24h:
-			if a.LeasesIssued24h != b.LeasesIssued24h {
-				return a.LeasesIssued24h > b.LeasesIssued24h
-			}
+			return cmp.Compare(a.LeasesIssued24h, b.LeasesIssued24h)
 		case UserSortEnrolled:
-			// Enrollment never consults last_auth_at, so re-authentication
-			// cannot reorder it.
-			if !a.CreatedAt.Equal(b.CreatedAt) {
-				return a.CreatedAt.After(b.CreatedAt)
-			}
-			return a.ID > b.ID
+			return a.CreatedAt.Compare(b.CreatedAt)
+		case UserSortUser:
+			return strings.Compare(a.ID, b.ID)
+		case UserSortStatus:
+			return strings.Compare(a.Status, b.Status)
+		case UserSortLiveLeases:
+			return cmp.Compare(a.LiveLeases, b.LiveLeases)
+		case UserSortRelays24h:
+			return cmp.Compare(a.Relays24h, b.Relays24h)
+		case UserSortDisabledReason:
+			return strings.Compare(a.DisabledReason, b.DisabledReason)
 		}
-		if !a.LastAuthAt.Equal(b.LastAuthAt) {
+		return a.LastAuthAt.Compare(b.LastAuthAt)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if by == UserSortDisabledReason && (a.DisabledReason == "") != (b.DisabledReason == "") {
+			return b.DisabledReason == ""
+		}
+		if c := column(a, b); c != 0 {
+			return (c < 0) == ascending
+		}
+		if by != UserSortEnrolled && !a.LastAuthAt.Equal(b.LastAuthAt) {
 			return a.LastAuthAt.After(b.LastAuthAt)
 		}
 		return a.ID > b.ID

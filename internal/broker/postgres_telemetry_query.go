@@ -533,19 +533,107 @@ FROM session_rows
 JOIN page USING (session_id)
 ORDER BY last_seen_at DESC, session_id`
 
-// telemetrySessionPageRollupQuery is the same page straight off
-// telemetry_sessions, with the window's total as a scalar subquery.
-var telemetrySessionPageRollupQuery = `WITH session_rows AS (
+// telemetrySessionDefaultOrder is the sessions page's default ORDER BY and the
+// tiebreak under every column sort.
+const telemetrySessionDefaultOrder = `last_seen_at DESC, session_id`
+
+// sessionSortSQL carries sessionSortKeys' definitions as expressions over the
+// session row columns, NULL where a session has no value for the column.
+// Text sorts under the "C" collation so it matches Go's byte order.
+var sessionSortSQL = map[string]string{
+	"status":      telemetrySessionBadge + ` COLLATE "C"`,
+	"failure":     `NULLIF(concat_ws(' ', NULLIF(failure_stage, ''), NULLIF(failure_reason, '')), '') COLLATE "C"`,
+	"session":     `NULLIF(session_id, '') COLLATE "C"`,
+	"client":      `NULLIF(client_id, '') COLLATE "C"`,
+	"device":      `NULLIF(` + telemetryDeviceInfoLabel + `, '') COLLATE "C"`,
+	"app_version": `NULLIF(app_version, '') COLLATE "C"`,
+	"source_ip": `(CASE WHEN ` + telemetryTrimmed(`observed_client_ip`) + ` <> '' THEN observed_client_ip
+		WHEN ` + telemetryTrimmed(`reported_client_ip`) + ` <> '' THEN reported_client_ip
+		WHEN ` + telemetryTrimmed(`fallback_source_ip`) + ` <> '' THEN fallback_source_ip END) COLLATE "C"`,
+	"location":       `NULLIF(concat_ws(' ', NULLIF(city, ''), NULLIF(country, '')), '') COLLATE "C"`,
+	"relay":          `NULLIF(relay_id, '') COLLATE "C"`,
+	"last_heartbeat": `last_heartbeat_at`,
+	"started":        `started_at`,
+	"duration":       `NULLIF(CASE WHEN ended_duration_ms = 0 THEN running_duration_ms ELSE ended_duration_ms END, 0)`,
+	"data":           `NULLIF(bytes_sent + bytes_received, 0)`,
+}
+
+// telemetrySessionBadge is sessionBadge in SQL. $3 is the window's upper
+// bound, which is now, so the heartbeat threshold is the one the queriers'
+// active flag uses.
+var telemetrySessionBadge = fmt.Sprintf(`(CASE
+		WHEN failed THEN 'failed'
+		WHEN NOT succeeded AND attempted THEN 'attempting'
+		WHEN NOT terminal AND last_heartbeat_at > $3::timestamptz - interval '%d seconds' THEN 'active'
+		WHEN succeeded THEN 'ended'
+		ELSE 'seen' END)`, int(activeSessionTimeout.Seconds()))
+
+// telemetryTrimmed is strings.TrimSpace for the ASCII whitespace telemetry
+// values can carry. The vertical tab is written in octal: Postgres escape
+// strings have no \v, and would read it as the letter.
+func telemetryTrimmed(column string) string {
+	return `btrim(` + column + `, E' \t\n\r\f\013')`
+}
+
+// telemetryDeviceInfoLabel is deviceInfoLabel in SQL: manufacturer and model
+// (the model alone when it already starts with the manufacturer), then the
+// operating system, joined by " · ".
+var telemetryDeviceInfoLabel = func() string {
+	manufacturer, model := telemetryTrimmed(`device_manufacturer`), telemetryTrimmed(`device_model`)
+	return `concat_ws(' · ',
+		NULLIF(CASE
+			WHEN ` + manufacturer + ` <> '' AND ` + model + ` <> '' THEN
+				CASE WHEN starts_with(lower(` + model + `), lower(` + manufacturer + `)) THEN ` + model + `
+				ELSE ` + manufacturer + ` || ' ' || ` + model + ` END
+			WHEN ` + manufacturer + ` <> '' THEN ` + manufacturer + `
+			ELSE ` + model + ` END, ''),
+		NULLIF(` + telemetryTrimmed(`operating_system`) + `, ''))`
+}()
+
+// telemetrySessionOrder returns the ORDER BY for a session sort, assembled
+// from the fixed table above and the direction flag, never from input.
+func telemetrySessionOrder(order sessionSort) (clause string, custom bool) {
+	expr, ok := sessionSortSQL[order.Key]
+	if !ok {
+		return telemetrySessionDefaultOrder, false
+	}
+	direction := " ASC"
+	if order.Desc {
+		direction = " DESC"
+	}
+	return expr + direction + " NULLS LAST, " + telemetrySessionDefaultOrder, true
+}
+
+// telemetrySessionPageRollupQueryFor is the same page straight off
+// telemetry_sessions in the given order, with the window's total as a scalar
+// subquery. The table has no secondary index, so every order costs the same
+// scan of the window's sessions.
+func telemetrySessionPageRollupQueryFor(order string) string {
+	return `WITH session_rows AS (
 	SELECT ` + telemetrySessionColumns + `
 	FROM telemetry_sessions
 	` + telemetryRollupSessionsWhere + `
-	ORDER BY last_seen_at DESC, session_id
+	ORDER BY ` + order + `
 	LIMIT $4 OFFSET $5
 )
 SELECT ` + telemetrySessionPageColumns + `,
 	(SELECT COUNT(*) FROM telemetry_sessions ` + telemetryRollupSessionsWhere + `)::bigint AS total_count
 FROM session_rows
-ORDER BY last_seen_at DESC, session_id`
+ORDER BY ` + order
+}
+
+// telemetrySessionPageSortedEventsQueryFor pages the event path under a
+// column sort. A sort column is only known once a session's events are
+// aggregated, so unlike the default order's two-phase page this aggregates
+// every session in the window before it ranks them.
+func telemetrySessionPageSortedEventsQueryFor(order string) string {
+	return `WITH ` + telemetryEventsCTE + `, ` + telemetrySessionRowsCTE + `
+SELECT ` + telemetrySessionPageColumns + `,
+	COUNT(*) OVER () AS total_count
+FROM session_rows
+ORDER BY ` + order + `
+LIMIT $4 OFFSET $5`
+}
 
 // telemetrySessionCountEventsQuery is the empty-page fallback for the window
 // count that the page query normally carries inline. It needs no payload
@@ -812,12 +900,13 @@ func (s *PostgresTelemetrySink) TelemetryOverview(now time.Time, window time.Dur
 }
 
 // TelemetrySessions implements TelemetryQuerier with LIMIT/OFFSET pagination.
-// The page query ranks sessions with a payload-free scan (or, on the rollup
-// path, straight off telemetry_sessions), aggregates only the requested page,
+// In the default order the page query ranks sessions with a payload-free scan
+// (or, on the rollup path, straight off telemetry_sessions), aggregates only
+// the requested page,
 // and carries the window's total session count inline, so the common case
 // runs a single statement; only an empty page falls back to a standalone
 // count for the handler's offset clamp.
-func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Duration, offset, limit int) ([]sessionSummary, int, error) {
+func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Duration, offset, limit int, order sessionSort) ([]sessionSummary, int, error) {
 	if err := s.flush(); err != nil {
 		slog.Error("could not flush telemetry before read", "error", err)
 	}
@@ -825,9 +914,13 @@ func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Dur
 	defer cancel()
 	eventArgs, _ := telemetryWindowArgs(now, window)
 
+	orderBy, custom := telemetrySessionOrder(order)
 	pageQuery, countQuery := telemetrySessionPageEventsQuery, telemetrySessionCountEventsQuery
+	if custom {
+		pageQuery = telemetrySessionPageSortedEventsQueryFor(orderBy)
+	}
 	if s.useRollup(window) {
-		pageQuery, countQuery = telemetrySessionPageRollupQuery, telemetrySessionCountRollupQuery
+		pageQuery, countQuery = telemetrySessionPageRollupQueryFor(orderBy), telemetrySessionCountRollupQuery
 	}
 	page, total, err := s.queryTelemetrySessionPage(ctx, pageQuery, eventArgs, now, limit, offset)
 	if err != nil {

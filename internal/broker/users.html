@@ -60,7 +60,6 @@
             <div class="toolbar">
               <form class="lookup" id="lookup"><input type="search" id="search" placeholder="User ID or lease label (lease-…)" aria-label="Open a user by user ID or lease label" autocomplete="off" spellcheck="false"><button type="submit">Open</button></form>
               <select id="statusFilter" aria-label="Status filter"><option value="">All users</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select>
-              <select id="sort" aria-label="Sort"><option value="last_auth">Last authenticated</option><option value="leases_24h">Leases issued (24 h)</option><option value="enrolled">Enrolled</option></select>
               <span class="hint" id="shown"></span>
             </div>
           </div>
@@ -73,8 +72,8 @@
   </div>
   <script src="/admin/dashboard/dashboard.js"></script>
   <script>
-    // The table is paged and sorted by the server (a header click re-sorts
-    // only the page on screen); the detail panel is driven
+    // The table is paged and sorted by the server (a header click picks the
+    // column and direction; the default is last authenticated, newest first); the detail panel is driven
     // by ?user= in the URL so a lookup can be shared or reloaded.
     // Loads are latest-wins: each list or detail request takes a sequence
     // number and a response that is no longer the latest is dropped, so a
@@ -94,7 +93,7 @@
     function openUser(ref){const url=new URL(location);if(ref)url.searchParams.set('user',ref);else url.searchParams.delete('user');history.replaceState(null,'',url);resetDraft('');return loadDetail()}
     function renderRows(data){
       const rows=data.users||[],total=data.total,offset=data.offset;
-      $('users').innerHTML=rows.length?rows.map(x=>`<tr class="${x.user_id===selected?'selected':''}"><td><button type="button" class="open-user" data-user="${esc(x.user_id)}" title="Open ${esc(x.user_id)}">${esc(x.user_id)}</button></td><td>${badge(x.status)}</td><td>${timeCell(x.created_at,'enrolled')}</td><td>${timeCell(x.last_auth_at,'last authenticated')}</td><td${sortAttr(x.live_leases)}>${number(x.live_leases)}</td><td${sortAttr(x.leases_issued_24h)}>${number(x.leases_issued_24h)}</td><td${sortAttr(x.relays_24h)}>${number(x.relays_24h)}</td><td class="reason" title="${esc(x.disabled_reason||'')}">${esc(x.disabled_reason||'—')}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">${offset?'No users on this page':'No users match the filter'}</td></tr>`;
+      $('users').innerHTML=rows.length?rows.map(x=>`<tr class="${x.user_id===selected?'selected':''}"><td><button type="button" class="open-user" data-user="${esc(x.user_id)}" title="Open ${esc(x.user_id)}">${esc(x.user_id)}</button></td><td>${badge(x.status)}</td><td>${timeCell(x.created_at,'enrolled')}</td><td>${timeCell(x.last_auth_at,'last authenticated')}</td><td>${number(x.live_leases)}</td><td>${number(x.leases_issued_24h)}</td><td>${number(x.relays_24h)}</td><td class="reason" title="${esc(x.disabled_reason||'')}">${esc(x.disabled_reason||'—')}</td></tr>`).join(''):`<tr><td colspan="8" class="empty">${offset?'No users on this page':'No users match the filter'}</td></tr>`;
       applySort('users');
       $('shown').textContent=`${number(total)} ${total===1?'user':'users'}`;
       $('range').textContent=rows.length?`${number(offset+1)}–${number(offset+rows.length)} of ${number(total)}`:'';
@@ -105,7 +104,7 @@
     // Previous always step from the rows on screen.
     async function load({quiet=false}={}){
       const seq=++listSeq;$('prev').disabled=$('next').disabled=true;if(!quiet)status('Loading users…');
-      const params=new URLSearchParams({sort:$('sort').value,offset:String(offset),limit:String(PAGE)});if($('statusFilter').value)params.set('status',$('statusFilter').value);
+      const params=new URLSearchParams({offset:String(offset),limit:String(PAGE),...sortQuery('users')});if($('statusFilter').value)params.set('status',$('statusFilter').value);
       try{const data=await fetchJSON('/admin/api/dashboard/users?'+params);if(seq!==listSeq)return;renderRows(data);if(!quiet)status('')}catch(error){if(seq!==listSeq)return;$('prev').disabled=offset===0;$('next').disabled=false;status('Could not load users: '+error.message,true)}
     }
     function decisionBox(u){
@@ -156,7 +155,7 @@
     $('detail').addEventListener('input',event=>{if(event.target.id!=='reason'||$('detail').dataset.user!==draft.user)return;draft.reason=event.target.value;if(draft.confirming){draft.confirming='';$('confirmBox').hidden=true}});
     $('users').addEventListener('click',event=>{const button=event.target.closest('button.open-user');if(button)openUser(button.dataset.user)});
     $('lookup').addEventListener('submit',event=>{event.preventDefault();const ref=$('search').value.trim();if(ref)openUser(ref)});
-    $('statusFilter').addEventListener('change',()=>{offset=0;load()});$('sort').addEventListener('change',()=>{offset=0;load()});
+    $('statusFilter').addEventListener('change',()=>{offset=0;load()});serverSort('users',['user','status','enrolled','last_auth','live_leases','leases_24h','relays_24h','disabled_reason'],()=>{offset=0;load()});
     $('prev').addEventListener('click',()=>{offset=Math.max(0,offset-PAGE);load()});$('next').addEventListener('click',()=>{offset+=PAGE;load()});
     $('refresh').addEventListener('click',()=>{load();loadDetail()});
     setInterval(tick,15000);

@@ -62,7 +62,7 @@
   <script>
     const bytes=value=>{if(!value)return '—';const units=['B','KB','MB','GB','TB'];let n=value,i=0;while(n>=1024&&i<units.length-1){n/=1024;i++}return (i?n.toFixed(1):String(n))+' '+units[i]};
     // The overview's rankings arrive capped at the broker's top 10.
-    const PAGE_SIZE=25,RANK_LIMIT=10;let loading=false,sessionOffset=0,lastTrend=null;
+    const PAGE_SIZE=25,RANK_LIMIT=10;let loading=false,sessionOffset=0,sessionSeq=0,lastTrend=null;
     function empty(cols){return `<tr><td colspan="${cols}" class="empty">No telemetry in this window</td></tr>`}
     function failureCell(x){const label=[x.failure_stage,x.failure_reason].filter(Boolean).join(' · ')||'—';return `<td${x.failure_detail?` title="${esc(x.failure_detail)}"`:''}>${esc(label)}</td>`}
     // One badge per session: live sessions read "active", finished successful
@@ -131,14 +131,17 @@
     }
     function renderSessions(data){
       const rows=data.sessions||[];
-      $('sessions').innerHTML=rows.length?rows.map(x=>`<tr><td>${sessionBadge(x)}</td>${failureCell(x)}<td${sortAttr(x.session_id)}>${copyable(x.session_id,(x.session_id||"").slice(0,8))}</td><td${sortAttr(x.client_id)}>${copyable(x.client_id,(x.client_id||'').slice(0,8))}</td><td class="truncate" title="${esc(x.device_info||'')}">${esc(x.device_info||'Unknown')}</td><td>${esc(x.app_version||'—')}</td><td>${esc(x.source_ip||'—')}</td>${locationCell(x)}<td class="truncate"${sortAttr(x.relay_label||x.relay_id)} title="${esc(x.relay_id||'')}${nodeTitle(x.relay_node_class)}">${relayName(esc(x.relay_label||x.relay_id||'—'),x.relay_node_class)}</td><td>${timeCell(x.last_heartbeat_at)}</td><td>${timeCell(x.started_at)}</td><td${sortAttr(x.duration_ms||'')}>${x.duration_ms?Math.round(x.duration_ms/1000)+'s':'—'}</td><td${sortAttr((x.bytes_sent||0)+(x.bytes_received||0)||'')} title="&uarr; ${bytes(x.bytes_sent)} · &darr; ${bytes(x.bytes_received)}">${bytes((x.bytes_sent||0)+(x.bytes_received||0))}</td></tr>`).join(''):empty(13);
+      $('sessions').innerHTML=rows.length?rows.map(x=>`<tr><td>${sessionBadge(x)}</td>${failureCell(x)}<td>${copyable(x.session_id,(x.session_id||"").slice(0,8))}</td><td>${copyable(x.client_id,(x.client_id||'').slice(0,8))}</td><td class="truncate" title="${esc(x.device_info||'')}">${esc(x.device_info||'Unknown')}</td><td>${esc(x.app_version||'—')}</td><td>${esc(x.source_ip||'—')}</td>${locationCell(x)}<td class="truncate" title="${esc(x.relay_id||'')}${nodeTitle(x.relay_node_class)}">${relayName(esc(x.relay_label||x.relay_id||'—'),x.relay_node_class)}</td><td>${timeCell(x.last_heartbeat_at)}</td><td>${timeCell(x.started_at)}</td><td>${x.duration_ms?Math.round(x.duration_ms/1000)+'s':'—'}</td><td title="&uarr; ${bytes(x.bytes_sent)} · &darr; ${bytes(x.bytes_received)}">${bytes((x.bytes_sent||0)+(x.bytes_received||0))}</td></tr>`).join(''):empty(13);
       applySort('sessions');
       $('pageInfo').textContent=data.total?`${data.offset+1}–${data.offset+rows.length} of ${number(data.total)} sessions`:'No sessions in this window';
       $('prevPage').disabled=data.offset<=0;
       $('nextPage').disabled=data.offset+rows.length>=data.total;
     }
+    // Latest-wins: a header click can start a page request while another is
+    // in flight, and only the newest response is rendered.
     async function loadSessions(){
-      const data=await fetchJSON(`/admin/api/dashboard/sessions?window=${encodeURIComponent($('window').value)}&offset=${sessionOffset}&limit=${PAGE_SIZE}`);
+      const seq=++sessionSeq,data=await fetchJSON('/admin/api/dashboard/sessions?'+new URLSearchParams({window:$('window').value,offset:String(sessionOffset),limit:String(PAGE_SIZE),...sortQuery('sessions')}));
+      if(seq!==sessionSeq)return;
       // If the window shrank underneath the current page, snap back to the last one.
       if(!data.sessions?.length&&data.total>0&&sessionOffset>0){sessionOffset=Math.floor((data.total-1)/PAGE_SIZE)*PAGE_SIZE;return loadSessions()}
       sessionOffset=data.offset;renderSessions(data);
@@ -148,6 +151,9 @@
     async function flipPage(delta){if(loading)return;sessionOffset=Math.max(0,sessionOffset+delta*PAGE_SIZE);try{await loadSessions()}catch(error){status('Could not load sessions: '+error.message,true)}}
     $('refresh').addEventListener('click',()=>load({resetPage:true}));setupWindow(()=>load({resetPage:true}));
     $('prevPage').addEventListener('click',()=>flipPage(-1));$('nextPage').addEventListener('click',()=>flipPage(1));
+    // The sessions table is sorted by the broker across every page, one key per
+    // column; the relay column sorts by relay ID, so one relay's sessions group.
+    serverSort('sessions',['status','failure','session','client','device','app_version','source_ip','location','relay','last_heartbeat','started','duration','data'],()=>{sessionOffset=0;loadSessions().catch(error=>status('Could not load sessions: '+error.message,true))});
     // Label density depends on the chart width, so re-fit on resize/rotation.
     let resizeTimer=0;addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>lastTrend&&renderTrend(lastTrend),150)});
     setupRefresh({load});

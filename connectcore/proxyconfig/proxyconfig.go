@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 
 // Package proxyconfig owns the end-user client's stable local proxy endpoint
 // and the opt-in shell integration that exposes it to command-line programs.
