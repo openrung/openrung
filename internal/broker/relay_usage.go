@@ -236,7 +236,8 @@ func (p *relayUsagePages) handler() http.HandlerFunc {
 		switch {
 		case err == nil:
 			view.Online = true
-			view.Version = desc.RelayVersion
+			// Relays report "relay/<version>"; the page says "relay <version>".
+			view.Version = strings.TrimPrefix(desc.RelayVersion, "relay/")
 			if desc.Label != "" {
 				view.Name = desc.Label
 			}

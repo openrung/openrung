@@ -244,8 +244,8 @@ func TestRelayUsagePageMarksOldReadingStaleWhileOnline(t *testing.T) {
 	report := relay.UsageReport{Since: now.Add(-3 * time.Hour), People: usageCount(7), OnlineNow: usageCount(2), BytesDown: 1_000_000}
 
 	report.ReadAt = now.Add(-40 * time.Minute)
-	stale := usagePageFor(t, now, nil, &report, nil)
-	for _, want := range []string{"● online", "has not refreshed them since", "Connected at last count", "counted 8 Dec 2026, 14:20 UTC"} {
+	stale := usagePageFor(t, now, func(req *relay.RegisterRequest) { req.RelayVersion = "relay/0.8.0" }, &report, nil)
+	for _, want := range []string{"● online", "has not refreshed them since", "Connected at last count", "counted 8 Dec 2026, 14:20 UTC", "relay <b>0.8.0</b>"} {
 		if !strings.Contains(stale, want) {
 			t.Errorf("stale page is missing %q:\n%s", want, stale)
 		}
