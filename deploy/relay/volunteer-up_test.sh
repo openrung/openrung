@@ -494,6 +494,11 @@ SCRIPT
                     ;;
                 *)
                     printf 'registered relay (simulated)\n'
+                    # The relay logs its usage page link once the broker
+                    # hands it one; SIM_USAGE_PAGE is that log line's link.
+                    if [ -n "${SIM_USAGE_PAGE:-}" ]; then
+                        printf 'usage page: %s\n' "$SIM_USAGE_PAGE"
+                    fi
                     ;;
             esac
         elif [ "$state_restarts" != 0 ]; then
@@ -1248,6 +1253,31 @@ assert_output_lacks() { # label pattern
     fi
 }
 
+# The usage page link the relay logged is printed with the closing lines,
+# only when there is one, and only when it is a plain https link: the line
+# comes from a log, so anything else in it is never echoed to the terminal.
+test_usage_page_link_is_printed() {
+    reset_simulation
+    write_env
+    run_volunteer_up ok SIM_USAGE_PAGE=https://broker.example.org/relay/relay_0123abcd.AbC-d_9
+    assert_output_has "usage page" '  usage:   https://broker.example.org/relay/relay_0123abcd.AbC-d_9$'
+
+    reset_simulation
+    write_env
+    run_volunteer_up ok
+    assert_output_lacks "no usage page" 'usage:'
+
+    reset_simulation
+    write_env
+    run_volunteer_up ok SIM_USAGE_PAGE=http://broker.example.org/relay/x.y
+    assert_output_lacks "plaintext usage page" 'usage:'
+
+    reset_simulation
+    write_env
+    run_volunteer_up ok "SIM_USAGE_PAGE=https://broker.example.org/relay/x.y; rm -rf /"
+    assert_output_lacks "usage page with other content" 'usage:'
+}
+
 # The host firewall is opened before the relay registers, only through a
 # front-end that is actually on, and never fatally: the docker transaction
 # proceeds regardless of what ufw/firewalld answered.
@@ -1943,6 +1973,7 @@ test_contact_prompt_reads_in_the_main_shell
 test_invalid_contact_is_refused_before_mutation
 test_contact_with_embedded_newline_cannot_inject_settings
 test_special_ipv4_ranges
+test_usage_page_link_is_printed
 test_host_firewall_opened_only_when_active
 test_accepted_registration_is_reported_as_serving
 test_unreachable_prints_provider_fix_and_promotes

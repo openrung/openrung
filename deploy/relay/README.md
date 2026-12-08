@@ -151,6 +151,19 @@ leave them off as well, and a broker without lease support leaves the relay
 serving the shared credential only. `OPENRUNG_ACCESS_LEASES=off` disables the
 capability explicitly.
 
+### Usage page
+
+A relay that manages its xray also turns on xray's own counters and reads
+them once a minute: which per-client credentials are connected, and the relay
+inbound's traffic totals. It keeps the totals in memory (a hash of each
+credential label, never the label, and nothing about client addresses or
+destinations), so they start again from zero whenever the relay restarts or
+updates, and reports them on its heartbeat. When the broker serves a
+[usage page](../../docs/api.md#relay-usage-page), the relay logs its private
+link once as `usage page: <link>`, and the one-line script prints it with its
+closing lines. Anyone holding the link can open the page.
+`OPENRUNG_USAGE_STATS=off` turns the counting off.
+
 ## Run
 
 ### One-line volunteer VPS bring-up

@@ -220,6 +220,12 @@ type Config struct {
 	// rotation's managed xray, so a static session (rotation off, or an xray
 	// this relay does not run) never declares them. Tunnel mode is untouched.
 	DisableAccessLeases bool
+	// DisableUsageStats keeps xray's usage counters off. By default a relay
+	// that manages its xray (see DisableCredentialRotation) counts the
+	// per-client credentials seen connected and the traffic it carried, in
+	// memory, and reports the totals on its heartbeat for the operator's
+	// usage page on the broker.
+	DisableUsageStats bool
 	// ConfigDir is where the generated xray config (which contains the Reality
 	// private key) is written, 0600. Defaults to os.TempDir().
 	ConfigDir string
@@ -675,6 +681,15 @@ type Engine struct {
 	// relayruntime.HostIPv4UnicastRoutes. Tests substitute fakes.
 	hostIPv4Addresses func() ([]netip.Addr, error)
 	ipv4Routes        func() ([]relayruntime.IPv4Route, error)
+
+	// usage holds the usage totals since the engine was created; they
+	// survive supervised session restarts. usagePollEvery is how often they
+	// are read from xray (zero means usagePollInterval; tests shorten it).
+	// dashboardURL is the last usage page link logged, so a re-registration
+	// does not repeat it.
+	usage          *usageTracker
+	usagePollEvery time.Duration
+	dashboardURL   string
 }
 
 func New(cfg Config, events Events) *Engine {
@@ -686,6 +701,7 @@ func New(cfg Config, events Events) *Engine {
 		events:      events,
 		phase:       PhaseIdle,
 		probeDirect: relayruntime.ProbeDirectReachability,
+		usage:       newUsageTracker(time.Now()),
 	}
 }
 
@@ -1239,7 +1255,7 @@ func (e *Engine) probeClient(cfg Config) *http.Client {
 // apiPort > 0 renders the loopback management inbound; staticClient bakes the
 // identity's ClientID into the config (a rotating session leaves it out and
 // installs every credential at runtime instead).
-func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, listenHost string, listenPort int, apiPort int, staticClient bool) (*exec.Cmd, <-chan error, error) {
+func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, listenHost string, listenPort int, apiPort int, staticClient, usageStats bool) (*exec.Cmd, <-chan error, error) {
 	clientID := ""
 	if staticClient {
 		clientID = identity.ClientID
@@ -1249,6 +1265,7 @@ func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, l
 		ListenPort:        listenPort,
 		ClientID:          clientID,
 		APIPort:           apiPort,
+		UsageStats:        usageStats,
 		Flow:              relayFlow,
 		Dest:              cfg.RealityDest,
 		ServerName:        cfg.ServerName,
@@ -1416,7 +1433,14 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		}
 	}
 
-	xrayCmd, xrayErr, err := e.startXray(ctx, cfg, identity, xrayListenHost, xrayListenPort, apiPort, credentials == nil)
+	// Usage counters ride the same managed xray: without its management
+	// inbound there is nothing to read them through.
+	var usageReader relayruntime.XrayUsageReader
+	if credentials != nil && !cfg.DisableUsageStats {
+		usageReader, _ = credentials.users.(relayruntime.XrayUsageReader)
+	}
+
+	xrayCmd, xrayErr, err := e.startXray(ctx, cfg, identity, xrayListenHost, xrayListenPort, apiPort, credentials == nil, usageReader != nil)
 	if err != nil {
 		return err
 	}
@@ -1543,6 +1567,21 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 	registeredAccess := signed.AccessHost
 	e.logf("registered with the broker as %q (%s) at %s", desc.Label, desc.ID,
 		net.JoinHostPort(desc.PublicHost, strconv.Itoa(desc.PublicPort)))
+	e.logDashboardURL(desc.DashboardURL)
+	if usageReader != nil {
+		e.usage.xrayStarted()
+		usageCtx, stopUsage := context.WithCancel(ctx)
+		usageDone := make(chan struct{})
+		go func() {
+			defer close(usageDone)
+			interval := e.usagePollEvery
+			if interval <= 0 {
+				interval = usagePollInterval
+			}
+			e.usage.poll(usageCtx, usageReader, interval, e.logf)
+		}()
+		defer func() { stopUsage(); <-usageDone }()
+	}
 	if credentials != nil {
 		credentials.confirm(time.Now(), desc.ClientID)
 	}
@@ -1671,6 +1710,7 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		registeredAccess = reSigned.AccessHost
 		ensureLeaseSync(desc)
 		e.logf("re-registered with the broker as %q (%s)", desc.Label, desc.ID)
+		e.logDashboardURL(desc.DashboardURL)
 		if credentials != nil {
 			credentials.confirm(now, desc.ClientID)
 		}
@@ -1730,7 +1770,11 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 			// brokerSilenceGrace through any failure path.
 			defer func() { credentials.retire(ctx, now) }()
 		}
-		resp, err := broker.Heartbeat(ctx, desc.ID, desc.LeaseToken, clientID)
+		var usage *relay.UsageReport
+		if usageReader != nil {
+			usage = e.usage.report()
+		}
+		resp, err := broker.Heartbeat(ctx, desc.ID, desc.LeaseToken, clientID, usage)
 		if err == nil {
 			if credentials != nil {
 				credentials.confirm(now, resp.ClientID)
@@ -1792,6 +1836,22 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		case <-heartbeat.C:
 			sendHeartbeat()
 		}
+	}
+}
+
+// logDashboardURL logs the operator's usage page link the broker returned at
+// registration, once per distinct link. The link carries the page's access
+// token, so it goes only to the relay's own log.
+func (e *Engine) logDashboardURL(link string) {
+	if link == "" {
+		return
+	}
+	e.mu.Lock()
+	seen := e.dashboardURL == link
+	e.dashboardURL = link
+	e.mu.Unlock()
+	if !seen {
+		e.logf("usage page: %s", link)
 	}
 }
 
@@ -1858,7 +1918,7 @@ func (e *Engine) runTunnelSession(ctx context.Context, cfg Config, label string,
 		return err
 	}
 
-	xrayCmd, xrayErr, err := e.startXray(sessionCtx, cfg, identity, loopHost, loopPort, 0, true)
+	xrayCmd, xrayErr, err := e.startXray(sessionCtx, cfg, identity, loopHost, loopPort, 0, true, false)
 	if err != nil {
 		return err
 	}

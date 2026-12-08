@@ -971,6 +971,20 @@ reachability_verdict() { # container
     esac
 }
 
+# Prints the operator's private usage page link, when the relay logged one:
+# the broker hands it out at registration and the relay writes it to its log
+# as "usage page: <link>". The page shows whether the broker can reach the
+# relay and what the relay counted since it last started. The link carries the
+# page's access token, so it is printed here and nowhere else; only an https
+# link made of URL-safe characters is echoed, never arbitrary log content.
+report_usage_page() { # container
+    ru_link="$(docker logs "$1" 2>&1 \
+        | sed -n 's|^usage page: \(https://[A-Za-z0-9._~:/-]*\)$|\1|p' | tail -n 1)" || ru_link=""
+    [ -n "$ru_link" ] || return 0
+    log "  usage:   $ru_link"
+    log "           your relay's private page: people helped and data carried since it last started (anyone with the link can open it)"
+}
+
 # Reports whether the broker accepted the relay and, while the port is closed,
 # prints the provider's fix and keeps re-reading the answer for up to
 # REACHABILITY_WAIT seconds: the relay re-registers on its own (rounds of
@@ -1400,6 +1414,7 @@ main() {
     log "  logs:    docker logs -f $CONTAINER"
     log "  update:  re-run the same one-line command (identity in $ENV_FILE is preserved)"
     log "  remove:  docker rm -f $CONTAINER   # and delete $ENV_FILE to forget the relay identity"
+    report_usage_page "$CONTAINER"
     final_label="$(sed -n 's/^OPENRUNG_LABEL=//p' "$ENV_FILE" | tail -1)" || final_label=""
     # Quoted heredoc: the art's backslashes and backtick stay literal. figlet
     # "standard", 47 columns — fits any 80-column terminal.

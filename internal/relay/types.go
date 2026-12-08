@@ -210,6 +210,11 @@ type Descriptor struct {
 	// broker to pick relays that can install per-client credentials, never
 	// serialized into the public directory.
 	LeaseCapable bool `json:"-"`
+	// DashboardURL is the relay operator's private usage page on the broker
+	// (empty when the broker serves none, or for a registration without a
+	// stable identity). Like LeaseToken it is returned only by the
+	// registration endpoint: the URL carries the page's access token.
+	DashboardURL string `json:"-"`
 	// OperatorContact is the registration's optional operator contact. It is
 	// shown only in the operator inventory and relays page; serializing it
 	// into the public directory would publish every operator's address.
@@ -287,6 +292,7 @@ func (r RegisterResponse) MarshalJSON() ([]byte, error) {
 		VolunteerVersion string `json:"volunteer_version"`
 		LeaseToken       string `json:"lease_token,omitempty"`
 		AccessLeases     bool   `json:"access_leases,omitempty"`
+		DashboardURL     string `json:"dashboard_url,omitempty"`
 		Reachable        *bool  `json:"reachable,omitempty"`
 		AccessReachable  *bool  `json:"access_reachable,omitempty"`
 	}{
@@ -294,6 +300,7 @@ func (r RegisterResponse) MarshalJSON() ([]byte, error) {
 		VolunteerVersion: r.Descriptor.RelayVersion,
 		LeaseToken:       r.Descriptor.LeaseToken,
 		AccessLeases:     r.Descriptor.LeaseCapable,
+		DashboardURL:     r.Descriptor.DashboardURL,
 		Reachable:        reachable,
 		AccessReachable:  accessReachable,
 	})
@@ -307,12 +314,14 @@ func (r *RegisterResponse) UnmarshalJSON(data []byte) error {
 	var private struct {
 		LeaseToken   string `json:"lease_token"`
 		AccessLeases bool   `json:"access_leases"`
+		DashboardURL string `json:"dashboard_url"`
 	}
 	if err := json.Unmarshal(data, &private); err != nil {
 		return err
 	}
 	desc.LeaseToken = private.LeaseToken
 	desc.LeaseCapable = private.AccessLeases
+	desc.DashboardURL = private.DashboardURL
 	r.Descriptor = desc
 	return nil
 }
@@ -329,6 +338,29 @@ type HeartbeatRequest struct {
 	// serves in HeartbeatResponse. Empty leaves the stored credential as is,
 	// so relays and hubs that predate rotation are unaffected.
 	ClientID string `json:"client_id,omitempty"`
+	// Usage, when present, is the relay's own count of what it has carried
+	// since it started. The broker keeps only the latest report, in memory,
+	// to show on the operator's usage page; it never ranks or lists by it.
+	// Relays that predate the field omit it and brokers that predate it
+	// ignore it.
+	Usage *UsageReport `json:"usage,omitempty"`
+}
+
+// UsageReport is a relay's self-reported usage since Since, the time the
+// relay process started counting. All counters restart from zero with the
+// process.
+type UsageReport struct {
+	Since time.Time `json:"since"`
+	// People is the number of distinct per-client credentials seen connected.
+	// A client can hold more than one credential over time, and clients on
+	// the shared credential are not counted, so it is an estimate.
+	People int64 `json:"people"`
+	// OnlineNow is the number of credentials connected at the last count.
+	OnlineNow int64 `json:"online_now"`
+	// BytesUp is traffic received from clients, BytesDown traffic sent to
+	// them.
+	BytesUp   int64 `json:"bytes_up"`
+	BytesDown int64 `json:"bytes_down"`
 }
 
 // MarshalJSON keeps volunteer_version as a deprecated v1 response alias while

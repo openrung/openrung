@@ -141,6 +141,7 @@ type cliFlags struct {
 	credentialRotation bool
 	credentialEpoch    string
 	accessLeases       bool
+	usageStats         bool
 }
 
 func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
@@ -184,6 +185,7 @@ func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.BoolVar(&f.credentialRotation, "credential-rotation", !offEnv("OPENRUNG_CREDENTIAL_ROTATION"), "rotate the VLESS credential hourly in direct mode (derived from the identity seed, applied to the managed xray at runtime, announced to the broker on heartbeat); false keeps one static -client-id for the whole run, as does -skip-xray-run (an xray this relay does not run cannot be rotated). OPENRUNG_CREDENTIAL_ROTATION=off disables it")
 	fs.StringVar(&f.credentialEpoch, "credential-epoch", os.Getenv("OPENRUNG_CREDENTIAL_EPOCH"), "salt for the rotating-credential derivation; change it to invalidate every derived credential at once without changing the relay identity")
 	fs.BoolVar(&f.accessLeases, "access-leases", !offEnv("OPENRUNG_ACCESS_LEASES"), "install broker-issued per-client credentials (access leases) in direct mode: the relay declares the capability at registration and, when the broker confirms it, keeps its xray in sync with the broker's lease set and acknowledges each applied revision. Needs credential rotation (the managed xray); a broker without lease support leaves the relay serving the shared credential only. OPENRUNG_ACCESS_LEASES=off disables it")
+	fs.BoolVar(&f.usageStats, "usage-stats", !offEnv("OPENRUNG_USAGE_STATS"), "count the per-client credentials seen connected and the traffic carried, in memory, and report the totals to the broker on heartbeat for the operator's usage page (direct mode with the managed xray)")
 }
 
 // engineConfig maps the parsed flags onto the engine. Everything it rejects is
@@ -255,6 +257,7 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 		DisableCredentialRotation: !f.credentialRotation,
 		CredentialEpoch:           f.credentialEpoch,
 		DisableAccessLeases:       !f.accessLeases,
+		DisableUsageStats:         !f.usageStats,
 	}
 
 	// Two rules the engine deliberately does not apply, kept per-mode exactly
