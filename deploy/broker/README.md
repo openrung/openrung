@@ -579,7 +579,7 @@ docker inspect openrung-broker \
 | `OPENRUNG_RELAY_LIST_MAX_LIMIT`      | no       | built in                            | Largest relay-list page a request may ask for; keep it at or above shipped clients' requests |
 | `OPENRUNG_WSS_TICKET_TTL`            | no       | built in                            | Lifetime of an issued WSS ticket (`2s`–`5m`)                   |
 | `OPENRUNG_WSS_TICKET_MAX_STREAMS`    | no       | built in                            | Stream budget of one WSS ticket (`1`–`1024`)                   |
-| `OPENRUNG_RELAY_USAGE_PAGE_URL`      | no       | —                                   | Public base URL of the [relay usage page](../../docs/api.md#relay-usage-page); set it to hand relays their private link and serve `/relay/…` |
+| `OPENRUNG_RELAY_USAGE_PAGE_URL`      | no       | —                                   | Public `https` base URL of the [relay usage page](../../docs/api.md#relay-usage-page); set it to hand relays their private link and serve `/relay/…` |
 | `OPENRUNG_RELAY_STORE`               | no       | `memory`                            | Relay state backend: `memory` or `postgres`                    |
 | `OPENRUNG_RELAY_DATABASE_URL`        | if pg    | —                                   | PostgreSQL URL when `OPENRUNG_RELAY_STORE=postgres`            |
 | `OPENRUNG_GEOIP_ENDPOINT`            | no       | ipwho.is                            | IP-geolocation endpoint for relay city/country and network; `off` disables |

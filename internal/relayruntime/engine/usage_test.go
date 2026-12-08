@@ -21,36 +21,60 @@ import (
 func TestUsageTrackerAccumulates(t *testing.T) {
 	start := time.Date(2026, 12, 8, 14, 40, 12, 0, time.UTC)
 	u := newUsageTracker(start)
+	u.sessionStarted(true)
 	if u.report() != nil {
 		t.Fatal("a tracker with no reading reported usage")
 	}
 
-	u.record(relayruntime.XrayUsage{Online: []string{"lease-a", "lease-b", "cred-20261208T140000Z"}, BytesUp: 100, BytesDown: 1000})
-	u.record(relayruntime.XrayUsage{Online: []string{"lease-b", "lease-c"}, BytesUp: 150, BytesDown: 1800})
+	first, second := start.Add(time.Minute), start.Add(2*time.Minute)
+	u.record(relayruntime.XrayUsage{Online: []string{"lease-a", "lease-b", "cred-20261208T140000Z"}, BytesUp: 100, BytesDown: 1000}, first)
+	u.record(relayruntime.XrayUsage{Online: []string{"lease-b", "lease-c"}, BytesUp: 150, BytesDown: 1800}, second)
 	got := u.report()
-	if got.People != 3 || got.OnlineNow != 2 || got.BytesUp != 150 || got.BytesDown != 1800 {
+	if *got.People != 3 || *got.OnlineNow != 2 || got.BytesUp != 150 || got.BytesDown != 1800 {
 		t.Fatalf("report = %+v", *got)
 	}
-	if !got.Since.Equal(start) {
-		t.Fatalf("since = %v, want %v", got.Since, start)
+	if !got.Since.Equal(start) || !got.ReadAt.Equal(second) {
+		t.Fatalf("since = %v, read at = %v; want %v, %v", got.Since, got.ReadAt, start, second)
+	}
+	// With no newer reading the report is the same one, with the same
+	// reading time: a heartbeat sent later must not make it look fresher.
+	if again := u.report(); !again.ReadAt.Equal(second) {
+		t.Fatalf("read at moved to %v without a reading", again.ReadAt)
 	}
 
 	// A new xray: its counters restart, the totals carry on.
-	u.xrayStarted()
-	if got := u.report(); got.OnlineNow != 0 || got.People != 3 {
+	u.sessionStarted(true)
+	if got := u.report(); *got.OnlineNow != 0 || *got.People != 3 {
 		t.Fatalf("report after an xray restart = %+v", *got)
 	}
-	u.record(relayruntime.XrayUsage{Online: []string{"lease-a"}, BytesUp: 20, BytesDown: 300})
+	u.record(relayruntime.XrayUsage{Online: []string{"lease-a"}, BytesUp: 20, BytesDown: 300}, second)
 	got = u.report()
-	if got.People != 3 || got.OnlineNow != 1 || got.BytesUp != 170 || got.BytesDown != 2100 {
+	if *got.People != 3 || *got.OnlineNow != 1 || got.BytesUp != 170 || got.BytesDown != 2100 {
 		t.Fatalf("report after an xray restart and a reading = %+v", *got)
 	}
 
-	// A counter that went backwards without xrayStarted is a restart too.
-	u.record(relayruntime.XrayUsage{BytesUp: 5, BytesDown: 7})
+	// A counter that went backwards without sessionStarted is a restart too.
+	u.record(relayruntime.XrayUsage{BytesUp: 5, BytesDown: 7}, second)
 	got = u.report()
-	if got.BytesUp != 175 || got.BytesDown != 2107 || got.OnlineNow != 0 {
+	if got.BytesUp != 175 || got.BytesDown != 2107 || *got.OnlineNow != 0 {
 		t.Fatalf("report after a counter reset = %+v", *got)
+	}
+}
+
+// Behind the connection observer or a WSS sidecar every client reaches xray
+// from loopback, which xray's connected-credential map leaves out. The
+// tracker then reports traffic only: no people count, never a zero.
+func TestUsageTrackerOmitsPeopleWhenXrayCannotSeeClients(t *testing.T) {
+	now := time.Date(2026, 12, 8, 14, 40, 12, 0, time.UTC)
+	u := newUsageTracker(now)
+	u.sessionStarted(false)
+	u.record(relayruntime.XrayUsage{BytesUp: 100, BytesDown: 1000}, now)
+	got := u.report()
+	if got.People != nil || got.OnlineNow != nil {
+		t.Fatalf("a relay that cannot count people reported people=%v online=%v", got.People, got.OnlineNow)
+	}
+	if got.BytesUp != 100 || got.BytesDown != 1000 {
+		t.Fatalf("traffic = %d/%d", got.BytesUp, got.BytesDown)
 	}
 }
 
@@ -94,6 +118,7 @@ func TestUsageTrackerPollLogsFailureTransitions(t *testing.T) {
 		lines = append(lines, format)
 	}
 	u := newUsageTracker(time.Now())
+	u.sessionStarted(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
 	go func() {
@@ -114,7 +139,7 @@ func TestUsageTrackerPollLogsFailureTransitions(t *testing.T) {
 	<-stopped
 
 	got := u.report()
-	if got == nil || got.People != 1 || got.BytesDown != 2 {
+	if got == nil || *got.People != 1 || got.BytesDown != 2 {
 		t.Fatalf("report = %+v", got)
 	}
 	mu.Lock()
@@ -139,7 +164,7 @@ func (u *usageUsers) Usage(context.Context) (relayruntime.XrayUsage, error) {
 	return u.reading, nil
 }
 
-func startUsageSession(t *testing.T, broker *fakeBroker, users relayruntime.XrayUserManager, disable bool) *Engine {
+func startUsageSession(t *testing.T, broker *fakeBroker, users relayruntime.XrayUserManager, disable, observe bool) *Engine {
 	t.Helper()
 	ts := httptest.NewServer(broker.handler())
 	t.Cleanup(ts.Close)
@@ -151,7 +176,10 @@ func startUsageSession(t *testing.T, broker *fakeBroker, users relayruntime.Xray
 		Identity:          testIdentity,
 		DisableXray:       true,
 		DisableUsageStats: disable,
-		ConfigDir:         t.TempDir(),
+		// The observer owns the public port and forwards to xray on
+		// loopback, as the volunteer desktop app runs it.
+		ObserveConnections: observe,
+		ConfigDir:          t.TempDir(),
 	}, Events{})
 	eng.cfg.HeartbeatInterval = 20 * time.Millisecond
 	eng.usagePollEvery = 5 * time.Millisecond
@@ -179,21 +207,34 @@ func TestDirectSessionReportsUsageOnHeartbeat(t *testing.T) {
 	reading := relayruntime.XrayUsage{Online: []string{"lease-a", "lease-b", "cred-20261208T140000Z"}, BytesUp: 10, BytesDown: 90}
 
 	broker := &fakeBroker{}
-	startUsageSession(t, broker, &usageUsers{recordingUsers: newRecordingUsers(), reading: reading}, false)
+	startUsageSession(t, broker, &usageUsers{recordingUsers: newRecordingUsers(), reading: reading}, false, false)
 	eventually(t, 5*time.Second, "a heartbeat carrying usage", func() bool {
 		_, usage := broker.heartbeatUsage()
 		return usage != nil
 	})
 	_, usage := broker.heartbeatUsage()
-	if usage.People != 2 || usage.OnlineNow != 2 || usage.BytesUp != 10 || usage.BytesDown != 90 || usage.Since.IsZero() {
+	if usage.People == nil || *usage.People != 2 || *usage.OnlineNow != 2 || usage.BytesUp != 10 || usage.BytesDown != 90 ||
+		usage.Since.IsZero() || usage.ReadAt.Before(usage.Since) {
 		t.Fatalf("reported usage = %+v", *usage)
+	}
+
+	// Behind the connection observer the same xray reading (whatever its
+	// connected list says) is reported as traffic only.
+	observed := &fakeBroker{}
+	startUsageSession(t, observed, &usageUsers{recordingUsers: newRecordingUsers(), reading: reading}, false, true)
+	eventually(t, 5*time.Second, "an observed session's heartbeat carrying usage", func() bool {
+		_, usage := observed.heartbeatUsage()
+		return usage != nil
+	})
+	if _, usage := observed.heartbeatUsage(); usage.People != nil || usage.OnlineNow != nil || usage.BytesDown != 90 {
+		t.Fatalf("an observed session reported people=%v online=%v down=%d", usage.People, usage.OnlineNow, usage.BytesDown)
 	}
 
 	for name, start := range map[string]func(*fakeBroker){
 		"counting off": func(b *fakeBroker) {
-			startUsageSession(t, b, &usageUsers{recordingUsers: newRecordingUsers(), reading: reading}, true)
+			startUsageSession(t, b, &usageUsers{recordingUsers: newRecordingUsers(), reading: reading}, true, false)
 		},
-		"no counters": func(b *fakeBroker) { startUsageSession(t, b, newRecordingUsers(), false) },
+		"no counters": func(b *fakeBroker) { startUsageSession(t, b, newRecordingUsers(), false, false) },
 	} {
 		quiet := &fakeBroker{}
 		start(quiet)

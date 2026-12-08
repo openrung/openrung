@@ -36,33 +36,44 @@ type usageTracker struct {
 	seed  maphash.Seed
 	seen  map[uint64]struct{}
 
-	online int64
+	// countPeople is false while xray cannot tell connected credentials
+	// apart (see sessionStarted); people and online are then not reported.
+	countPeople bool
+	online      int64
 	// up and down are the totals; lastUp and lastDown the current xray
 	// process's latest readings, which restart from zero with each xray.
 	up, down         int64
 	lastUp, lastDown int64
-	// read reports that at least one reading succeeded, so a relay whose
-	// xray has no counters reports nothing rather than zeros.
-	read bool
+	// readAt is when the latest reading succeeded; zero until one has, so
+	// a relay whose xray has no counters reports nothing rather than zeros.
+	readAt time.Time
 }
 
 func newUsageTracker(now time.Time) *usageTracker {
 	return &usageTracker{since: now, seed: maphash.MakeSeed(), seen: make(map[uint64]struct{})}
 }
 
-// xrayStarted marks a fresh xray process, whose traffic counters start over.
-func (u *usageTracker) xrayStarted() {
+// sessionStarted marks a fresh xray process, whose traffic counters start
+// over. countPeople says whether clients connect to this xray directly: its
+// connected-credential map leaves out loopback sources, so behind the
+// connection observer or a WSS sidecar every client would be missed, and the
+// honest report is no people count rather than zero.
+func (u *usageTracker) sessionStarted(countPeople bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.lastUp, u.lastDown, u.online = 0, 0, 0
+	u.countPeople = countPeople
 }
 
-func (u *usageTracker) record(reading relayruntime.XrayUsage) {
+func (u *usageTracker) record(reading relayruntime.XrayUsage, now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.read = true
+	u.readAt = now
 	u.online = 0
 	for _, label := range reading.Online {
+		if !u.countPeople {
+			break
+		}
 		// Only per-client credentials stand for one client each; the shared
 		// credential is one label for everybody using it.
 		if !strings.HasPrefix(label, relay.LeaseEmailPrefix) {
@@ -89,19 +100,24 @@ func counterDelta(reading int64, last *int64) int64 {
 }
 
 // report is the heartbeat's usage field: nil until a reading has succeeded.
+// While readings fail it keeps returning the last one, with its ReadAt.
 func (u *usageTracker) report() *relay.UsageReport {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if !u.read {
+	if u.readAt.IsZero() {
 		return nil
 	}
-	return &relay.UsageReport{
+	report := &relay.UsageReport{
 		Since:     u.since.UTC().Truncate(time.Second),
-		People:    int64(len(u.seen)),
-		OnlineNow: u.online,
+		ReadAt:    u.readAt.UTC().Truncate(time.Second),
 		BytesUp:   u.up,
 		BytesDown: u.down,
 	}
+	if u.countPeople {
+		people, online := int64(len(u.seen)), u.online
+		report.People, report.OnlineNow = &people, &online
+	}
+	return report
 }
 
 // poll reads the counters every usagePollInterval until ctx ends. A failure
@@ -131,6 +147,6 @@ func (u *usageTracker) poll(ctx context.Context, reader relayruntime.XrayUsageRe
 			logf("usage counters are available again")
 			failing = false
 		}
-		u.record(reading)
+		u.record(reading, time.Now())
 	}
 }

@@ -1569,7 +1569,7 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		net.JoinHostPort(desc.PublicHost, strconv.Itoa(desc.PublicPort)))
 	e.logDashboardURL(desc.DashboardURL)
 	if usageReader != nil {
-		e.usage.xrayStarted()
+		e.usage.sessionStarted(!observe && !wss)
 		usageCtx, stopUsage := context.WithCancel(ctx)
 		usageDone := make(chan struct{})
 		go func() {

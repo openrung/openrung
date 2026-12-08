@@ -351,12 +351,20 @@ type HeartbeatRequest struct {
 // process.
 type UsageReport struct {
 	Since time.Time `json:"since"`
+	// ReadAt is when the relay last read its counters successfully. The
+	// relay keeps sending its latest reading while a read fails, so this,
+	// not the heartbeat's arrival, is how old the numbers are.
+	ReadAt time.Time `json:"read_at"`
 	// People is the number of distinct per-client credentials seen connected.
 	// A client can hold more than one credential over time, and clients on
-	// the shared credential are not counted, so it is an estimate.
-	People int64 `json:"people"`
-	// OnlineNow is the number of credentials connected at the last count.
-	OnlineNow int64 `json:"online_now"`
+	// the shared credential are not counted, so it is an estimate. Absent
+	// when the relay cannot count connected credentials: xray tells them
+	// apart only when clients connect to it directly, not through the
+	// relay's connection observer or a WSS sidecar on loopback.
+	People *int64 `json:"people,omitempty"`
+	// OnlineNow is the number of credentials connected at ReadAt; absent
+	// whenever People is.
+	OnlineNow *int64 `json:"online_now,omitempty"`
 	// BytesUp is traffic received from clients, BytesDown traffic sent to
 	// them.
 	BytesUp   int64 `json:"bytes_up"`

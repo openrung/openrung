@@ -162,6 +162,9 @@ updates, and reports them on its heartbeat. When the broker serves a
 [usage page](../../docs/api.md#relay-usage-page), the relay logs its private
 link once as `usage page: <link>`, and the one-line script prints it with its
 closing lines. Anyone holding the link can open the page.
+Counting people needs clients to connect to xray directly: with
+`-connection-log` (the connection observer) or WSS fronts they reach it from
+loopback, and the relay then reports traffic only.
 `OPENRUNG_USAGE_STATS=off` turns the counting off.
 
 ## Run

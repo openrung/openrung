@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"html/template"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -43,6 +45,11 @@ const (
 	// it, so the page of a relay that went offline still says what it had
 	// carried.
 	relayUsageTTL = 7 * 24 * time.Hour
+	// relayUsageStaleAfter is how old a report's reading may be before the
+	// page says so. The relay reads its counters every minute and keeps
+	// sending the last reading while reads fail, so the reading's own time
+	// decides this, whether or not the relay is still heartbeating.
+	relayUsageStaleAfter = 5 * time.Minute
 	// relayUsageMaxEntries bounds the reports held, like relayLedgerMaxEntries.
 	relayUsageMaxEntries = 16384
 
@@ -96,8 +103,9 @@ func newRelayUsagePages(publicURL string, signingSeed []byte, store RelayStore) 
 }
 
 // ValidateRelayUsagePageURL checks the configured public base URL of the
-// usage page: an absolute https URL (http only for loopback testing) with no
-// query or fragment.
+// usage page: an absolute https URL with no query, fragment or credentials.
+// The link built on it carries the page's permanent access token, so plain
+// http is accepted only for a loopback host (local testing).
 func ValidateRelayUsagePageURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -110,10 +118,21 @@ func ValidateRelayUsagePageURL(raw string) error {
 	if u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return fmt.Errorf("relay usage page URL %q must be a bare origin or path prefix", raw)
 	}
-	if u.Scheme != "https" && u.Scheme != "http" {
-		return fmt.Errorf("relay usage page URL %q must be http or https", raw)
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && isLoopbackHost(u.Hostname()):
+	default:
+		return fmt.Errorf("relay usage page URL %q must be https (plain http is allowed only on loopback)", raw)
 	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (p *relayUsagePages) token(relayID string) string {
@@ -129,10 +148,12 @@ func (p *relayUsagePages) link(relayID string) string {
 
 // record keeps a relay's latest usage report. The caller has already
 // authenticated the heartbeat that carried it. A report with a negative
-// counter or a start in the future is not one a relay sends; it is dropped.
+// counter, or whose start and reading times are missing, out of order or in
+// the future, is not one a relay sends; it is dropped.
 func (p *relayUsagePages) record(desc relay.Descriptor, report relay.UsageReport, now time.Time) {
-	if report.People < 0 || report.OnlineNow < 0 || report.BytesUp < 0 || report.BytesDown < 0 ||
-		report.Since.IsZero() || report.Since.After(now.Add(time.Minute)) {
+	negative := func(v *int64) bool { return v != nil && *v < 0 }
+	if negative(report.People) || negative(report.OnlineNow) || report.BytesUp < 0 || report.BytesDown < 0 ||
+		report.Since.IsZero() || report.ReadAt.Before(report.Since) || report.ReadAt.After(now.Add(time.Minute)) {
 		return
 	}
 	p.mu.Lock()
@@ -170,13 +191,22 @@ type relayUsageView struct {
 	// the relay has no access address).
 	Reachable       string
 	AccessReachable string
-	Version         string
-	HasUsage        bool
-	// Stale is set when the relay is offline and the numbers are its last
-	// report.
-	Stale     bool
-	Since     string
-	Reported  string
+	// Port is the relay's public port and AccessFamily "IPv4" or "IPv6" for
+	// its access address; both come from the registration, so the advice
+	// on the page names what this relay actually serves on.
+	Port         int
+	AccessFamily string
+	Version      string
+	HasUsage     bool
+	// Stale is set when the numbers were read too long ago to call current:
+	// the relay is offline, or its counter reads have been failing.
+	Stale bool
+	Since string
+	// Counted is when the relay read the numbers.
+	Counted string
+	// HasPeople is false for a relay that cannot count connected
+	// credentials; People and OnlineNow are then not shown.
+	HasPeople bool
 	People    int64
 	OnlineNow int64
 	Data      string
@@ -210,8 +240,13 @@ func (p *relayUsagePages) handler() http.HandlerFunc {
 			if desc.Label != "" {
 				view.Name = desc.Label
 			}
+			view.Port = desc.PublicPort
 			view.Reachable = reachabilityWord(desc.ReachabilityCheckedAt, desc.Reachable)
-			if desc.AccessHost != "" {
+			if access, err := netip.ParseAddr(desc.AccessHost); err == nil {
+				view.AccessFamily = "IPv6"
+				if access.Unmap().Is4() {
+					view.AccessFamily = "IPv4"
+				}
 				view.AccessReachable = reachabilityWord(desc.AccessReachabilityCheckedAt, desc.AccessReachable)
 			}
 		case !errors.Is(err, ErrRelayNotFound):
@@ -221,14 +256,17 @@ func (p *relayUsagePages) handler() http.HandlerFunc {
 		}
 		if entry, ok := p.latest(id, now); ok {
 			view.HasUsage = true
-			view.Stale = !view.Online
+			view.Stale = !view.Online || now.Sub(entry.report.ReadAt) > relayUsageStaleAfter
 			if !view.Online && entry.label != "" {
 				view.Name = entry.label
 			}
 			view.Since = entry.report.Since.UTC().Format("2 Jan 2006, 15:04 UTC")
-			view.Reported = entry.receivedAt.UTC().Format("2 Jan 2006, 15:04 UTC")
-			view.People = entry.report.People
-			view.OnlineNow = entry.report.OnlineNow
+			view.Counted = entry.report.ReadAt.UTC().Format("2 Jan 2006, 15:04 UTC")
+			if entry.report.People != nil && entry.report.OnlineNow != nil {
+				view.HasPeople = true
+				view.People = *entry.report.People
+				view.OnlineNow = *entry.report.OnlineNow
+			}
 			view.DataUp = formatDataSize(entry.report.BytesUp)
 			view.DataDown = formatDataSize(entry.report.BytesDown)
 			view.Data = formatDataSize(entry.report.BytesUp + entry.report.BytesDown)

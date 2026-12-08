@@ -38,36 +38,41 @@
     <h1>{{.Name}}</h1>
     <div class="state">
       {{if .Online}}<span><b class="good">● online</b></span>{{else}}<span><b class="bad">● offline</b></span>{{end}}
-      {{if eq .Reachable "yes"}}<span>port 443: <b class="good">reachable</b></span>{{end}}
-      {{if eq .Reachable "no"}}<span>port 443: <b class="bad">not reachable</b></span>{{end}}
-      {{if eq .AccessReachable "yes"}}<span>IPv6 access address: <b class="good">reachable</b></span>{{end}}
-      {{if eq .AccessReachable "no"}}<span>IPv6 access address: <b class="warn">not reachable</b></span>{{end}}
+      {{if eq .Reachable "yes"}}<span>port {{.Port}}: <b class="good">reachable</b></span>{{end}}
+      {{if eq .Reachable "no"}}<span>port {{.Port}}: <b class="bad">not reachable</b></span>{{end}}
+      {{if eq .AccessReachable "yes"}}<span>{{.AccessFamily}} access address: <b class="good">reachable</b></span>{{end}}
+      {{if eq .AccessReachable "no"}}<span>{{.AccessFamily}} access address: <b class="warn">not reachable</b></span>{{end}}
       {{if .Version}}<span>relay <b>{{.Version}}</b></span>{{end}}
     </div>
 
     {{if not .Online}}<p class="note">The broker has not heard from this relay in the last few minutes, so nobody is being sent to it. Check that the server is up and the relay is running.</p>{{end}}
-    {{if eq .Reachable "no"}}<p class="note">The broker cannot connect to this relay on TCP 443, so nobody is being sent to it. Open inbound TCP 443 in your provider's firewall.</p>{{end}}
-    {{if eq .AccessReachable "no"}}<p class="note">The relay is serving, but its IPv6 access address does not accept connections. Open inbound TCP 443 for IPv6 (::/0) in your provider's firewall.</p>{{end}}
+    {{if eq .Reachable "no"}}<p class="note">The broker cannot connect to this relay on TCP {{.Port}}, so nobody is being sent to it. Open inbound TCP {{.Port}} in your provider's firewall.</p>{{end}}
+    {{if eq .AccessReachable "no"}}<p class="note">The relay is serving, but its {{.AccessFamily}} access address does not accept connections on TCP {{.Port}}. {{if eq .AccessFamily "IPv6"}}Open inbound TCP {{.Port}} for IPv6 (::/0) in your provider's firewall.{{else}}Check that the address is still attached to this server and that your provider's firewall allows inbound TCP {{.Port}} to it.{{end}}</p>{{end}}
+    {{if and .HasUsage .Online .Stale}}<p class="note">The relay last counted the numbers below at {{.Counted}} and has not refreshed them since, so they may be out of date. Its log says why (look for "usage counters").</p>{{end}}
 
     {{if .HasUsage}}
     <div class="cards">
+      {{if .HasPeople}}
       <div class="card">
         <div class="label">People helped</div>
         <div class="value">about {{.People}}</div>
         <div class="sub">since {{.Since}}</div>
       </div>
+      {{end}}
       <div class="card">
         <div class="label">Data carried</div>
         <div class="value">{{.Data}}</div>
-        <div class="sub">{{.DataDown}} to people · {{.DataUp}} from them</div>
+        <div class="sub">{{.DataDown}} to people · {{.DataUp}} from them{{if not .HasPeople}} · since {{.Since}}{{end}}</div>
       </div>
+      {{if .HasPeople}}
       <div class="card">
-        <div class="label">{{if .Stale}}Connected at last report{{else}}Connected now{{end}}</div>
+        <div class="label">{{if .Stale}}Connected at last count{{else}}Connected now{{end}}</div>
         <div class="value">{{.OnlineNow}}</div>
-        <div class="sub">last report {{.Reported}}</div>
+        <div class="sub">counted {{.Counted}}</div>
       </div>
+      {{end}}
     </div>
-    <p class="foot">Thank you for running this relay. These numbers are counted by the relay itself and start again from zero each time it restarts or updates. "People" is an estimate: it counts the personal access keys seen connected, and one person can use more than one over time. The page refreshes every minute. Anyone with this link can see this page, so share it only with people you want to see it.</p>
+    <p class="foot">Thank you for running this relay. These numbers are counted by the relay itself, last at {{.Counted}}, and start again from zero each time it restarts or updates. {{if .HasPeople}}"People" is an estimate: it counts the personal access keys seen connected, and one person can use more than one over time.{{else}}This relay cannot count people the way it is set up, so only data is shown.{{end}} The page refreshes every minute. Anyone with this link can see this page, so share it only with people you want to see it.</p>
     {{else}}
     <p class="foot">{{if .Online}}This relay has not sent usage numbers yet. They arrive within a couple of minutes of the relay starting; a relay on an older version sends none, and re-running the install command updates it.{{else}}No usage numbers are held for this relay.{{end}} Anyone with this link can see this page, so share it only with people you want to see it.</p>
     {{end}}

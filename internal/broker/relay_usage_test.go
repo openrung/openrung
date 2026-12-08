@@ -17,6 +17,8 @@ import (
 
 const relayUsageTestURL = "https://broker.example.org"
 
+func usageCount(v int64) *int64 { return &v }
+
 func relayUsageTestServer(t *testing.T, pageURL string) (http.Handler, func(identity bool) relay.RegisterResponse) {
 	t.Helper()
 	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed(), RelayUsagePageURL: pageURL})
@@ -90,8 +92,9 @@ func TestRelayUsagePageShowsHeartbeatUsage(t *testing.T) {
 
 	relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &relay.UsageReport{
 		Since:     time.Now().Add(-time.Hour),
-		People:    41,
-		OnlineNow: 3,
+		ReadAt:    time.Now().Add(-30 * time.Second),
+		People:    usageCount(41),
+		OnlineNow: usageCount(3),
 		BytesUp:   2_000_000_000,
 		BytesDown: 16_500_000_000,
 	})
@@ -100,7 +103,7 @@ func TestRelayUsagePageShowsHeartbeatUsage(t *testing.T) {
 		t.Fatalf("page: expected 200, got %d", page.Code)
 	}
 	body := page.Body.String()
-	for _, want := range []string{"about 41", "18.5 GB", "16.5 GB to people", "2.0 GB from them", "● online", ">3<"} {
+	for _, want := range []string{"about 41", "18.5 GB", "16.5 GB to people", "2.0 GB from them", "● online", ">3<", "Connected now"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page is missing %q:\n%s", want, body)
 		}
@@ -135,11 +138,16 @@ func TestRelayUsagePageIgnoresUnusableReports(t *testing.T) {
 	desc := register(true).Descriptor
 	link, _ := url.Parse(desc.DashboardURL)
 
+	hourAgo, now := time.Now().Add(-time.Hour), time.Now()
 	for name, report := range map[string]relay.UsageReport{
-		"negative people":  {Since: time.Now().Add(-time.Hour), People: -1},
-		"negative traffic": {Since: time.Now().Add(-time.Hour), BytesDown: -5},
-		"no start":         {People: 4},
-		"future start":     {Since: time.Now().Add(time.Hour), People: 4},
+		"negative people":      {Since: hourAgo, ReadAt: now, People: usageCount(-1), OnlineNow: usageCount(0)},
+		"negative online":      {Since: hourAgo, ReadAt: now, People: usageCount(1), OnlineNow: usageCount(-1)},
+		"negative traffic":     {Since: hourAgo, ReadAt: now, BytesDown: -5},
+		"no start":             {ReadAt: now, People: usageCount(4)},
+		"no reading time":      {Since: hourAgo, People: usageCount(4)},
+		"read before start":    {Since: hourAgo, ReadAt: hourAgo.Add(-time.Minute)},
+		"future reading time":  {Since: hourAgo, ReadAt: now.Add(time.Hour)},
+		"future start and end": {Since: now.Add(time.Hour), ReadAt: now.Add(2 * time.Hour)},
 	} {
 		relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &report)
 		if body := relayUsageGet(server, link.Path).Body.String(); !strings.Contains(body, "has not sent usage numbers yet") {
@@ -156,7 +164,7 @@ func TestRelayUsagePageNeedsStableIdentity(t *testing.T) {
 	if desc.DashboardURL != "" {
 		t.Fatalf("an identityless registration was handed %q", desc.DashboardURL)
 	}
-	relayUsageHeartbeat(t, server, desc, "", &relay.UsageReport{Since: time.Now().Add(-time.Hour), People: 9})
+	relayUsageHeartbeat(t, server, desc, "", &relay.UsageReport{Since: time.Now().Add(-time.Hour), ReadAt: time.Now(), People: usageCount(9), OnlineNow: usageCount(1)})
 	pages := newRelayUsagePages(relayUsageTestURL, testSigningSeed(), NewStore())
 	if body := relayUsageGet(server, "/relay/"+desc.ID+"."+pages.token(desc.ID)).Body.String(); strings.Contains(body, "about 9") {
 		t.Fatalf("an identityless heartbeat's report was kept:\n%s", body)
@@ -170,7 +178,7 @@ func TestRelayUsagePageOffByDefault(t *testing.T) {
 	if desc.DashboardURL != "" {
 		t.Fatalf("dashboard URL without configuration = %q", desc.DashboardURL)
 	}
-	relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &relay.UsageReport{Since: time.Now().Add(-time.Hour), People: 1})
+	relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &relay.UsageReport{Since: time.Now().Add(-time.Hour), ReadAt: time.Now(), People: usageCount(1), OnlineNow: usageCount(1)})
 	pages := newRelayUsagePages(relayUsageTestURL, testSigningSeed(), NewStore())
 	if got := relayUsageGet(server, "/relay/"+desc.ID+"."+pages.token(desc.ID)); got.Code != http.StatusNotFound {
 		t.Fatalf("page without configuration: expected 404, got %d", got.Code)
@@ -184,12 +192,12 @@ func TestRelayUsagePageKeepsLastReportOffline(t *testing.T) {
 	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
 	pages.now = func() time.Time { return now }
 	desc := relay.Descriptor{ID: "relay_0123456789abcdef0123456789abcdef", Label: "quiet-heron"}
-	pages.record(desc, relay.UsageReport{Since: now.Add(-2 * time.Hour), People: 12, OnlineNow: 2, BytesDown: 5_000_000}, now.Add(-10*time.Minute))
+	pages.record(desc, relay.UsageReport{Since: now.Add(-2 * time.Hour), ReadAt: now.Add(-10 * time.Minute), People: usageCount(12), OnlineNow: usageCount(2), BytesDown: 5_000_000}, now.Add(-10*time.Minute))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /relay/{ref}", pages.handler())
 	body := relayUsageGet(mux, "/relay/"+desc.ID+"."+pages.token(desc.ID)).Body.String()
-	for _, want := range []string{"quiet-heron", "● offline", "about 12", "Connected at last report", "5.0 MB"} {
+	for _, want := range []string{"quiet-heron", "● offline", "about 12", "Connected at last count", "5.0 MB", "counted 8 Dec 2026, 14:50 UTC"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("offline page is missing %q:\n%s", want, body)
 		}
@@ -202,13 +210,129 @@ func TestRelayUsagePageKeepsLastReportOffline(t *testing.T) {
 	}
 }
 
+// usagePageFor serves the page of a relay registered in a fresh store, after
+// mutate has adjusted the stored registration's request.
+func usagePageFor(t *testing.T, now time.Time, mutate func(*relay.RegisterRequest), report *relay.UsageReport, after func(*Store, relay.Descriptor)) string {
+	t.Helper()
+	store := NewStore()
+	pages := newRelayUsagePages(relayUsageTestURL, testSigningSeed(), store)
+	pages.now = func() time.Time { return now }
+	req := validRegisterRequest()
+	if mutate != nil {
+		mutate(&req)
+	}
+	desc, err := store.Register(req, now, time.Hour)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if after != nil {
+		after(store, desc)
+	}
+	if report != nil {
+		pages.record(desc, *report, now)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /relay/{ref}", pages.handler())
+	return relayUsageGet(mux, "/relay/"+desc.ID+"."+pages.token(desc.ID)).Body.String()
+}
+
+// A relay that keeps heartbeating while its counter reads fail keeps sending
+// its last reading. The page dates the numbers by when they were read, and
+// says they may be out of date, although the relay is online.
+func TestRelayUsagePageMarksOldReadingStaleWhileOnline(t *testing.T) {
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	report := relay.UsageReport{Since: now.Add(-3 * time.Hour), People: usageCount(7), OnlineNow: usageCount(2), BytesDown: 1_000_000}
+
+	report.ReadAt = now.Add(-40 * time.Minute)
+	stale := usagePageFor(t, now, nil, &report, nil)
+	for _, want := range []string{"● online", "has not refreshed them since", "Connected at last count", "counted 8 Dec 2026, 14:20 UTC"} {
+		if !strings.Contains(stale, want) {
+			t.Errorf("stale page is missing %q:\n%s", want, stale)
+		}
+	}
+	if strings.Contains(stale, "Connected now") {
+		t.Errorf("a 40-minute-old reading is shown as current:\n%s", stale)
+	}
+
+	report.ReadAt = now.Add(-time.Minute)
+	fresh := usagePageFor(t, now, nil, &report, nil)
+	if strings.Contains(fresh, "has not refreshed them since") || !strings.Contains(fresh, "Connected now") {
+		t.Errorf("a one-minute-old reading is shown as stale:\n%s", fresh)
+	}
+}
+
+// A report without a people count (a relay behind its connection observer)
+// shows the data it carried and no people or connected figures, not zeros.
+func TestRelayUsagePageWithoutPeopleCount(t *testing.T) {
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	body := usagePageFor(t, now, nil, &relay.UsageReport{Since: now.Add(-time.Hour), ReadAt: now, BytesUp: 1_000_000, BytesDown: 9_000_000}, nil)
+	for _, want := range []string{"10.0 MB", "cannot count people"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page is missing %q:\n%s", want, body)
+		}
+	}
+	for _, unwanted := range []string{"People helped", "Connected now", "Connected at last count", "about 0"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("page shows %q without a people count:\n%s", unwanted, body)
+		}
+	}
+}
+
+// The firewall advice names the port the relay registered and the family of
+// its access address, not a fixed 443 and IPv6.
+func TestRelayUsagePageAdviceFollowsTheRegistration(t *testing.T) {
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	priv, err := relay.ParseIdentitySeed(identityStoreSeedA)
+	if err != nil {
+		t.Fatalf("parse seed: %v", err)
+	}
+	withAccess := func(access string) func(*relay.RegisterRequest) {
+		return func(req *relay.RegisterRequest) {
+			req.PublicPort = 8443
+			req.AccessHost = access
+			req.IdentityPublicKey, req.IdentityProof, req.IdentityExpiresAt =
+				relay.SignIdentity(priv, *req, now.Add(relay.IdentityProofTTLDirect))
+		}
+	}
+	unreachable := func(store *Store, desc relay.Descriptor) {
+		if err := store.UpdateReachability(desc.ID, desc.LeaseToken, false, now); err != nil {
+			t.Fatalf("record reachability: %v", err)
+		}
+		if err := store.UpdateAccessReachability(desc.ID, desc.LeaseToken, false, now); err != nil {
+			t.Fatalf("record access reachability: %v", err)
+		}
+	}
+
+	v4 := usagePageFor(t, now, withAccess("203.0.113.9"), nil, unreachable)
+	for _, want := range []string{"port 8443:", "cannot connect to this relay on TCP 8443", "IPv4 access address", "allows inbound TCP 8443 to it"} {
+		if !strings.Contains(v4, want) {
+			t.Errorf("IPv4 page is missing %q:\n%s", want, v4)
+		}
+	}
+	for _, unwanted := range []string{"443 ", "443.", "IPv6", "::/0"} {
+		if strings.Contains(strings.ReplaceAll(v4, "8443", "PORT"), unwanted) {
+			t.Errorf("IPv4 page on port 8443 mentions %q:\n%s", unwanted, v4)
+		}
+	}
+
+	v6 := usagePageFor(t, now, withAccess("2001:db8::9"), nil, unreachable)
+	for _, want := range []string{"IPv6 access address", "Open inbound TCP 8443 for IPv6 (::/0)"} {
+		if !strings.Contains(v6, want) {
+			t.Errorf("IPv6 page is missing %q:\n%s", want, v6)
+		}
+	}
+}
+
 func TestValidateRelayUsagePageURL(t *testing.T) {
-	for _, ok := range []string{"", "https://broker.example.org", "https://example.org/prefix/", "http://127.0.0.1:8080"} {
+	for _, ok := range []string{"", "https://broker.example.org", "https://example.org/prefix/", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
 		if err := ValidateRelayUsagePageURL(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"broker.example.org", "ftp://example.org", "https://example.org/?a=1", "https://example.org/#x", "https://user@example.org"} {
+	for _, bad := range []string{"broker.example.org", "ftp://example.org", "https://example.org/?a=1", "https://example.org/#x", "https://user@example.org",
+		// The link carries the page's permanent token: never over plain
+		// http to a host that is not this machine.
+		"http://broker.example.org", "http://192.0.2.10:8080", "http://localhost.example.org"} {
 		if err := ValidateRelayUsagePageURL(bad); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}
