@@ -70,8 +70,11 @@ commit each release is built against.
 sing-box is **statically linked** into the OpenRung mobile app, the
 `openrung-client` terminal client, and the desktop app. Under GPL-3.0 §5, each
 resulting combined work — including OpenRung's own first-party code in those
-binaries — is licensed to recipients under **GPL-3.0-or-later**. OpenRung as a
-whole is licensed under GPL-3.0-or-later (see `LICENSE`).
+binaries — is licensed to recipients under **GPL-3.0-or-later**. OpenRung's
+source is licensed under GPL-3.0-or-later (see `LICENSE`), except the shared Go
+modules (`brokerapi`, `connectcore`, `punchcore`, `wsscore`), whose source is
+MPL-2.0 (see the `LICENSE` in each); MPL-2.0 permits combining them into these
+GPL binaries.
 
 The mobile app's repository must carry the full sing-box notices, including
 the libbox transitive set (`gvisor`, `quic-go`, `wireguard-go`, `utls`,

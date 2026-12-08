@@ -255,5 +255,5 @@ temporary consumer-side `replace`; released builds must pin a real
 
 ## License
 
-GPL-3.0-or-later, same as the parent repository (see `LICENSE` in this
-directory).
+MPL-2.0 (see `LICENSE` in this directory). Copyright OpenRung Foundation.
+The rest of the repository is GPL-3.0-or-later.

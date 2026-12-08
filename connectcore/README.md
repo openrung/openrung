@@ -60,3 +60,8 @@ modules through this module's `go.mod` requirements rather than the local
 replaces, a change that relies on new `brokerapi`/`wsscore`/`punchcore` API
 must bump that sibling's VERSION and this module's `require` line together.
 See `docs/architecture.md` for the pin/upgrade procedure.
+
+## License
+
+MPL-2.0 (see `LICENSE` in this directory). Copyright OpenRung Foundation.
+The rest of the repository is GPL-3.0-or-later.

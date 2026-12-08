@@ -9,8 +9,13 @@ OpenRung is licensed under the **GNU General Public License v3.0 or later**
 OpenRung mobile app (developed in its own repository) statically links
 [sing-box](https://github.com/SagerNet/sing-box), which is GPL-3.0-or-later.
 
-By submitting a contribution, you agree that your contribution is licensed under
-GPL-3.0-or-later, consistent with the project license (inbound = outbound).
+The shared Go modules (`brokerapi/`, `connectcore/`, `punchcore/` and
+`wsscore/`) are the exception: they are licensed under the **Mozilla Public
+License 2.0** (MPL-2.0); see the `LICENSE` in each of those directories.
+
+By submitting a contribution, you agree that it is licensed under the license
+of the files it touches: MPL-2.0 in the shared Go modules, GPL-3.0-or-later
+everywhere else (inbound = outbound).
 
 ## Developer Certificate of Origin (DCO)
 
@@ -63,6 +68,8 @@ New first-party source files should carry an SPDX header so their license is
 unambiguous:
 
 - Go: `// SPDX-License-Identifier: GPL-3.0-or-later`
+- Go in the shared modules (`brokerapi/`, `connectcore/`, `punchcore/`,
+  `wsscore/`): `// SPDX-License-Identifier: MPL-2.0`
 
 ## Third-party dependencies
 
