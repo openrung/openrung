@@ -14,13 +14,15 @@ import (
 // laterally to an aggregate over its own access_leases (served by
 // access_leases_by_user_idx), so the counters are computed for at most one
 // page of users. Only the lease-counter orderings need a figure before the
-// page is chosen; they rank through the grouped join r, which the planner
-// removes under every other ordering because nothing there references it.
+// page is chosen; they rank through the grouped joins r and rr, which the
+// planner removes under every other ordering because nothing there references
+// them. rr filters before it groups: counting distinct relays over every
+// retained lease is far slower than over the activity window's.
 
 // userListOrder is one UserSort's ORDER BY: rank is the sort expression over
 // the page CTE's inputs and joined the same value over the joined rows
-// (l.live, l.issued and l.relays are coalesce(r.…, 0) by the same
-// definitions); empty means rank serves both. nullable marks an expression
+// (l.live, l.issued and l.relays are coalesce(r.live, 0), coalesce(r.issued, 0)
+// and coalesce(rr.relays, 0) by the same definitions); empty means rank serves both. nullable marks an expression
 // that is NULL for a missing value, which sorts last in either direction.
 type userListOrder struct {
 	rank, joined string
@@ -39,7 +41,7 @@ var userListOrders = map[string]userListOrder{
 	UserSortUser:           {rank: `u.id COLLATE "C"`},
 	UserSortStatus:         {rank: `u.status`},
 	UserSortLiveLeases:     {rank: `coalesce(r.live, 0)`, joined: `l.live`},
-	UserSortRelays24h:      {rank: `coalesce(r.relays, 0)`, joined: `l.relays`},
+	UserSortRelays24h:      {rank: `coalesce(rr.relays, 0)`, joined: `l.relays`},
 	UserSortDisabledReason: {rank: `NULLIF(u.disabled_reason, '') COLLATE "C"`, nullable: true},
 }
 
@@ -85,11 +87,16 @@ func (s *PostgresStore) ListUsers(parent context.Context, q UserListQuery, now t
 			LEFT JOIN (
 				SELECT user_id,
 					count(*) FILTER (WHERE revoked_at IS NULL AND expires_at > $3) AS live,
-					count(*) FILTER (WHERE created_at > $4) AS issued,
-					count(DISTINCT relay_id) FILTER (WHERE renewed_at > $4) AS relays
+					count(*) FILTER (WHERE created_at > $4) AS issued
 				FROM access_leases
 				GROUP BY user_id
 			) r ON r.user_id = u.id
+			LEFT JOIN (
+				SELECT user_id, count(DISTINCT relay_id) AS relays
+				FROM access_leases
+				WHERE renewed_at > $4
+				GROUP BY user_id
+			) rr ON rr.user_id = u.id
 			WHERE ($1 = '' OR u.status = $1) AND ($2 = '' OR u.id = $2)
 			ORDER BY `+rankOrder+`
 			LIMIT $5 OFFSET $6
