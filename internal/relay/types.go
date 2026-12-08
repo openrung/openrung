@@ -210,6 +210,11 @@ type Descriptor struct {
 	// broker to pick relays that can install per-client credentials, never
 	// serialized into the public directory.
 	LeaseCapable bool `json:"-"`
+	// DashboardURL is the relay operator's private usage page on the broker
+	// (empty when the broker serves none, or for a registration without a
+	// stable identity). Like LeaseToken it is returned only by the
+	// registration endpoint: the URL carries the page's access token.
+	DashboardURL string `json:"-"`
 	// OperatorContact is the registration's optional operator contact. It is
 	// shown only in the operator inventory and relays page; serializing it
 	// into the public directory would publish every operator's address.
@@ -287,6 +292,7 @@ func (r RegisterResponse) MarshalJSON() ([]byte, error) {
 		VolunteerVersion string `json:"volunteer_version"`
 		LeaseToken       string `json:"lease_token,omitempty"`
 		AccessLeases     bool   `json:"access_leases,omitempty"`
+		DashboardURL     string `json:"dashboard_url,omitempty"`
 		Reachable        *bool  `json:"reachable,omitempty"`
 		AccessReachable  *bool  `json:"access_reachable,omitempty"`
 	}{
@@ -294,6 +300,7 @@ func (r RegisterResponse) MarshalJSON() ([]byte, error) {
 		VolunteerVersion: r.Descriptor.RelayVersion,
 		LeaseToken:       r.Descriptor.LeaseToken,
 		AccessLeases:     r.Descriptor.LeaseCapable,
+		DashboardURL:     r.Descriptor.DashboardURL,
 		Reachable:        reachable,
 		AccessReachable:  accessReachable,
 	})
@@ -307,12 +314,14 @@ func (r *RegisterResponse) UnmarshalJSON(data []byte) error {
 	var private struct {
 		LeaseToken   string `json:"lease_token"`
 		AccessLeases bool   `json:"access_leases"`
+		DashboardURL string `json:"dashboard_url"`
 	}
 	if err := json.Unmarshal(data, &private); err != nil {
 		return err
 	}
 	desc.LeaseToken = private.LeaseToken
 	desc.LeaseCapable = private.AccessLeases
+	desc.DashboardURL = private.DashboardURL
 	r.Descriptor = desc
 	return nil
 }
@@ -329,6 +338,41 @@ type HeartbeatRequest struct {
 	// serves in HeartbeatResponse. Empty leaves the stored credential as is,
 	// so relays and hubs that predate rotation are unaffected.
 	ClientID string `json:"client_id,omitempty"`
+	// Usage, when present, is the relay's own count of what it has carried
+	// since it started. The broker keeps only the latest report, in memory,
+	// to show on the operator's usage page; it never ranks or lists by it.
+	// Relays that predate the field omit it and brokers that predate it
+	// ignore it.
+	Usage *UsageReport `json:"usage,omitempty"`
+}
+
+// UsageReport is a relay's self-reported usage since its process started
+// counting. All counters restart from zero with the process. Times are sent
+// as ages, measured by the relay at the moment it sends the report, never as
+// clock readings: the broker places them on its own clock from the report's
+// arrival, so a relay whose clock is wrong reports just as well.
+type UsageReport struct {
+	// UptimeSeconds is how long ago the relay started counting.
+	UptimeSeconds int64 `json:"uptime_s"`
+	// ReadAgeSeconds is how long ago the relay last read its counters
+	// successfully. The relay keeps sending its latest reading while a read
+	// fails, so this, not the heartbeat's arrival, is how old the numbers
+	// are.
+	ReadAgeSeconds int64 `json:"read_age_s"`
+	// People is the number of distinct per-client credentials seen connected.
+	// A client can hold more than one credential over time, and clients on
+	// the shared credential are not counted, so it is an estimate. Absent
+	// when the relay cannot count connected credentials: xray tells them
+	// apart only when clients connect to it directly, not through the
+	// relay's connection observer or a WSS sidecar on loopback.
+	People *int64 `json:"people,omitempty"`
+	// OnlineNow is the number of credentials connected at that last read;
+	// absent whenever People is.
+	OnlineNow *int64 `json:"online_now,omitempty"`
+	// BytesUp is traffic received from clients, BytesDown traffic sent to
+	// them.
+	BytesUp   int64 `json:"bytes_up"`
+	BytesDown int64 `json:"bytes_down"`
 }
 
 // MarshalJSON keeps volunteer_version as a deprecated v1 response alias while

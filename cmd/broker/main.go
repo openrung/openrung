@@ -126,6 +126,10 @@ func run() error {
 	// crash-loop (an ordinary, visible outage) rather than serve unsigned relay
 	// lists, which healthz and old clients would never notice while every
 	// verifying client silently lost discovery.
+	relayUsagePageURL := strings.TrimSpace(os.Getenv("OPENRUNG_RELAY_USAGE_PAGE_URL"))
+	if err := broker.ValidateRelayUsagePageURL(relayUsagePageURL); err != nil {
+		return fmt.Errorf("OPENRUNG_RELAY_USAGE_PAGE_URL: %w", err)
+	}
 	signingSeed, err := broker.ParseSigningSeed(os.Getenv("OPENRUNG_RELAY_SIGNING_KEY"))
 	if err != nil {
 		return err
@@ -220,6 +224,10 @@ func run() error {
 		MaxLeasesPerUser:           maxLeasesPerUser,
 		MaxLeasesPerRelay:          maxLeasesPerRelay,
 		SourceClassifier:           sourceClassifier,
+		RelayUsagePageURL:          relayUsagePageURL,
+	}
+	if relayUsagePageURL != "" {
+		slog.Info("relay usage page enabled", "url", relayUsagePageURL)
 	}
 	if len(userTokenKey) > 0 {
 		slog.Info("client user authentication enabled")
@@ -244,8 +252,7 @@ func run() error {
 		// Bound every phase of a connection so slow-drip (slowloris-style)
 		// clients cannot pin goroutines and file descriptors indefinitely. The
 		// read window still fits a full 512 KiB telemetry upload on a very slow
-		// link; the speed-test handler extends its own write deadline because a
-		// 25 MB download legitimately needs longer than the write timeout.
+		// link.
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,
@@ -398,7 +405,6 @@ func parseRateLimits() (broker.RateLimits, error) {
 		{"OPENRUNG_RATE_LIMIT_USER_AUTH", &limits.UserAuth},
 		{"OPENRUNG_RATE_LIMIT_ACCESS", &limits.Access},
 		{"OPENRUNG_RATE_LIMIT_RELAY_REGISTRATION", &limits.RelayRegistration},
-		{"OPENRUNG_RATE_LIMIT_SPEED_TEST", &limits.SpeedTest},
 	} {
 		limit, err := broker.ParseRateLimit(os.Getenv(entry.name))
 		if err != nil {

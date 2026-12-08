@@ -86,6 +86,11 @@ type XrayConfigInput struct {
 	// inbound at 127.0.0.1:APIPort. Zero renders today's static single-client
 	// config with no API surface at all.
 	APIPort int
+	// UsageStats, with APIPort set, also turns on xray's own counters and
+	// their StatsService on the management inbound: which credentials are
+	// connected, and the relay inbound's traffic totals. XrayAPI.Usage reads
+	// them. Nothing per-client is counted beyond the fact of being connected.
+	UsageStats bool
 	// disableEgressGuard drops the routing rules that stop a client from
 	// reaching the relay host's own loopback, private and link-local
 	// destinations — and, with APIPort set, the management port on any
@@ -238,12 +243,29 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 		// The standard xray management layout: the "api" object registers the
 		// gRPC service and implicitly creates an outbound handler tagged
 		// "api"; a loopback dokodemo inbound accepts the client connections and
-		// a routing rule steers exactly that inbound to it. Only HandlerService
-		// is registered — rotation needs nothing else, and per-user statistics
-		// would be a counter per retired credential that nothing reads.
+		// a routing rule steers exactly that inbound to it. HandlerService
+		// is what rotation needs; StatsService joins it only with UsageStats.
+		services := []string{"HandlerService"}
+		if input.UsageStats {
+			// Per-credential traffic counters stay off: xray never frees
+			// one, so with credentials that come and go they would only
+			// grow. The connected-credential map has an entry per credential
+			// too, but its listing returns only those connected now.
+			services = append(services, "StatsService")
+			cfg["stats"] = map[string]any{}
+			cfg["policy"] = map[string]any{
+				"levels": map[string]any{
+					"0": map[string]any{"statsUserOnline": true},
+				},
+				"system": map[string]any{
+					"statsInboundUplink":   true,
+					"statsInboundDownlink": true,
+				},
+			}
+		}
 		cfg["api"] = map[string]any{
 			"tag":      "api",
-			"services": []string{"HandlerService"},
+			"services": services,
 		}
 		cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
 			"tag":      xrayAPIInboundTag,

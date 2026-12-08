@@ -41,6 +41,7 @@ var relayEnvironmentVariables = []string{
 	"OPENRUNG_CREDENTIAL_ROTATION",
 	"OPENRUNG_CREDENTIAL_EPOCH",
 	"OPENRUNG_ACCESS_LEASES",
+	"OPENRUNG_USAGE_STATS",
 	"OPENRUNG_ACCESS_HOST",
 }
 
@@ -111,6 +112,7 @@ func TestFlagSurfaceAndDefaultsAreStable(t *testing.T) {
 		"credential-rotation":  "true",
 		"credential-epoch":     "",
 		"access-leases":        "true",
+		"usage-stats":          "true",
 	}
 
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
@@ -793,6 +795,17 @@ func TestAccessLeasesFlagMapsOntoEngineConfig(t *testing.T) {
 	}
 	if !cfg.DisableAccessLeases {
 		t.Fatal("-access-leases=false did not disable access leases")
+	}
+
+	if cfg.DisableUsageStats {
+		t.Fatal("usage stats are off by default")
+	}
+	cfg, err = parseFlags(t, "-mode", "direct", "-usage-stats=false").engineConfig()
+	if err != nil {
+		t.Fatalf("engineConfig: %v", err)
+	}
+	if !cfg.DisableUsageStats {
+		t.Fatal("-usage-stats=false did not disable usage stats")
 	}
 	for _, name := range relayEnvironmentVariables {
 		t.Setenv(name, "")
