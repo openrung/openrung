@@ -81,18 +81,24 @@ function copyable(full,shown){return full?`<button type="button" class="copyable
 
 // Click-to-sort for every table whose <tbody> has an id: a header click sorts
 // the rendered rows ascending, a second click descending, a third restores the
-// order they arrived in. Only rows on screen move, so a server-paged table
-// sorts within its current page. A cell sorts by its data-sort attribute
+// order they arrived in. A cell sorts by its data-sort attribute
 // (sortAttr) when its text is formatted, by its timestamp when it holds a
 // relative time, and by its text otherwise; empty cells always sort last.
 // Pages call applySort(id) after rendering rows so the choice survives reloads.
-const sorts={};
+// A server-paged table registers with serverSort(id,keys,reload) instead: its
+// rows stay as the server ordered them, and a header click calls reload, which
+// sends sortQuery(id) — the clicked column's key and direction — with the
+// page request.
+const sorts={},serverSorts={};
+function serverSort(id,keys,reload){serverSorts[id]={keys,reload}}
+function sortQuery(id){const state=sorts[id];return state?{sort:serverSorts[id].keys[state.col],order:state.dir>0?'asc':'desc'}:{}}
 const sortAttr=value=>` data-sort="${esc(value??'')}"`;
 function sortValue(td){if(td.dataset.sort!==undefined)return td.dataset.sort;const time=td.querySelector('time[data-rel]');if(time)return String(Date.parse(time.dataset.rel));const text=td.textContent.trim();return text==='—'?'':text}
 function applySort(id){
   const body=$(id),head=body?.parentElement.tHead?.rows[0];if(!head)return;
   const state=sorts[id];
   for(const th of head.cells){th.tabIndex=0;th.setAttribute('aria-sort',state?.col===th.cellIndex?(state.dir>0?'ascending':'descending'):'none')}
+  if(serverSorts[id])return;
   const rows=[...body.rows].filter(row=>row.cells.length===head.cells.length);
   rows.forEach((row,i)=>{if(row.dataset.order===undefined)row.dataset.order=i});
   const keyed=rows.map(row=>({row,order:Number(row.dataset.order),value:state?sortValue(row.cells[state.col]):''}));
@@ -108,7 +114,7 @@ function toggleSort(th){
   const table=th.closest('table'),id=table?.tBodies[0]?.id;if(!id||th.parentElement!==table.tHead?.rows[0])return;
   const state=sorts[id];
   if(state?.col!==th.cellIndex)sorts[id]={col:th.cellIndex,dir:1};else if(state.dir>0)state.dir=-1;else delete sorts[id];
-  applySort(id);
+  applySort(id);serverSorts[id]?.reload();
 }
 document.addEventListener('click',event=>{const th=event.target.closest?.('th');if(th)toggleSort(th)});
 document.addEventListener('keydown',event=>{if((event.key==='Enter'||event.key===' ')&&event.target.matches?.('th')){event.preventDefault();toggleSort(event.target)}});
