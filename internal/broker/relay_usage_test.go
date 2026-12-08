@@ -5,6 +5,7 @@ package broker
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -91,12 +92,12 @@ func TestRelayUsagePageShowsHeartbeatUsage(t *testing.T) {
 	}
 
 	relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &relay.UsageReport{
-		Since:     time.Now().Add(-time.Hour),
-		ReadAt:    time.Now().Add(-30 * time.Second),
-		People:    usageCount(41),
-		OnlineNow: usageCount(3),
-		BytesUp:   2_000_000_000,
-		BytesDown: 16_500_000_000,
+		UptimeSeconds:  3600,
+		ReadAgeSeconds: 30,
+		People:         usageCount(41),
+		OnlineNow:      usageCount(3),
+		BytesUp:        2_000_000_000,
+		BytesDown:      16_500_000_000,
 	})
 	page := relayUsageGet(server, link.Path)
 	if page.Code != http.StatusOK {
@@ -138,16 +139,13 @@ func TestRelayUsagePageIgnoresUnusableReports(t *testing.T) {
 	desc := register(true).Descriptor
 	link, _ := url.Parse(desc.DashboardURL)
 
-	hourAgo, now := time.Now().Add(-time.Hour), time.Now()
 	for name, report := range map[string]relay.UsageReport{
-		"negative people":      {Since: hourAgo, ReadAt: now, People: usageCount(-1), OnlineNow: usageCount(0)},
-		"negative online":      {Since: hourAgo, ReadAt: now, People: usageCount(1), OnlineNow: usageCount(-1)},
-		"negative traffic":     {Since: hourAgo, ReadAt: now, BytesDown: -5},
-		"no start":             {ReadAt: now, People: usageCount(4)},
-		"no reading time":      {Since: hourAgo, People: usageCount(4)},
-		"read before start":    {Since: hourAgo, ReadAt: hourAgo.Add(-time.Minute)},
-		"future reading time":  {Since: hourAgo, ReadAt: now.Add(time.Hour)},
-		"future start and end": {Since: now.Add(time.Hour), ReadAt: now.Add(2 * time.Hour)},
+		"negative people":           {UptimeSeconds: 3600, People: usageCount(-1), OnlineNow: usageCount(0)},
+		"negative online":           {UptimeSeconds: 3600, People: usageCount(1), OnlineNow: usageCount(-1)},
+		"negative traffic":          {UptimeSeconds: 3600, BytesDown: -5},
+		"negative uptime":           {UptimeSeconds: -1, People: usageCount(4)},
+		"negative reading age":      {UptimeSeconds: 3600, ReadAgeSeconds: -1, People: usageCount(4)},
+		"reading older than uptime": {UptimeSeconds: 60, ReadAgeSeconds: 61, People: usageCount(4)},
 	} {
 		relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &report)
 		if body := relayUsageGet(server, link.Path).Body.String(); !strings.Contains(body, "has not sent usage numbers yet") {
@@ -164,7 +162,7 @@ func TestRelayUsagePageNeedsStableIdentity(t *testing.T) {
 	if desc.DashboardURL != "" {
 		t.Fatalf("an identityless registration was handed %q", desc.DashboardURL)
 	}
-	relayUsageHeartbeat(t, server, desc, "", &relay.UsageReport{Since: time.Now().Add(-time.Hour), ReadAt: time.Now(), People: usageCount(9), OnlineNow: usageCount(1)})
+	relayUsageHeartbeat(t, server, desc, "", &relay.UsageReport{UptimeSeconds: 3600, People: usageCount(9), OnlineNow: usageCount(1)})
 	pages := newRelayUsagePages(relayUsageTestURL, testSigningSeed(), NewStore())
 	if body := relayUsageGet(server, "/relay/"+desc.ID+"."+pages.token(desc.ID)).Body.String(); strings.Contains(body, "about 9") {
 		t.Fatalf("an identityless heartbeat's report was kept:\n%s", body)
@@ -178,7 +176,7 @@ func TestRelayUsagePageOffByDefault(t *testing.T) {
 	if desc.DashboardURL != "" {
 		t.Fatalf("dashboard URL without configuration = %q", desc.DashboardURL)
 	}
-	relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &relay.UsageReport{Since: time.Now().Add(-time.Hour), ReadAt: time.Now(), People: usageCount(1), OnlineNow: usageCount(1)})
+	relayUsageHeartbeat(t, server, desc, desc.LeaseToken, &relay.UsageReport{UptimeSeconds: 3600, People: usageCount(1), OnlineNow: usageCount(1)})
 	pages := newRelayUsagePages(relayUsageTestURL, testSigningSeed(), NewStore())
 	if got := relayUsageGet(server, "/relay/"+desc.ID+"."+pages.token(desc.ID)); got.Code != http.StatusNotFound {
 		t.Fatalf("page without configuration: expected 404, got %d", got.Code)
@@ -192,7 +190,7 @@ func TestRelayUsagePageKeepsLastReportOffline(t *testing.T) {
 	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
 	pages.now = func() time.Time { return now }
 	desc := relay.Descriptor{ID: "relay_0123456789abcdef0123456789abcdef", Label: "quiet-heron"}
-	pages.record(desc, relay.UsageReport{Since: now.Add(-2 * time.Hour), ReadAt: now.Add(-10 * time.Minute), People: usageCount(12), OnlineNow: usageCount(2), BytesDown: 5_000_000}, now.Add(-10*time.Minute))
+	pages.record(desc, relay.UsageReport{UptimeSeconds: 110 * 60, People: usageCount(12), OnlineNow: usageCount(2), BytesDown: 5_000_000}, now.Add(-10*time.Minute))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /relay/{ref}", pages.handler())
@@ -241,9 +239,9 @@ func usagePageFor(t *testing.T, now time.Time, mutate func(*relay.RegisterReques
 // says they may be out of date, although the relay is online.
 func TestRelayUsagePageMarksOldReadingStaleWhileOnline(t *testing.T) {
 	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
-	report := relay.UsageReport{Since: now.Add(-3 * time.Hour), People: usageCount(7), OnlineNow: usageCount(2), BytesDown: 1_000_000}
+	report := relay.UsageReport{UptimeSeconds: 3 * 3600, People: usageCount(7), OnlineNow: usageCount(2), BytesDown: 1_000_000}
 
-	report.ReadAt = now.Add(-40 * time.Minute)
+	report.ReadAgeSeconds = 40 * 60
 	stale := usagePageFor(t, now, func(req *relay.RegisterRequest) { req.RelayVersion = "relay/0.8.0" }, &report, nil)
 	for _, want := range []string{"● online", "has not refreshed them since", "Connected at last count", "counted 8 Dec 2026, 14:20 UTC", "relay <b>0.8.0</b>"} {
 		if !strings.Contains(stale, want) {
@@ -254,10 +252,56 @@ func TestRelayUsagePageMarksOldReadingStaleWhileOnline(t *testing.T) {
 		t.Errorf("a 40-minute-old reading is shown as current:\n%s", stale)
 	}
 
-	report.ReadAt = now.Add(-time.Minute)
+	report.ReadAgeSeconds = 60
 	fresh := usagePageFor(t, now, nil, &report, nil)
 	if strings.Contains(fresh, "has not refreshed them since") || !strings.Contains(fresh, "Connected now") {
 		t.Errorf("a one-minute-old reading is shown as stale:\n%s", fresh)
+	}
+}
+
+// The report carries ages, not clock readings, so nothing on the page depends
+// on the relay's clock: the broker dates the numbers from when the report
+// arrived. A relay whose clock is hours off shows the same page.
+func TestRelayUsagePageDatesNumbersOnTheBrokerClock(t *testing.T) {
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	body := usagePageFor(t, now, nil, &relay.UsageReport{UptimeSeconds: 2 * 3600, ReadAgeSeconds: 45, People: usageCount(5), OnlineNow: usageCount(1)}, nil)
+	for _, want := range []string{"since 8 Dec 2026, 13:00 UTC", "counted 8 Dec 2026, 14:59 UTC", "Connected now"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page is missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "has not refreshed them since") {
+		t.Errorf("a 45-second-old reading is shown as stale:\n%s", body)
+	}
+}
+
+// A dropped report is logged, but a relay that keeps sending one is logged
+// once an hour, not on every heartbeat.
+func TestRelayUsageDroppedReportsAreLoggedSparingly(t *testing.T) {
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	pages := newRelayUsagePages(relayUsageTestURL, testSigningSeed(), NewStore())
+	desc := relay.Descriptor{ID: "relay_0123456789abcdef0123456789abcdef"}
+	bad := relay.UsageReport{UptimeSeconds: 60, ReadAgeSeconds: 600}
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	for i := range 10 {
+		pages.record(desc, bad, now.Add(time.Duration(i)*30*time.Second))
+	}
+	if got := strings.Count(logged.String(), "dropped a relay usage report"); got != 1 {
+		t.Fatalf("ten dropped reports in five minutes logged %d times:\n%s", got, logged.String())
+	}
+	if !strings.Contains(logged.String(), "reading older than uptime") || !strings.Contains(logged.String(), desc.ID) {
+		t.Fatalf("the log line does not say which relay and why:\n%s", logged.String())
+	}
+	pages.record(desc, bad, now.Add(61*time.Minute))
+	if got := strings.Count(logged.String(), "dropped a relay usage report"); got != 2 {
+		t.Fatalf("a report dropped an hour later was not logged again (%d lines)", got)
+	}
+	if _, kept := pages.latest(desc.ID, now); kept {
+		t.Fatal("a dropped report was kept")
 	}
 }
 
@@ -265,7 +309,7 @@ func TestRelayUsagePageMarksOldReadingStaleWhileOnline(t *testing.T) {
 // shows the data it carried and no people or connected figures, not zeros.
 func TestRelayUsagePageWithoutPeopleCount(t *testing.T) {
 	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
-	body := usagePageFor(t, now, nil, &relay.UsageReport{Since: now.Add(-time.Hour), ReadAt: now, BytesUp: 1_000_000, BytesDown: 9_000_000}, nil)
+	body := usagePageFor(t, now, nil, &relay.UsageReport{UptimeSeconds: 3600, BytesUp: 1_000_000, BytesDown: 9_000_000}, nil)
 	for _, want := range []string{"10.0 MB", "cannot count people"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page is missing %q:\n%s", want, body)

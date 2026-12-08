@@ -1772,7 +1772,7 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		}
 		var usage *relay.UsageReport
 		if usageReader != nil {
-			usage = e.usage.report()
+			usage = e.usage.report(now)
 		}
 		resp, err := broker.Heartbeat(ctx, desc.ID, desc.LeaseToken, clientID, usage)
 		if err == nil {

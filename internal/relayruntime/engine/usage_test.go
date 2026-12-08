@@ -22,40 +22,40 @@ func TestUsageTrackerAccumulates(t *testing.T) {
 	start := time.Date(2026, 12, 8, 14, 40, 12, 0, time.UTC)
 	u := newUsageTracker(start)
 	u.sessionStarted(true)
-	if u.report() != nil {
+	if u.report(start) != nil {
 		t.Fatal("a tracker with no reading reported usage")
 	}
 
 	first, second := start.Add(time.Minute), start.Add(2*time.Minute)
 	u.record(relayruntime.XrayUsage{Online: []string{"lease-a", "lease-b", "cred-20261208T140000Z"}, BytesUp: 100, BytesDown: 1000}, first)
 	u.record(relayruntime.XrayUsage{Online: []string{"lease-b", "lease-c"}, BytesUp: 150, BytesDown: 1800}, second)
-	got := u.report()
+	got := u.report(second.Add(10 * time.Second))
 	if *got.People != 3 || *got.OnlineNow != 2 || got.BytesUp != 150 || got.BytesDown != 1800 {
 		t.Fatalf("report = %+v", *got)
 	}
-	if !got.Since.Equal(start) || !got.ReadAt.Equal(second) {
-		t.Fatalf("since = %v, read at = %v; want %v, %v", got.Since, got.ReadAt, start, second)
+	if got.UptimeSeconds != 130 || got.ReadAgeSeconds != 10 {
+		t.Fatalf("uptime = %ds, read age = %ds; want 130s, 10s", got.UptimeSeconds, got.ReadAgeSeconds)
 	}
-	// With no newer reading the report is the same one, with the same
-	// reading time: a heartbeat sent later must not make it look fresher.
-	if again := u.report(); !again.ReadAt.Equal(second) {
-		t.Fatalf("read at moved to %v without a reading", again.ReadAt)
+	// With no newer reading the report is the same one, only older: a
+	// heartbeat sent later must not make it look fresher.
+	if again := u.report(second.Add(40 * time.Minute)); again.ReadAgeSeconds != 2400 || again.UptimeSeconds != 2520 {
+		t.Fatalf("40 minutes later: uptime = %ds, read age = %ds", again.UptimeSeconds, again.ReadAgeSeconds)
 	}
 
 	// A new xray: its counters restart, the totals carry on.
 	u.sessionStarted(true)
-	if got := u.report(); *got.OnlineNow != 0 || *got.People != 3 {
+	if got := u.report(second); *got.OnlineNow != 0 || *got.People != 3 {
 		t.Fatalf("report after an xray restart = %+v", *got)
 	}
 	u.record(relayruntime.XrayUsage{Online: []string{"lease-a"}, BytesUp: 20, BytesDown: 300}, second)
-	got = u.report()
+	got = u.report(second)
 	if *got.People != 3 || *got.OnlineNow != 1 || got.BytesUp != 170 || got.BytesDown != 2100 {
 		t.Fatalf("report after an xray restart and a reading = %+v", *got)
 	}
 
 	// A counter that went backwards without sessionStarted is a restart too.
 	u.record(relayruntime.XrayUsage{BytesUp: 5, BytesDown: 7}, second)
-	got = u.report()
+	got = u.report(second)
 	if got.BytesUp != 175 || got.BytesDown != 2107 || *got.OnlineNow != 0 {
 		t.Fatalf("report after a counter reset = %+v", *got)
 	}
@@ -69,7 +69,7 @@ func TestUsageTrackerOmitsPeopleWhenXrayCannotSeeClients(t *testing.T) {
 	u := newUsageTracker(now)
 	u.sessionStarted(false)
 	u.record(relayruntime.XrayUsage{BytesUp: 100, BytesDown: 1000}, now)
-	got := u.report()
+	got := u.report(now)
 	if got.People != nil || got.OnlineNow != nil {
 		t.Fatalf("a relay that cannot count people reported people=%v online=%v", got.People, got.OnlineNow)
 	}
@@ -132,13 +132,13 @@ func TestUsageTrackerPollLogsFailureTransitions(t *testing.T) {
 	}
 	// The last reading is recorded right after Usage returns.
 	deadline := time.Now().Add(5 * time.Second)
-	for u.report() == nil && time.Now().Before(deadline) {
+	for u.report(time.Now()) == nil && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	cancel()
 	<-stopped
 
-	got := u.report()
+	got := u.report(time.Now())
 	if got == nil || *got.People != 1 || got.BytesDown != 2 {
 		t.Fatalf("report = %+v", got)
 	}
@@ -214,7 +214,7 @@ func TestDirectSessionReportsUsageOnHeartbeat(t *testing.T) {
 	})
 	_, usage := broker.heartbeatUsage()
 	if usage.People == nil || *usage.People != 2 || *usage.OnlineNow != 2 || usage.BytesUp != 10 || usage.BytesDown != 90 ||
-		usage.Since.IsZero() || usage.ReadAt.Before(usage.Since) {
+		usage.UptimeSeconds < 0 || usage.ReadAgeSeconds < 0 || usage.ReadAgeSeconds > usage.UptimeSeconds {
 		t.Fatalf("reported usage = %+v", *usage)
 	}
 

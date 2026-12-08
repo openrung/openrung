@@ -346,15 +346,19 @@ type HeartbeatRequest struct {
 	Usage *UsageReport `json:"usage,omitempty"`
 }
 
-// UsageReport is a relay's self-reported usage since Since, the time the
-// relay process started counting. All counters restart from zero with the
-// process.
+// UsageReport is a relay's self-reported usage since its process started
+// counting. All counters restart from zero with the process. Times are sent
+// as ages, measured by the relay at the moment it sends the report, never as
+// clock readings: the broker places them on its own clock from the report's
+// arrival, so a relay whose clock is wrong reports just as well.
 type UsageReport struct {
-	Since time.Time `json:"since"`
-	// ReadAt is when the relay last read its counters successfully. The
-	// relay keeps sending its latest reading while a read fails, so this,
-	// not the heartbeat's arrival, is how old the numbers are.
-	ReadAt time.Time `json:"read_at"`
+	// UptimeSeconds is how long ago the relay started counting.
+	UptimeSeconds int64 `json:"uptime_s"`
+	// ReadAgeSeconds is how long ago the relay last read its counters
+	// successfully. The relay keeps sending its latest reading while a read
+	// fails, so this, not the heartbeat's arrival, is how old the numbers
+	// are.
+	ReadAgeSeconds int64 `json:"read_age_s"`
 	// People is the number of distinct per-client credentials seen connected.
 	// A client can hold more than one credential over time, and clients on
 	// the shared credential are not counted, so it is an estimate. Absent
@@ -362,8 +366,8 @@ type UsageReport struct {
 	// apart only when clients connect to it directly, not through the
 	// relay's connection observer or a WSS sidecar on loopback.
 	People *int64 `json:"people,omitempty"`
-	// OnlineNow is the number of credentials connected at ReadAt; absent
-	// whenever People is.
+	// OnlineNow is the number of credentials connected at that last read;
+	// absent whenever People is.
 	OnlineNow *int64 `json:"online_now,omitempty"`
 	// BytesUp is traffic received from clients, BytesDown traffic sent to
 	// them.

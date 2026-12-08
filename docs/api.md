@@ -788,8 +788,8 @@ its heartbeat as an optional `usage` object:
 
 ```json
 "usage": {
-  "since": "2026-12-08T14:40:12Z",
-  "read_at": "2026-12-08T16:02:12Z",
+  "uptime_s": 4920,
+  "read_age_s": 12,
   "people": 41,
   "online_now": 3,
   "bytes_up": 2000000000,
@@ -797,25 +797,28 @@ its heartbeat as an optional `usage` object:
 }
 ```
 
-`since` is when the relay process started counting; every counter restarts
-from zero with it. `read_at` is when the relay last read its counters
-successfully: while a read fails it keeps sending its latest reading, so
-`read_at`, not the heartbeat's arrival, is how old the numbers are. `people`
-is the number of distinct per-client credentials seen connected and is an
-estimate: one client can hold more than one credential over time, and clients
-on the shared credential are not counted. `online_now` is the number
-connected at `read_at`. Both are omitted by a relay that cannot count
-connected credentials — xray tells them apart only when clients connect to it
-directly, not through the relay's connection observer or a WSS sidecar on
-loopback — and such a relay reports traffic only.
-`bytes_up` is traffic received from clients, `bytes_down` traffic sent to
+Times are ages in seconds, measured by the relay when it sends the report,
+never clock readings: the broker places them on its own clock from the
+report's arrival, so the relay's clock does not matter. `uptime_s` is how
+long ago the relay process started counting; every counter restarts from zero
+with it. `read_age_s` is how long ago the relay last read its counters
+successfully: while a read fails it keeps sending its latest reading, so this
+age, not the heartbeat's arrival, is how old the numbers are. `people` is the
+number of distinct per-client credentials seen connected and is an estimate:
+one client can hold more than one credential over time, and clients on the
+shared credential are not counted. `online_now` is the number connected at
+that last read. Both are omitted by a relay that cannot count connected
+credentials — xray tells them apart only when clients connect to it directly,
+not through the relay's connection observer or a WSS sidecar on loopback —
+and such a relay reports traffic only. `bytes_up` is traffic received from
+clients, `bytes_down` traffic sent to
 them. A relay that predates the field omits it, and a broker that predates it
 ignores it. `OPENRUNG_USAGE_STATS=off` on the relay turns the counting off.
 
 The broker keeps each relay's latest report in memory only, and only from a
 heartbeat that presented the lease token of an identity-bearing registration.
-A report with a negative counter, or whose `since` and `read_at` are missing,
-out of order or in the future, is dropped. A broker restart forgets every report until the next
+A report with a negative counter or age, or a reading older than the relay's
+own uptime, is dropped and logged (at most hourly per relay). A broker restart forgets every report until the next
 heartbeat. The numbers are self-reported: they are shown on the page below
 and used for nothing else — not ranking, not the directory, not the operator
 dashboards.

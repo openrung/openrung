@@ -65,10 +65,15 @@ var relayUsageHTML string
 
 var relayUsageTemplate = template.Must(template.New("relay_usage").Parse(relayUsageHTML))
 
+// relayUsageEntry is a relay's latest report with its ages placed on the
+// broker's clock: since and readAt are the arrival time less the ages the
+// relay sent, so neither depends on the relay's clock.
 type relayUsageEntry struct {
 	report     relay.UsageReport
 	label      string
 	receivedAt time.Time
+	since      time.Time
+	readAt     time.Time
 }
 
 // relayUsagePages issues the page links, holds the latest reports and serves
@@ -81,6 +86,9 @@ type relayUsagePages struct {
 
 	mu      sync.Mutex
 	entries map[string]relayUsageEntry
+	// dropLogged is when a dropped report was last logged per relay, so a
+	// relay that keeps sending one is logged hourly, not on every heartbeat.
+	dropLogged map[string]time.Time
 }
 
 // newRelayUsagePages returns nil unless publicURL is set. The token key is
@@ -94,11 +102,12 @@ func newRelayUsagePages(publicURL string, signingSeed []byte, store RelayStore) 
 	mac := hmac.New(sha256.New, signingSeed)
 	mac.Write([]byte(relayUsageTokenLabel))
 	return &relayUsagePages{
-		baseURL: publicURL,
-		key:     mac.Sum(nil),
-		store:   store,
-		now:     time.Now,
-		entries: make(map[string]relayUsageEntry),
+		baseURL:    publicURL,
+		key:        mac.Sum(nil),
+		store:      store,
+		now:        time.Now,
+		entries:    make(map[string]relayUsageEntry),
+		dropLogged: make(map[string]time.Time),
 	}
 }
 
@@ -148,16 +157,32 @@ func (p *relayUsagePages) link(relayID string) string {
 
 // record keeps a relay's latest usage report. The caller has already
 // authenticated the heartbeat that carried it. A report with a negative
-// counter, or whose start and reading times are missing, out of order or in
-// the future, is not one a relay sends; it is dropped.
+// counter or age, or a reading older than the relay's own uptime, is not one
+// a relay sends; it is dropped, and logged at most hourly per relay so the
+// operator of the broker can see why a page has no numbers.
 func (p *relayUsagePages) record(desc relay.Descriptor, report relay.UsageReport, now time.Time) {
 	negative := func(v *int64) bool { return v != nil && *v < 0 }
-	if negative(report.People) || negative(report.OnlineNow) || report.BytesUp < 0 || report.BytesDown < 0 ||
-		report.Since.IsZero() || report.ReadAt.Before(report.Since) || report.ReadAt.After(now.Add(time.Minute)) {
-		return
+	reason := ""
+	switch {
+	case negative(report.People) || negative(report.OnlineNow) || report.BytesUp < 0 || report.BytesDown < 0:
+		reason = "negative counter"
+	case report.UptimeSeconds < 0 || report.ReadAgeSeconds < 0:
+		reason = "negative age"
+	case report.ReadAgeSeconds > report.UptimeSeconds:
+		reason = "reading older than uptime"
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if reason != "" {
+		if last, logged := p.dropLogged[desc.ID]; !logged || now.Sub(last) >= time.Hour {
+			if len(p.dropLogged) >= relayUsageMaxEntries {
+				clear(p.dropLogged)
+			}
+			p.dropLogged[desc.ID] = now
+			slog.Warn("dropped a relay usage report", "relay_id", desc.ID, "reason", reason)
+		}
+		return
+	}
 	if _, known := p.entries[desc.ID]; !known && len(p.entries) >= relayUsageMaxEntries {
 		for id, entry := range p.entries {
 			if now.Sub(entry.receivedAt) > relayUsageTTL {
@@ -168,7 +193,13 @@ func (p *relayUsagePages) record(desc relay.Descriptor, report relay.UsageReport
 			return
 		}
 	}
-	p.entries[desc.ID] = relayUsageEntry{report: report, label: desc.Label, receivedAt: now}
+	p.entries[desc.ID] = relayUsageEntry{
+		report:     report,
+		label:      desc.Label,
+		receivedAt: now,
+		since:      now.Add(-time.Duration(report.UptimeSeconds) * time.Second),
+		readAt:     now.Add(-time.Duration(report.ReadAgeSeconds) * time.Second),
+	}
 }
 
 func (p *relayUsagePages) latest(relayID string, now time.Time) (relayUsageEntry, bool) {
@@ -257,12 +288,12 @@ func (p *relayUsagePages) handler() http.HandlerFunc {
 		}
 		if entry, ok := p.latest(id, now); ok {
 			view.HasUsage = true
-			view.Stale = !view.Online || now.Sub(entry.report.ReadAt) > relayUsageStaleAfter
+			view.Stale = !view.Online || now.Sub(entry.readAt) > relayUsageStaleAfter
 			if !view.Online && entry.label != "" {
 				view.Name = entry.label
 			}
-			view.Since = entry.report.Since.UTC().Format("2 Jan 2006, 15:04 UTC")
-			view.Counted = entry.report.ReadAt.UTC().Format("2 Jan 2006, 15:04 UTC")
+			view.Since = entry.since.UTC().Format("2 Jan 2006, 15:04 UTC")
+			view.Counted = entry.readAt.UTC().Format("2 Jan 2006, 15:04 UTC")
 			if entry.report.People != nil && entry.report.OnlineNow != nil {
 				view.HasPeople = true
 				view.People = *entry.report.People

@@ -99,19 +99,21 @@ func counterDelta(reading int64, last *int64) int64 {
 	return max(delta, 0)
 }
 
-// report is the heartbeat's usage field: nil until a reading has succeeded.
-// While readings fail it keeps returning the last one, with its ReadAt.
-func (u *usageTracker) report() *relay.UsageReport {
+// report is the heartbeat's usage field as of now: nil until a reading has
+// succeeded. While readings fail it keeps returning the last one, whose age
+// then grows. Ages come from the monotonic clock, so stepping the wall clock
+// does not move them.
+func (u *usageTracker) report(now time.Time) *relay.UsageReport {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.readAt.IsZero() {
 		return nil
 	}
 	report := &relay.UsageReport{
-		Since:     u.since.UTC().Truncate(time.Second),
-		ReadAt:    u.readAt.UTC().Truncate(time.Second),
-		BytesUp:   u.up,
-		BytesDown: u.down,
+		UptimeSeconds:  int64(max(now.Sub(u.since), 0) / time.Second),
+		ReadAgeSeconds: int64(max(now.Sub(u.readAt), 0) / time.Second),
+		BytesUp:        u.up,
+		BytesDown:      u.down,
 	}
 	if u.countPeople {
 		people, online := int64(len(u.seen)), u.online
