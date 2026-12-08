@@ -151,4 +151,4 @@ corresponding namespaced tag; pull requests must not create tags themselves.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+MPL-2.0. See [LICENSE](LICENSE). Copyright OpenRung Foundation.

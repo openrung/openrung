@@ -432,8 +432,9 @@ most valuable contribution:
 
 ## Contributing
 
-Contributions are accepted under GPL-3.0-or-later with a Developer Certificate
-of Origin sign-off. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the details,
+Contributions are accepted under the license of the files they touch (MPL-2.0
+in the shared Go modules, GPL-3.0-or-later everywhere else) with a Developer
+Certificate of Origin sign-off. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the details,
 and thank you for helping people reach the open internet.
 
 ## License
@@ -441,10 +442,15 @@ and thank you for helping people reach the open internet.
 OpenRung is licensed under the **GNU General Public License v3.0 or later**
 (GPL-3.0-or-later). See [`LICENSE`](LICENSE).
 
+The shared Go modules ([`brokerapi`](brokerapi), [`connectcore`](connectcore),
+[`punchcore`](punchcore) and [`wsscore`](wsscore)) are licensed under the
+**Mozilla Public License 2.0** (MPL-2.0) instead; each carries its own
+`LICENSE`. Copyright in them is held by the OpenRung Foundation.
+
 The mobile app (maintained in its own repository), the terminal client
 (`cmd/client`), and the desktop app statically link
 [sing-box](https://github.com/SagerNet/sing-box) (GPL-3.0-or-later), so the
-combined apps — and the project as a whole — are GPL-3.0-or-later. The relay
+combined apps are GPL-3.0-or-later. The relay
 transport's VLESS + REALITY + Vision support comes
 from [Xray-core](https://github.com/XTLS/Xray-core) (MPL-2.0), which the
 relay runs as a separate process.
