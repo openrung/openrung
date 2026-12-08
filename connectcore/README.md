@@ -39,6 +39,43 @@ in-repo builds) or in code via `client.SetAppVersion` — the route for fetched
 consumers such as mobile bindings, which cannot inject a dependency's private
 symbol and would otherwise report the `dev` default in telemetry.
 
+## Tunnel runtimes
+
+The engine starts a tunnel core only through `Engine.TunnelRuntime`
+(`tunnelruntime.go`). It hands the runtime each connect-ladder candidate and
+decides the candidate with its own readiness check and end-to-end probe. There
+are two ways to be a runtime:
+
+- **sing-box config** (`TunnelRuntime.Run`). The engine builds a sing-box
+  config for the candidate and the runtime executes it; the default, used by
+  the desktop app and the terminal client, runs sing-box as a child process.
+  In proxy mode the engine reserves a stable loopback proxy port, waits for
+  the core to bind it, and probes and monitors the tunnel through it.
+- **core-neutral spec** (`SpecRuntime.RunSpec`, in `tunnelspec.go`). A
+  runtime that also implements `SpecRuntime` runs a core other than sing-box.
+  It is handed a `TunnelSpec` — the relay descriptor with its credential, and
+  the loopback bridge address when the candidate goes through a WSS front or
+  a punched path — and builds its own configuration; no sing-box config is
+  built. Each run it returns implements `TunnelDialer`, and the engine uses
+  that dialer instead of a port: a run is ready once it has started, and the
+  start-up probe and the health sweeps send their requests through it.
+  Nothing listens for the tunnel, the engine resolves and reserves no proxy
+  port, and it leaves the OS proxy alone. The host carries traffic with
+  `Engine.DialTunnel`, which dials through the promoted run and returns
+  `ErrTunnelNotConnected` while none is.
+
+A dial through a core can succeed before the relay has been contacted, so a
+`TunnelDialer` connection proves nothing by itself; the probe through it,
+under the probe's own deadlines, is what decides a candidate. A failed probe
+is staged like the loopback one, so WSS fallback and the ladder behave the
+same with either kind of runtime.
+
+A `SpecRuntime` is proxy mode only: a connect in TUN mode fails at the
+`tunnel_runtime` stage before anything is dialed, and split-tunnel rules do
+not reach it. Mobile hosts keep their own runtime through `MobileHost`.
+
+## Diagnostics
+
 The engine also keeps a bounded in-memory diagnostic log (`diagnostics.go`)
 for a host's "send diagnostics" action: a per-front timeline of each broker
 request it makes for discovery, per-user access and WSS tickets (DNS, TCP
@@ -48,7 +85,11 @@ failover. Tunnel-core output is not recorded. `Engine.Diagnostics` returns
 it structured; `DiagnosticsJSON` and `DiagnosticsText` return strings for
 bindings. Every export redacts relay credentials, access/lease/ticket tokens,
 UUIDs, and IP addresses other than relay, relay-hub and broker-front
-endpoints. Nothing is persisted or uploaded by the engine. Relay wire types come from `brokerapi`'s exported relay schema, and
+endpoints. Nothing is persisted or uploaded by the engine.
+
+## Dependencies and versioning
+
+Relay wire types come from `brokerapi`'s exported relay schema, and
 the WSS transport mechanics from `wsscore`; both are sibling nested modules
 this module pins by version for external consumers, while in-repo builds use
 local `replace` directives.

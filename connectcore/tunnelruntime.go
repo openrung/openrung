@@ -13,7 +13,9 @@ import (
 // implementation below, built on client.SingBoxRunner — while the mobile
 // binding runs libbox in the same process and injects its own implementation
 // through Engine.TunnelRuntime. The engine itself never constructs or signals
-// a process except through this seam.
+// a process except through this seam. A runtime for a core other than sing-box
+// also implements SpecRuntime (tunnelspec.go) and is handed a core-neutral
+// TunnelSpec through RunSpec instead; Run is then never called.
 //
 // The contract every implementation carries:
 //

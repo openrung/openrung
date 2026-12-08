@@ -59,6 +59,14 @@ const (
 	PlatformReactNative Platform = "react-native"
 	PlatformAndroid     Platform = "android"
 	PlatformIOS         Platform = "ios"
+	// PlatformSDKAndroid and PlatformSDKIOS identify the engine embedded in
+	// another application through the SDK, as opposed to the OpenRung apps.
+	// They select no platform header: the Android and iOS headers describe
+	// the OpenRung mobile apps, and a request carrying one would be counted
+	// as that app. A host reports the value where it labels its own events
+	// (connectcore stamps it on telemetry as the "platform" attribute).
+	PlatformSDKAndroid Platform = "sdk-android"
+	PlatformSDKIOS     Platform = "sdk-ios"
 )
 
 // Options is immutable request metadata attached to every request made by a
@@ -177,6 +185,8 @@ func (c *Client) addCommonHeaders(req *http.Request, identity Identity) {
 		if value := strings.TrimSpace(c.options.PlatformVersion); value != "" {
 			req.Header.Set("X-OpenRung-iOS-Version", value)
 		}
+	case PlatformSDKAndroid, PlatformSDKIOS:
+		// No platform header, on purpose (see the constants).
 	}
 	if strings.TrimSpace(identity.ClientID) != "" && strings.TrimSpace(identity.SessionID) != "" {
 		req.Header.Set("X-OpenRung-Client-ID", identity.ClientID)

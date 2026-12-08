@@ -28,6 +28,28 @@ func proxyProbeClient(proxyPort int) *http.Client {
 	}
 }
 
+// dialerProbeClient builds an HTTP client whose every connection is opened
+// through a tunnel run's dialer, for a core that binds no loopback inbound.
+// The hostname reaches the dialer unresolved, as it reaches the mixed inbound
+// in a CONNECT. A dialer may return a connection before the relay has been
+// contacted, so a successful dial proves nothing: the request deadline (and
+// the handshake's, for the goroutine that outlives a timed-out request) is
+// what bounds a probe over a dead path. The environment's proxy settings are
+// ignored; they describe the physical network, not the tunnel.
+func dialerProbeClient(dialer TunnelDialer) *http.Client {
+	return &http.Client{
+		Timeout: InternetProbeRequestTimeout,
+		Transport: &http.Transport{
+			DialContext:         dialer.DialContext,
+			DisableKeepAlives:   true,
+			TLSHandshakeTimeout: InternetProbeRequestTimeout,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func closeIdle(client *http.Client) {
 	if transport, ok := client.Transport.(*http.Transport); ok {
 		transport.CloseIdleConnections()
@@ -94,6 +116,15 @@ func verifyInternetViaProxy(ctx context.Context, proxyPort int) (int64, error) {
 	return verifyInternet(ctx, client)
 }
 
+// verifyInternetViaDialer gates CONNECTED on end-to-end internet through a
+// tunnel run's dialer: the same sweeps, retries and deadlines as the proxy
+// probe, with nothing listening on loopback.
+func verifyInternetViaDialer(ctx context.Context, dialer TunnelDialer) (int64, error) {
+	client := dialerProbeClient(dialer)
+	defer closeIdle(client)
+	return verifyInternet(ctx, client)
+}
+
 // verifyInternet mirrors the mobile InternetProbe.verify: sweep the endpoints
 // until one answers or the overall deadline expires, pausing between sweeps.
 // The returned duration includes the retries (internet_probe_ms semantics).
@@ -126,6 +157,13 @@ func verifyInternet(ctx context.Context, client *http.Client) (int64, error) {
 // loop; the monitor's consecutive-failure counter is the retry policy.
 func healthSweepViaProxy(ctx context.Context, proxyPort int) error {
 	client := proxyProbeClient(proxyPort)
+	defer closeIdle(client)
+	return probeSweep(ctx, client)
+}
+
+// healthSweepViaDialer is healthSweepViaProxy through a tunnel run's dialer.
+func healthSweepViaDialer(ctx context.Context, dialer TunnelDialer) error {
+	client := dialerProbeClient(dialer)
 	defer closeIdle(client)
 	return probeSweep(ctx, client)
 }

@@ -213,6 +213,11 @@ type candidateResult struct {
 	torndown   bool
 	punch      *PunchPath // live punched path, nil when using the hub
 
+	// dialer is the run's own way into the tunnel, set only for the runs of a
+	// SpecRuntime (see tunnelspec.go). When set, nothing listens on proxyPort:
+	// readiness, the start-up probe and the health loop go through it.
+	dialer TunnelDialer
+
 	// fakeIPCache is the fake-IP cache the live run opened ("" when none),
 	// and fakeIPBlock the block it answers from; teardown records a clean
 	// close of that run (see beginFakeIPRun).
@@ -448,7 +453,10 @@ type Engine struct {
 	// TunnelRuntime executes the tunnel core for each connect-ladder
 	// candidate (ADR-003 A1). Nil selects the subprocess default, shaped by
 	// SingBoxPath and SingBoxStopsOnStdinClose; the mobile binding injects
-	// its in-process libbox runtime here.
+	// its in-process libbox runtime here. A runtime that also implements
+	// SpecRuntime runs a core other than sing-box: it is handed a TunnelSpec
+	// instead of a sing-box config, and the host carries traffic through
+	// DialTunnel (see tunnelspec.go).
 	TunnelRuntime TunnelRuntime
 
 	// TelemetryOutboxDirectory, when set, gives the engine's telemetry the
@@ -555,6 +563,8 @@ type Engine struct {
 	// the exported TunnelRuntime seam).
 	probeTunnel          func(ctx context.Context, proxyPort int) (int64, error)
 	healthProbe          func(ctx context.Context, proxyPort int) error
+	probeDialer          func(ctx context.Context, dialer TunnelDialer) (int64, error)
+	healthDialer         func(ctx context.Context, dialer TunnelDialer) error
 	dialRelay            func(ctx context.Context, host string, port int) (int64, error)
 	ipv6Probe            func() ipv6State
 	fetchRelays          func(ctx context.Context, brokerURL string, limit int, clientID, sessionID string) (discovery.Fetch, error)
@@ -616,6 +626,23 @@ func (s *Engine) healthProber() func(context.Context, int) error {
 		return healthSweepViaTUN
 	}
 	return healthSweepViaProxy
+}
+
+// dialerProber and dialerHealthProber are tunnelProber and healthProber for a
+// run that exposes a TunnelDialer: the same requests, sent through the dialer
+// instead of a loopback proxy port.
+func (s *Engine) dialerProber() func(context.Context, TunnelDialer) (int64, error) {
+	if s.probeDialer != nil {
+		return s.probeDialer
+	}
+	return verifyInternetViaDialer
+}
+
+func (s *Engine) dialerHealthProber() func(context.Context, TunnelDialer) error {
+	if s.healthDialer != nil {
+		return s.healthDialer
+	}
+	return healthSweepViaDialer
 }
 
 // geoResolver resolves the lookupGeo seam (named apart from the geoLookup
@@ -813,7 +840,7 @@ type ConnectionInfo struct {
 	Relay     brokerapi.RelayDescriptor
 	Transport string // brokerapi.TransportDirect, "punch", or "wss"
 	FrontID   string // set only on the relay-local WSS fallback path
-	ProxyPort int    // 0 in TUN mode, which binds no local inbound
+	ProxyPort int    // 0 in TUN mode and with a SpecRuntime, which bind no local inbound
 }
 
 // ActiveConnectionInfo returns the promoted candidate's path details, or false
@@ -850,10 +877,32 @@ const tunnelReadyPollInterval = 25 * time.Millisecond
 // the real start-to-ready duration for tunnel_start_ms. On the ready path it
 // does NOT consume runDone, so the supervisor still owns the live run's exit
 // report.
+//
+// A run that exposes a TunnelDialer has no listener to wait for: it is ready
+// once it has started, and only an exit already reported decides it here.
+// Whether it carries traffic is the start-up probe's question.
 func (s *Engine) awaitTunnelReady(ctx context.Context, res *candidateResult, port int) (int64, error) {
 	started := time.Now()
 	if res.mobileRun != nil {
 		return s.awaitMobileReady(ctx, res)
+	}
+	if res.dialer != nil {
+		select {
+		case runErr := <-res.runDone:
+			if runErr == nil {
+				runErr = errors.New("tunnel core exited")
+			}
+			return 0, runErr
+		case transportErr := <-res.transportErr:
+			if transportErr == nil {
+				transportErr = errors.New("WSS access transport stopped")
+			}
+			return 0, transportErr
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		default:
+			return time.Since(started).Milliseconds(), nil
+		}
 	}
 	deadline := started.Add(s.readyLimit())
 	ticker := time.NewTicker(tunnelReadyPollInterval)
@@ -938,6 +987,9 @@ func (s *Engine) connectFlow(ctx context.Context, conn *connection, brokerURL st
 	if err := s.validateMobile(); err != nil {
 		return "mobile_config", err
 	}
+	if err := s.validateTunnelRuntime(); err != nil {
+		return "tunnel_runtime", err
+	}
 	if ok, err := s.prepare(ctx); err != nil {
 		return "elevation", err
 	} else if !ok {
@@ -966,11 +1018,11 @@ func (s *Engine) connectFlow(ctx context.Context, conn *connection, brokerURL st
 		s.setStatus(StatusConnecting, keepLabel, clearError)
 	}
 
-	// TUN mode binds no local port, so it neither resolves nor reserves the
-	// stable endpoint; port stays 0 and every downstream user of it is
-	// mode-aware.
+	// TUN mode binds no local port, and neither does a SpecRuntime, so they
+	// neither resolve nor reserve the stable endpoint; port stays 0 and every
+	// downstream user of it is mode-aware.
 	port := 0
-	if !s.tunMode() {
+	if s.reservesProxyPort() {
 		resolved, err := s.LocalProxyPort()
 		if err != nil {
 			return "proxy_port", err
@@ -1010,7 +1062,7 @@ func (s *Engine) connectFlow(ctx context.Context, conn *connection, brokerURL st
 	if err := ctx.Err(); err != nil {
 		return "", nil
 	}
-	if !s.tunMode() {
+	if s.reservesProxyPort() {
 		if err := EnsureProxyPortAvailable(port); err != nil {
 			return "proxy_port", err
 		}
@@ -1402,7 +1454,13 @@ func (s *Engine) startCandidate(res *candidateResult, configInput client.SingBox
 // that fails the run resolves through the tunnel while retaining ownership. On
 // failure the error is staged, the run (if any) is left in res for the
 // caller to stop, and the candidate is not torn down.
+//
+// A SpecRuntime takes the candidate as a TunnelSpec instead (launchSpecTunnel):
+// no sing-box config is built for it.
 func (s *Engine) launchTunnel(res *candidateResult, configInput client.SingBoxConfigInput) (int64, error) {
+	if rt := s.specRuntime(); rt != nil {
+		return s.launchSpecTunnel(res, rt, tunnelSpecFor(configInput))
+	}
 	if configInput.Mode == client.ModeTUN && configInput.FakeIPCachePath != "" && res.fakeIPLock == nil {
 		lock, err := acquireFakeIPLock(configInput.FakeIPCachePath)
 		if err != nil {
@@ -1480,9 +1538,12 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 	go func() {
 		var ms int64
 		var err error
-		if res.mobileRun != nil {
+		switch {
+		case res.mobileRun != nil:
 			ms, err = s.verifyMobilePath(res.ctx, res, VerificationStartup)
-		} else {
+		case res.dialer != nil:
+			ms, err = s.dialerProber()(res.ctx, res.dialer)
+		default:
 			ms, err = s.tunnelProber()(res.ctx, res.proxyPort)
 		}
 		probeCh <- probeResult{ms: ms, err: err}
@@ -1508,6 +1569,9 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 	case runErr := <-res.runDone:
 		if runErr == nil {
 			runErr = errors.New("sing-box exited during internet verification")
+			if res.dialer != nil {
+				runErr = errors.New("tunnel core exited during internet verification")
+			}
 		}
 		return 0, markLocalCandidateError("tunnel_probe_process", runErr)
 	case transportErr := <-res.transportErr:
@@ -1653,6 +1717,12 @@ func (s *Engine) applyProxy(conn *connection, port int) {
 		// leave a snapshot to restore for a change never made.
 		s.appendLog("routing all device traffic through the tunnel interface")
 		s.applyTunnelDNS(conn)
+		return
+	}
+	if s.specRuntime() != nil {
+		// Nothing listens for this tunnel, so there is no endpoint to point
+		// the OS proxy at or to advertise: the host dials through the engine.
+		s.appendLog("tunnel ready; the host reaches it through the engine, with no local proxy port")
 		return
 	}
 	if s.OSProxy == nil || !s.OSProxy.Supported() {
