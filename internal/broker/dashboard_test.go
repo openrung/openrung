@@ -163,6 +163,15 @@ func TestDashboardPagesShowBrokerVersion(t *testing.T) {
 	if !strings.Contains(login.Body.String(), "broker 1.2.3 0123456-dirty") {
 		t.Errorf("login page lacks the build identity")
 	}
+	// The sign-in page links the favicon, so it loads without a session.
+	if !strings.Contains(login.Body.String(), `href="/admin/dashboard/favicon.svg"`) {
+		t.Errorf("login page does not link the favicon")
+	}
+	icon := httptest.NewRecorder()
+	server.ServeHTTP(icon, httptest.NewRequest(http.MethodGet, "/admin/dashboard/favicon.svg", nil))
+	if icon.Code != http.StatusOK || icon.Header().Get("Content-Type") != "image/svg+xml" || !strings.HasPrefix(icon.Body.String(), "<svg") {
+		t.Errorf("favicon not served: %d %q", icon.Code, icon.Header().Get("Content-Type"))
+	}
 
 	unset := newDashboardServer("secret", newTelemetryReaderQuerier(store))
 	if got := string(unset.renderPage([]byte("v=" + versionPlaceholder + " r=" + revisionPlaceholder))); got != "v=dev r=" {

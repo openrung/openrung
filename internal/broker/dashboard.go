@@ -42,6 +42,11 @@ var dashboardJS []byte
 //go:embed dashboard.css
 var dashboardCSS []byte
 
+// dashboardFavicon is the OpenRung mark in white on black.
+//
+//go:embed favicon.svg
+var dashboardFavicon []byte
+
 // Page placeholders substituted once, at registration, so every page's
 // footer names the running broker build without a further request.
 const (
@@ -109,6 +114,8 @@ func (d *dashboardServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/dashboard/users", d.requireAuth(servePage(d.renderPage(usersHTML))))
 	mux.HandleFunc("GET /admin/dashboard/dashboard.js", d.requireAuth(serveAsset("text/javascript; charset=utf-8", dashboardJS)))
 	mux.HandleFunc("GET /admin/dashboard/dashboard.css", d.requireAuth(serveAsset("text/css; charset=utf-8", dashboardCSS)))
+	// The sign-in page shows the icon too, so it is served without a session.
+	mux.HandleFunc("GET /admin/dashboard/favicon.svg", serveAsset("image/svg+xml", dashboardFavicon))
 	mux.HandleFunc("GET /admin/api/dashboard/overview", d.requireAuth(d.overview))
 	mux.HandleFunc("GET /admin/api/dashboard/sessions", d.requireAuth(d.listSessions))
 	mux.HandleFunc("GET /admin/api/dashboard/relays", d.requireAuth(d.relaysPanel))
