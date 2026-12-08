@@ -553,7 +553,7 @@ const telemetrySessionDefaultOrder = `last_seen_at DESC, session_id`
 // session row columns, NULL where a session has no value for the column.
 // Text sorts under the "C" collation so it matches Go's byte order.
 var sessionSortSQL = map[string]string{
-	"status":      `(CASE WHEN failed THEN 'failed' WHEN succeeded THEN 'succeeded' WHEN attempted THEN 'attempting' ELSE 'seen' END) COLLATE "C"`,
+	"status":      telemetrySessionBadge + ` COLLATE "C"`,
 	"failure":     `NULLIF(concat_ws(' ', NULLIF(failure_stage, ''), NULLIF(failure_reason, '')), '') COLLATE "C"`,
 	"session":     `NULLIF(session_id, '') COLLATE "C"`,
 	"client":      `NULLIF(client_id, '') COLLATE "C"`,
@@ -570,10 +570,21 @@ var sessionSortSQL = map[string]string{
 	"data":           `NULLIF(bytes_sent + bytes_received, 0)`,
 }
 
+// telemetrySessionBadge is sessionBadge in SQL. $3 is the window's upper
+// bound, which is now, so the heartbeat threshold is the one the queriers'
+// active flag uses.
+var telemetrySessionBadge = fmt.Sprintf(`(CASE
+		WHEN failed THEN 'failed'
+		WHEN NOT succeeded AND attempted THEN 'attempting'
+		WHEN NOT terminal AND last_heartbeat_at > $3::timestamptz - interval '%d seconds' THEN 'active'
+		WHEN succeeded THEN 'ended'
+		ELSE 'seen' END)`, int(activeSessionTimeout.Seconds()))
+
 // telemetryTrimmed is strings.TrimSpace for the ASCII whitespace telemetry
-// values can carry.
+// values can carry. The vertical tab is written in octal: Postgres escape
+// strings have no \v, and would read it as the letter.
 func telemetryTrimmed(column string) string {
-	return `btrim(` + column + `, E' \t\n\r\f\v')`
+	return `btrim(` + column + `, E' \t\n\r\f\013')`
 }
 
 // telemetryDeviceInfoLabel is deviceInfoLabel in SQL: manufacturer and model

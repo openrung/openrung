@@ -289,6 +289,13 @@ func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
 	records := parityTelemetryRecords(now)
+	// Device names that begin and end with whitespace-escape letters: trimming
+	// must leave them whole, or "vivo" would sort ahead of "samsung".
+	for i, manufacturer := range []string{"vivo", "samsung", "tecno"} {
+		id := fmt.Sprintf("device-%d", i)
+		records = append(records, dashboardRecord(now.Add(-time.Duration(10+i)*time.Minute), id, "connection_succeeded", "client-"+id, "session-"+id, "",
+			map[string]string{"device_manufacturer": manufacturer, "device_model": "v"}, nil))
+	}
 	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
 		t.Fatalf("write telemetry: %v", err)
 	}

@@ -342,7 +342,8 @@ alongside the page so clients can render pagination controls; an offset past
 the end returns an empty page rather than an error.
 
 `sort` orders the whole window by one of the table's columns before it is
-paged: `status`, `failure`, `session`, `client`, `device`, `app_version`,
+paged: `status` (the badge shown: active, attempting, ended, failed or
+seen), `failure`, `session`, `client`, `device`, `app_version`,
 `source_ip`, `location`, `relay` (the relay ID), `last_heartbeat`, `started`,
 `duration` or `data`. `order` is `asc` or `desc` (default `desc`) and is only
 accepted with `sort`. Sessions with no value for the column come last in

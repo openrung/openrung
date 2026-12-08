@@ -903,10 +903,10 @@ func TestRelayDisplayResolverCarriesLabelAndClass(t *testing.T) {
 func TestSortSessions(t *testing.T) {
 	at := func(minutes int) time.Time { return time.Date(2026, 6, 24, 12, minutes, 0, 0, time.UTC) }
 	sessions := []sessionSummary{ // default order: newest last-seen first
-		{SessionID: "a", LastSeenAt: at(4), DurationMS: 50, City: "Lyon", Country: "France"},
-		{SessionID: "b", LastSeenAt: at(3)},
-		{SessionID: "c", LastSeenAt: at(2), DurationMS: 900, Country: "Chile"},
-		{SessionID: "d", LastSeenAt: at(1), DurationMS: 50, City: "Lyon", Country: "France"},
+		{SessionID: "a", LastSeenAt: at(4), DurationMS: 50, City: "Lyon", Country: "France", Status: "succeeded"},
+		{SessionID: "b", LastSeenAt: at(3), Status: "failed"},
+		{SessionID: "c", LastSeenAt: at(2), DurationMS: 900, Country: "Chile", Status: "succeeded", Active: true},
+		{SessionID: "d", LastSeenAt: at(1), DurationMS: 50, City: "Lyon", Country: "France", Status: "succeeded"},
 	}
 	for name, want := range map[string]string{
 		"duration asc":  "adcb",
@@ -914,7 +914,10 @@ func TestSortSessions(t *testing.T) {
 		"location asc":  "cadb",
 		"location desc": "adcb",
 		"session desc":  "dcba",
-		" asc":          "abcd",
+		// The status column sorts by its badge: active, ended, failed.
+		"status asc":  "cadb",
+		"status desc": "badc",
+		" asc":        "abcd",
 	} {
 		key, direction, _ := strings.Cut(name, " ")
 		sorted := append([]sessionSummary{}, sessions...)

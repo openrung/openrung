@@ -100,7 +100,7 @@ func sessionSortText(parts ...string) sessionSortValue {
 // sessionSortKeys maps each sortable column of the sessions page to the value
 // it sorts by. sessionSortSQL carries the same definitions for Postgres.
 var sessionSortKeys = map[string]func(sessionSummary) sessionSortValue{
-	"status":      func(s sessionSummary) sessionSortValue { return sessionSortText(s.Status) },
+	"status":      func(s sessionSummary) sessionSortValue { return sessionSortText(sessionBadge(s)) },
 	"failure":     func(s sessionSummary) sessionSortValue { return sessionSortText(s.FailureStage, s.FailureReason) },
 	"session":     func(s sessionSummary) sessionSortValue { return sessionSortText(s.SessionID) },
 	"client":      func(s sessionSummary) sessionSortValue { return sessionSortText(s.ClientID) },
@@ -118,6 +118,21 @@ var sessionSortKeys = map[string]func(sessionSummary) sessionSortValue{
 	"started":  func(s sessionSummary) sessionSortValue { return sessionSortValue{num: s.StartedAt.UnixMicro()} },
 	"duration": func(s sessionSummary) sessionSortValue { return sessionSortValue{num: s.DurationMS} },
 	"data":     func(s sessionSummary) sessionSortValue { return sessionSortValue{num: s.BytesSent + s.BytesReceived} },
+}
+
+// sessionBadge is the label the sessions page shows for a session's status:
+// live sessions read "active", finished successful ones "ended", and failed,
+// still-connecting or merely seen ones keep their status.
+func sessionBadge(s sessionSummary) string {
+	switch {
+	case s.Status == "failed" || s.Status == "attempting":
+		return s.Status
+	case s.Active:
+		return "active"
+	case s.Status == "succeeded":
+		return "ended"
+	}
+	return s.Status
 }
 
 // sessionSortNames lists the accepted sort values for error messages.
