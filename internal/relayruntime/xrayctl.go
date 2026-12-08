@@ -156,6 +156,90 @@ func (a *XrayAPI) ListUsers(ctx context.Context) ([]Credential, error) {
 	return users, nil
 }
 
+// XrayUsage is one reading of the counters BuildXrayConfig turns on with
+// UsageStats.
+type XrayUsage struct {
+	// Online lists the user labels (emails) with at least one live
+	// connection.
+	Online []string
+	// BytesUp and BytesDown are the relay inbound's traffic since xray
+	// started: received from clients and sent to them.
+	BytesUp, BytesDown int64
+}
+
+// XrayUsageReader reads xray's usage counters. XrayAPI implements it; a user
+// manager that does not simply has no usage to report.
+type XrayUsageReader interface {
+	Usage(ctx context.Context) (XrayUsage, error)
+}
+
+const (
+	xrayOnlineStatPrefix = "user>>>"
+	xrayOnlineStatSuffix = ">>>online"
+	xrayInboundStatBase  = "inbound>>>" + XrayInboundTag + ">>>traffic>>>"
+)
+
+// Usage reads the connected users and the relay inbound's traffic totals.
+func (a *XrayAPI) Usage(ctx context.Context) (XrayUsage, error) {
+	var usage XrayUsage
+	out, err := a.run(ctx, "statsgetallonlineusers", "-s", a.Addr)
+	if err != nil {
+		return usage, fmt.Errorf("xray api statsgetallonlineusers: %w", err)
+	}
+	var online struct {
+		Users []string `json:"users"`
+	}
+	if err := decodeXrayAPIJSON(out, &online); err != nil {
+		return usage, fmt.Errorf("xray api statsgetallonlineusers: %w", err)
+	}
+	for _, name := range online.Users {
+		// Listed by stat name, "user>>>EMAIL>>>online".
+		name = strings.TrimSuffix(strings.TrimPrefix(name, xrayOnlineStatPrefix), xrayOnlineStatSuffix)
+		if name != "" {
+			usage.Online = append(usage.Online, name)
+		}
+	}
+
+	out, err = a.run(ctx, "statsquery", "-s", a.Addr, "-pattern", xrayInboundStatBase)
+	if err != nil {
+		return usage, fmt.Errorf("xray api statsquery: %w", err)
+	}
+	var traffic struct {
+		Stat []struct {
+			Name string `json:"name"`
+			// An int64 that protobuf JSON may print as a number or a string,
+			// and omits when zero.
+			Value json.Number `json:"value"`
+		} `json:"stat"`
+	}
+	if err := decodeXrayAPIJSON(out, &traffic); err != nil {
+		return usage, fmt.Errorf("xray api statsquery: %w", err)
+	}
+	for _, stat := range traffic.Stat {
+		value, _ := stat.Value.Int64()
+		switch stat.Name {
+		case xrayInboundStatBase + "uplink":
+			usage.BytesUp = value
+		case xrayInboundStatBase + "downlink":
+			usage.BytesDown = value
+		}
+	}
+	return usage, nil
+}
+
+// decodeXrayAPIJSON parses the JSON an `xray api` subcommand prints after any
+// diagnostics: from the first brace, so a stray log line cannot break it.
+func decodeXrayAPIJSON(out string, into any) error {
+	body := out
+	if i := strings.Index(body, "{"); i >= 0 {
+		body = body[i:]
+	}
+	if err := json.Unmarshal([]byte(body), into); err != nil {
+		return fmt.Errorf("parse %q: %w", strings.TrimSpace(out), err)
+	}
+	return nil
+}
+
 func (a *XrayAPI) run(ctx context.Context, args ...string) (string, error) {
 	path := a.Path
 	if path == "" {

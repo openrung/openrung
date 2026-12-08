@@ -50,10 +50,11 @@ func (b *BrokerClient) Register(ctx context.Context, req relay.RegisterRequest) 
 // serve that VLESS credential from now on; the response reports the
 // credential the directory serves after the call (empty from a broker that
 // predates rotation). A pruned relay yields an APIError with status 404 that
-// IsRelayNotFound recognizes.
-func (b *BrokerClient) Heartbeat(ctx context.Context, id, leaseToken, clientID string) (relay.HeartbeatResponse, error) {
+// IsRelayNotFound recognizes. A non-nil usage is the relay's usage report for
+// the operator's usage page.
+func (b *BrokerClient) Heartbeat(ctx context.Context, id, leaseToken, clientID string, usage *relay.UsageReport) (relay.HeartbeatResponse, error) {
 	var resp relay.HeartbeatResponse
-	err := b.postJSON(ctx, relayHeartbeatPathBase+id+"/heartbeat", relay.HeartbeatRequest{OK: true, LeaseToken: leaseToken, ClientID: clientID}, &resp)
+	err := b.postJSON(ctx, relayHeartbeatPathBase+id+"/heartbeat", relay.HeartbeatRequest{OK: true, LeaseToken: leaseToken, ClientID: clientID, Usage: usage}, &resp)
 	return resp, err
 }
 

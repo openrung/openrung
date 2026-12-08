@@ -126,6 +126,10 @@ func run() error {
 	// crash-loop (an ordinary, visible outage) rather than serve unsigned relay
 	// lists, which healthz and old clients would never notice while every
 	// verifying client silently lost discovery.
+	relayUsagePageURL := strings.TrimSpace(os.Getenv("OPENRUNG_RELAY_USAGE_PAGE_URL"))
+	if err := broker.ValidateRelayUsagePageURL(relayUsagePageURL); err != nil {
+		return fmt.Errorf("OPENRUNG_RELAY_USAGE_PAGE_URL: %w", err)
+	}
 	signingSeed, err := broker.ParseSigningSeed(os.Getenv("OPENRUNG_RELAY_SIGNING_KEY"))
 	if err != nil {
 		return err
@@ -220,6 +224,10 @@ func run() error {
 		MaxLeasesPerUser:           maxLeasesPerUser,
 		MaxLeasesPerRelay:          maxLeasesPerRelay,
 		SourceClassifier:           sourceClassifier,
+		RelayUsagePageURL:          relayUsagePageURL,
+	}
+	if relayUsagePageURL != "" {
+		slog.Info("relay usage page enabled", "url", relayUsagePageURL)
 	}
 	if len(userTokenKey) > 0 {
 		slog.Info("client user authentication enabled")

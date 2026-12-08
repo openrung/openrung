@@ -777,6 +777,72 @@ starts its lease syncer only when the echo is present, so a broker that
 predates leases leaves the relay serving the shared credential alone. The
 capability is private registration state and never appears in relay lists.
 
+### Relay usage page
+
+A relay can show its operator what it is doing. The relay is the source of
+every usage number; the broker stores none of them.
+
+A relay that manages its xray counts, in memory, the per-client credentials
+it has seen connected and the traffic it has carried, and adds the totals to
+its heartbeat as an optional `usage` object:
+
+```json
+"usage": {
+  "uptime_s": 4920,
+  "read_age_s": 12,
+  "people": 41,
+  "online_now": 3,
+  "bytes_up": 2000000000,
+  "bytes_down": 16500000000
+}
+```
+
+Times are ages in seconds, measured by the relay when it sends the report,
+never clock readings: the broker places them on its own clock from the
+report's arrival, so the relay's clock does not matter. `uptime_s` is how
+long ago the relay process started counting; every counter restarts from zero
+with it. `read_age_s` is how long ago the relay last read its counters
+successfully: while a read fails it keeps sending its latest reading, so this
+age, not the heartbeat's arrival, is how old the numbers are. `people` is the
+number of distinct per-client credentials seen connected and is an estimate:
+one client can hold more than one credential over time, and clients on the
+shared credential are not counted. `online_now` is the number connected at
+that last read. Both are omitted by a relay that cannot count connected
+credentials — xray tells them apart only when clients connect to it directly,
+not through the relay's connection observer or a WSS sidecar on loopback —
+and such a relay reports traffic only. `bytes_up` is traffic received from
+clients, `bytes_down` traffic sent to
+them. A relay that predates the field omits it, and a broker that predates it
+ignores it. `OPENRUNG_USAGE_STATS=off` on the relay turns the counting off.
+
+The broker keeps each relay's latest report in memory only, and only from a
+heartbeat that presented the lease token of an identity-bearing registration.
+A report with a negative counter or age, or a reading older than the relay's
+own uptime, is dropped and logged (at most hourly per relay). A broker restart forgets every report until the next
+heartbeat. The numbers are self-reported: they are shown on the page below
+and used for nothing else — not ranking, not the directory, not the operator
+dashboards.
+
+When the broker is configured with `OPENRUNG_RELAY_USAGE_PAGE_URL` (an
+`https` URL; plain `http` is accepted only for a loopback host), the
+response to an identity-bearing registration carries a private
+`dashboard_url`: `<that URL>/relay/<relay id>.<token>`, where the token is an
+HMAC of the relay ID under a key derived from the relay-list signing seed.
+Like `lease_token` it is returned only by the registration endpoint and never
+appears in relay lists. The link is stable for as long as the relay ID and
+the signing seed are; there is no per-relay revocation.
+
+`GET /relay/{id}.{token}` serves the page: whether the relay is registered,
+the broker's latest reachability result for its endpoint and access address
+(with the registered port and the access address's family), its version, and
+its latest usage report (kept for a week after the last heartbeat, so an
+offline relay's page still shows it). Numbers read more than a few minutes
+ago are marked as possibly out of date, whether or not the relay is still
+heartbeating. The page names no address. A wrong or missing token is a `404`. Responses are `no-store` with
+`Referrer-Policy: no-referrer`, and the route is rate limited per client.
+Without `OPENRUNG_RELAY_USAGE_PAGE_URL` the route is not registered and no
+link is handed out.
+
 ### Inbound reachability probe
 
 A direct-transport relay registers and heartbeats over connections it opens

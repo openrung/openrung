@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta http-equiv="refresh" content="{{.Refresh}}">
+  <title>{{.Name}} · OpenRung relay</title>
+  <style>
+    :root{color-scheme:dark;--bg:#06100a;--panel:#0b1710;--panel2:#0e1d14;--line:#1e4b2d;--green:#55e27b;--text:#e7f5eb;--muted:#89a994;--red:#ff7078;--amber:#f0bb53}
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(circle at 85% -10%,#133d20 0,transparent 35%),var(--bg);color:var(--text);font:15px ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;min-height:100vh}
+    main{width:100%;max-width:760px;margin:0 auto;padding:28px 16px 48px}
+    .brand{display:flex;align-items:center;gap:11px;margin-bottom:26px}
+    .brand svg{width:30px;height:30px;flex:none;color:var(--green)}
+    .brand b{display:block;font-size:15px;letter-spacing:.06em;color:var(--green)}
+    .brand small{display:block;color:var(--muted);font-size:11px;letter-spacing:.14em;text-transform:uppercase;margin-top:2px}
+    h1{font-size:22px;margin:0 0 10px;overflow-wrap:anywhere}
+    .state{display:flex;flex-wrap:wrap;gap:8px 18px;color:var(--muted);font-size:13px;margin-bottom:22px}
+    .state b{font-weight:600;color:var(--text)}
+    .good{color:var(--green)!important}.bad{color:var(--red)!important}.warn{color:var(--amber)!important}
+    .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
+    .card{border:1px solid var(--line);background:linear-gradient(145deg,var(--panel2),var(--panel));border-radius:4px;padding:18px}
+    .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+    .value{font-size:30px;font-weight:700;margin-top:8px;color:var(--green);overflow-wrap:anywhere}
+    .sub{color:var(--muted);font-size:12px;margin-top:6px}
+    .note{border:1px solid var(--line);border-left:3px solid var(--amber);background:var(--panel);border-radius:3px;padding:12px 14px;margin:0 0 14px;font-size:13px}
+    .foot{color:var(--muted);font-size:12px;line-height:1.6;margin-top:22px}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M8 3v26M24 3v26M8 9h16M8 16h16M8 23h16"/></svg>
+      <div><b>OPENRUNG</b><small>Your relay</small></div>
+    </div>
+
+    <h1>{{.Name}}</h1>
+    <div class="state">
+      {{if .Online}}<span><b class="good">● online</b></span>{{else}}<span><b class="bad">● offline</b></span>{{end}}
+      {{if eq .Reachable "yes"}}<span>port {{.Port}}: <b class="good">reachable</b></span>{{end}}
+      {{if eq .Reachable "no"}}<span>port {{.Port}}: <b class="bad">not reachable</b></span>{{end}}
+      {{if eq .AccessReachable "yes"}}<span>{{.AccessFamily}} access address: <b class="good">reachable</b></span>{{end}}
+      {{if eq .AccessReachable "no"}}<span>{{.AccessFamily}} access address: <b class="warn">not reachable</b></span>{{end}}
+      {{if .Version}}<span>relay <b>{{.Version}}</b></span>{{end}}
+    </div>
+
+    {{if not .Online}}<p class="note">The broker has not heard from this relay in the last few minutes, so nobody is being sent to it. Check that the server is up and the relay is running.</p>{{end}}
+    {{if eq .Reachable "no"}}<p class="note">The broker cannot connect to this relay on TCP {{.Port}}, so nobody is being sent to it. Open inbound TCP {{.Port}} in your provider's firewall.</p>{{end}}
+    {{if eq .AccessReachable "no"}}<p class="note">The relay is serving, but its {{.AccessFamily}} access address does not accept connections on TCP {{.Port}}. {{if eq .AccessFamily "IPv6"}}Open inbound TCP {{.Port}} for IPv6 (::/0) in your provider's firewall.{{else}}Check that the address is still attached to this server and that your provider's firewall allows inbound TCP {{.Port}} to it.{{end}}</p>{{end}}
+    {{if and .HasUsage .Online .Stale}}<p class="note">The relay last counted the numbers below at {{.Counted}} and has not refreshed them since, so they may be out of date. Its log says why (look for "usage counters").</p>{{end}}
+
+    {{if .HasUsage}}
+    <div class="cards">
+      {{if .HasPeople}}
+      <div class="card">
+        <div class="label">People helped</div>
+        <div class="value">about {{.People}}</div>
+        <div class="sub">since {{.Since}}</div>
+      </div>
+      {{end}}
+      <div class="card">
+        <div class="label">Data carried</div>
+        <div class="value">{{.Data}}</div>
+        <div class="sub">{{.DataDown}} to people · {{.DataUp}} from them{{if not .HasPeople}} · since {{.Since}}{{end}}</div>
+      </div>
+      {{if .HasPeople}}
+      <div class="card">
+        <div class="label">{{if .Stale}}Connected at last count{{else}}Connected now{{end}}</div>
+        <div class="value">{{.OnlineNow}}</div>
+        <div class="sub">counted {{.Counted}}</div>
+      </div>
+      {{end}}
+    </div>
+    <p class="foot">Thank you for running this relay. These numbers are counted by the relay itself, last at {{.Counted}}, and start again from zero each time it restarts or updates. {{if .HasPeople}}"People" is an estimate: it counts the personal access keys seen connected, and one person can use more than one over time.{{else}}This relay cannot count people the way it is set up, so only data is shown.{{end}} The page refreshes every minute. Anyone with this link can see this page, so share it only with people you want to see it.</p>
+    {{else}}
+    <p class="foot">{{if .Online}}This relay has not sent usage numbers yet. They arrive within a couple of minutes of the relay starting; a relay on an older version sends none, and re-running the install command updates it.{{else}}No usage numbers are held for this relay.{{end}} Anyone with this link can see this page, so share it only with people you want to see it.</p>
+    {{end}}
+  </main>
+</body>
+</html>
