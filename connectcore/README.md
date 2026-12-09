@@ -74,6 +74,12 @@ A `SpecRuntime` is proxy mode only: a connect in TUN mode fails at the
 `tunnel_runtime` stage before anything is dialed, and split-tunnel rules do
 not reach it. Mobile hosts keep their own runtime through `MobileHost`.
 
+A host that embeds the engine in another application identifies itself with
+`PlatformSDKAndroid` or `PlatformSDKIOS` in `Engine.Platform`. Like
+`PlatformCLI`, these send no platform header and label the engine's telemetry
+through the `platform` attribute, so such a session is not counted as an
+OpenRung app.
+
 ## Diagnostics
 
 The engine also keeps a bounded in-memory diagnostic log (`diagnostics.go`)

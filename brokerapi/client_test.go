@@ -511,33 +511,6 @@ func TestSendTelemetryUsesSharedPolicy(t *testing.T) {
 	assertHeader(t, gotHeader, "X-OpenRung-Client-ID", "c")
 }
 
-// The SDK platforms must not be counted as the OpenRung mobile apps: they send
-// the application version and the identity pair, and none of the headers that
-// name a platform.
-func TestSDKPlatformsSendNoPlatformHeader(t *testing.T) {
-	for _, platform := range []Platform{PlatformSDKAndroid, PlatformSDKIOS} {
-		t.Run(string(platform), func(t *testing.T) {
-			var gotHeader http.Header
-			api := NewClient(&http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				gotHeader = request.Header.Clone()
-				return response(request, http.StatusNoContent, ""), nil
-			})}, Options{AppVersion: "2.0.0", Platform: platform, PlatformVersion: "35"})
-			if err := api.SendTelemetry(context.Background(), "http://127.0.0.1:8080", []TelemetryEvent{{
-				ClientID: "c", SessionID: "s",
-			}}); err != nil {
-				t.Fatal(err)
-			}
-			assertHeader(t, gotHeader, "X-OpenRung-App-Version", "2.0.0")
-			assertHeader(t, gotHeader, "X-OpenRung-Client-ID", "c")
-			for _, name := range []string{"X-OpenRung-Desktop", "X-OpenRung-RN", "X-OpenRung-Android-API", "X-OpenRung-iOS-Version"} {
-				if got := gotHeader.Get(name); got != "" {
-					t.Fatalf("%s = %q; an SDK platform must send no platform header", name, got)
-				}
-			}
-		})
-	}
-}
-
 func TestSendTelemetryValidatesBatchIdentityAndLimits(t *testing.T) {
 	api := NewClient(&http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		return response(request, http.StatusNoContent, ""), nil

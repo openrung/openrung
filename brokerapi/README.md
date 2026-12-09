@@ -9,11 +9,7 @@ and iOS gomobile bindings all use one implementation of:
 - hostname-verified Azure TLS, with a provider-bound SNI-less last fallback;
 - relay-list signature and freshness verification;
 - secure broker URL enforcement;
-- identity, application, platform, and no-store request headers (the
-  `Platform` values for the OpenRung apps each select one fixed header;
-  `PlatformSDKAndroid` and `PlatformSDKIOS`, for the engine embedded in
-  another application, select none, so such a request is not counted as an
-  OpenRung app);
+- identity, application, platform, and no-store request headers;
 - redirect refusal;
 - relay discovery and front racing;
 - telemetry, WSS-ticket, and health-probe requests;

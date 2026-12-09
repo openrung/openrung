@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,6 +136,11 @@ type specTestRuntime struct {
 	launch func(ctx context.Context, spec TunnelSpec) error
 	// withoutDialer makes RunSpec return runs that break the seam's contract.
 	withoutDialer bool
+	// stopGate, when set, holds every Stop until it is closed, the way a core
+	// can take its whole grace to stop; stopping receives one token per Stop
+	// that is being held.
+	stopGate chan struct{}
+	stopping chan struct{}
 }
 
 func newSpecTestRuntime(t *testing.T) *specTestRuntime {
@@ -181,6 +187,21 @@ func (rt *specTestRuntime) setSilent(outbound string, silent bool) {
 	rt.mu.Unlock()
 }
 
+// holdStops makes every later Stop block until release is called. stopping
+// delivers a token when a Stop starts waiting. release is idempotent and is
+// also run at cleanup, so a held Stop never outlives the test.
+func (rt *specTestRuntime) holdStops(t *testing.T) (stopping <-chan struct{}, release func()) {
+	t.Helper()
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	rt.mu.Lock()
+	rt.stopGate, rt.stopping = gate, entered
+	rt.mu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	return entered, release
+}
+
 func (rt *specTestRuntime) isSilent(outbound string) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -217,6 +238,16 @@ func (r *specTestRun) Stop(grace time.Duration) error {
 	r.mu.Lock()
 	r.stops = append(r.stops, grace)
 	r.mu.Unlock()
+	r.rt.mu.Lock()
+	gate, stopping := r.rt.stopGate, r.rt.stopping
+	r.rt.mu.Unlock()
+	if gate != nil {
+		select {
+		case stopping <- struct{}{}:
+		default:
+		}
+		<-gate
+	}
 	r.end(nil)
 	return nil
 }
@@ -439,7 +470,7 @@ func TestSpecRuntimeLadderIsDecidedByTheProbeThroughTheDialer(t *testing.T) {
 	relayA := relayAt("a", "JP", "Tokyo", "Japan", "127.0.0.10")
 	relayB := relayAt("b", "SG", "", "Singapore", "127.0.0.11")
 	e := newSpecEngine(t, relayA, relayB)
-	e.Platform = brokerapi.PlatformSDKAndroid
+	e.Platform = PlatformSDKAndroid
 	e.rt.setSilent("127.0.0.10:443", true)
 
 	occupied := occupyLoopbackPort(t)
@@ -715,6 +746,54 @@ func TestSpecRuntimeFailsOverMidSession(t *testing.T) {
 	if failed := e.telemetry.named("connection_failed"); len(failed) != 0 {
 		t.Fatalf("a failover ended the session: %+v", failed)
 	}
+}
+
+// While a recovery stops the run that failed, the host must not be handed
+// that run: stopping can take the whole grace, and a dial through a run that
+// is going away would look like a working connection. DialTunnel and
+// ActiveConnectionInfo report no tunnel from the moment the status says
+// connecting.
+func TestDialTunnelRefusesTheRunARecoveryIsStopping(t *testing.T) {
+	relayA := relayAt("a", "JP", "Tokyo", "Japan", "127.0.0.10")
+	relayB := relayAt("b", "SG", "", "Singapore", "127.0.0.11")
+	e := newSpecEngine(t, relayA, relayB)
+	e.healthTick = 5 * time.Millisecond
+	e.checkNetworkAlive = func(context.Context, []string) bool { return true }
+
+	e.connect(t)
+	waitForRelayLabel(t, e.Engine, "Tokyo, Japan")
+
+	stopping, release := e.rt.holdStops(t)
+	e.rt.setSilent("127.0.0.10:443", true)
+	select {
+	case <-stopping:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the recovery never stopped the failed run\nlogs:\n%s", logLines(e.Engine))
+	}
+
+	// The old run is still up: its Stop has not returned.
+	if status := e.State().Status; status != StatusConnecting {
+		t.Fatalf("status while the failed run is stopping = %s; want connecting", status)
+	}
+	if conn, err := e.DialTunnel(t.Context(), "tcp", "app.example:80"); !errors.Is(err, ErrTunnelNotConnected) {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatalf("DialTunnel while the failed run is stopping = %v; want ErrTunnelNotConnected", err)
+	}
+	if info, ok := e.ActiveConnectionInfo(); ok {
+		t.Fatalf("connection info while the failed run is stopping = %+v; want none", info)
+	}
+
+	release()
+	waitForRelayLabel(t, e.Engine, "Singapore")
+	conn, err := e.DialTunnel(t.Context(), "tcp", "app.example:80")
+	if err != nil {
+		t.Fatalf("DialTunnel after the recovery: %v", err)
+	}
+	_ = conn.Close()
+	e.disconnect(t)
+	e.assertNoSingBoxPath(t)
 }
 
 // A disconnect that lands while the runtime is still launching is a clean
@@ -1053,10 +1132,54 @@ func TestTunnelSpecOutboundAddress(t *testing.T) {
 	}
 }
 
+// The SDK platform values must not make a session look like an OpenRung app
+// to the broker: the engine's requests carry the application version and the
+// identity pair, and none of the headers that name a platform.
+func TestSDKPlatformsSendNoPlatformHeader(t *testing.T) {
+	for _, platform := range []brokerapi.Platform{PlatformSDKAndroid, PlatformSDKIOS} {
+		t.Run(string(platform), func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []http.Header
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				seen = append(seen, r.Header.Clone())
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(broker.Close)
+
+			e := newSpecEngine(t, relayAt("a", "JP", "Tokyo", "Japan", "127.0.0.10"))
+			e.Platform = platform
+			if err := e.Connect(broker.URL, "", ""); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			waitForRelayLabel(t, e.Engine, "Tokyo, Japan")
+			e.disconnect(t)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(seen) == 0 {
+				t.Fatal("the engine made no broker request")
+			}
+			for _, header := range seen {
+				if header.Get("X-OpenRung-Client-ID") == "" || header.Get("X-OpenRung-App-Version") == "" {
+					t.Fatalf("request lacks the identity or application version: %v", header)
+				}
+				for _, name := range []string{"X-OpenRung-Desktop", "X-OpenRung-RN", "X-OpenRung-Android-API", "X-OpenRung-iOS-Version"} {
+					if got := header.Get(name); got != "" {
+						t.Fatalf("%s = %q; an SDK platform must send no platform header", name, got)
+					}
+				}
+			}
+		})
+	}
+}
+
 // The SDK platform values name an embedded engine, not the OpenRung mobile
 // apps: the mobile TUN host contract refuses them.
 func TestSDKPlatformsAreNotMobileHosts(t *testing.T) {
-	for _, platform := range []brokerapi.Platform{brokerapi.PlatformSDKAndroid, brokerapi.PlatformSDKIOS} {
+	for _, platform := range []brokerapi.Platform{PlatformSDKAndroid, PlatformSDKIOS} {
 		t.Run(string(platform), func(t *testing.T) {
 			s, _, _ := mobileTestEngine(t)
 			if err := s.validateMobile(); err != nil {

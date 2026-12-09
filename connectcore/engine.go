@@ -92,6 +92,17 @@ var defaultGeoLookup = clienttelemetry.LookupGeoAttributes
 // newManager), which the broker stores as an ordinary free-form attribute.
 const PlatformCLI = brokerapi.Platform("cli")
 
+// PlatformSDKAndroid and PlatformSDKIOS identify an engine embedded in another
+// application, as opposed to the OpenRung apps. Like PlatformCLI they carry no
+// platform header and ride telemetry as the "platform" attribute. They are
+// deliberately not brokerapi's PlatformAndroid and PlatformIOS: those select
+// the headers that describe the OpenRung mobile apps, and the mobile host
+// contract (MobileHost) accepts only them.
+const (
+	PlatformSDKAndroid = brokerapi.Platform("sdk-android")
+	PlatformSDKIOS     = brokerapi.Platform("sdk-ios")
+)
+
 // coreState is the mutable slice of State the engine owns directly.
 type coreState struct {
 	details    *StateDetails

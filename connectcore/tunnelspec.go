@@ -88,8 +88,12 @@ type SpecRuntime interface {
 // run as ready once it has started, and decides the candidate with its own
 // start-up probe through this dialer, under the probe's own deadlines.
 //
-// DialContext must be safe for concurrent use, and must fail once the run has
-// stopped. Stopping the run closes the connections it handed out.
+// DialContext must be safe for concurrent use, must return promptly once its
+// context is done, and must fail once the run has stopped. The engine's probes
+// abandon a dial by cancelling its context when a request times out, so a
+// dialer that ignored the context would keep one goroutine per probe request
+// blocked until the run stopped. Stopping the run closes the connections it
+// handed out.
 type TunnelDialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }

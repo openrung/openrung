@@ -219,10 +219,14 @@ func (s *Engine) supervise(ctx context.Context, conn *connection, cur *candidate
 		// Keep the last relay label during recovery: the user sees connecting
 		// plus log lines, not a bogus disconnect.
 		s.setStatus(StatusConnecting, keepLabel, clearError)
-		cur.teardown()
+		// Retire the candidate before stopping it, as cleanupConn does: the
+		// stop can take its whole grace, and until it returns neither
+		// ActiveConnectionInfo nor DialTunnel may offer a run that is going
+		// away.
 		s.mu.Lock()
 		conn.active = nil
 		s.mu.Unlock()
+		cur.teardown()
 		// Let traffic fall back to the normal network during the reconnect gap
 		// instead of blackholing it against the dead loopback port.
 		s.releaseProxy(conn)

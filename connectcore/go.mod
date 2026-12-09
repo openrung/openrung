@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/gorilla/websocket v1.5.3
-	github.com/openrung/openrung/brokerapi v0.14.0
+	github.com/openrung/openrung/brokerapi v0.13.0
 	github.com/openrung/openrung/punchcore v0.2.0
 	github.com/openrung/openrung/wsscore v0.8.0
 	golang.org/x/sys v0.45.0
