@@ -4,6 +4,7 @@ package sdkcore
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -389,4 +390,57 @@ func TestSilentPathIsRecordedEvenIfTheApplicationGivesUpFirst(t *testing.T) {
 		t.Fatalf("the relayed backend received %d bytes for a connection the application had given up", len(got))
 	}
 	assertNextConnectionIsRelayed(t, h, relaySide)
+}
+
+// A destination may answer before it has read everything the application is
+// sending: an early error to a large upload, for one. The answer has to
+// reach the application even while the upload is backed up behind it.
+func TestEarlyAnswerIsDeliveredWhileAnUploadIsBackedUp(t *testing.T) {
+	hold := make(chan struct{})
+	defer close(hold)
+	h := newHarnessWith(t, func(s *SDK) { s.proxy.timing.firstByte = testWait })
+	h.direct[declaredHost] = newBackend(t, func(conn net.Conn, received func([]byte)) {
+		buffer := make([]byte, 16)
+		n, _ := conn.Read(buffer)
+		received(buffer[:n])
+		// Read nothing more, so the upload backs up, then answer.
+		time.Sleep(300 * time.Millisecond)
+		_, _ = conn.Write([]byte("early-answer"))
+		<-hold
+	})
+	h.start(ModeAuto, declaredHost)
+
+	conn := h.mustConnect(declaredHost)
+	go func() {
+		chunk := []byte("PUT /upload HTTP/1.1\r\n" + strings.Repeat("x", 1<<20))
+		for {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+	expect(t, conn, "early-answer")
+}
+
+// A connection opened on one network says nothing about the next. When it
+// fails after the network changed, the host is not recorded again and the
+// connection is not moved to a relay.
+func TestFailureOfAConnectionFromThePreviousNetworkIsIgnored(t *testing.T) {
+	h, directSide, relaySide := replayHarness(t, silentBackend)
+	h.sdk.UpdateNetworkState(NetworkState{Up: true, Fingerprint: "wifi"})
+
+	conn := h.mustConnect(declaredHost)
+	hello := testClientHello()
+	send(t, conn, hello)
+	eventually(t, "the ClientHello to reach the direct backend", func() bool {
+		return equalBytes(directSide.totalReceived(), hello)
+	})
+	// The network changes before the first-byte deadline of that connection.
+	h.sdk.UpdateNetworkState(NetworkState{Up: true, Fingerprint: "cellular"})
+
+	expectFailure(t, conn)
+	h.mustNotBeBlocked()
+	if connects, _, _ := h.engine.count(); connects != 0 || relaySide.connections() != 0 {
+		t.Fatal("a failure from the previous network involved the relay")
+	}
 }

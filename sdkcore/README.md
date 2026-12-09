@@ -102,7 +102,9 @@ continue. A reset in the opening seconds of such a connection still marks the
 host, so the next connection uses the relay; a reset later in a connection's
 life is treated as ordinary and marks nothing. Neither does anything that
 follows the application ending its own side of a connection, unless the
-backend then stays silent until the deadline.
+backend then stays silent until the deadline. A connection dialed before a
+network change marks nothing when it fails after it: it failed with its
+network, which says nothing about the host on the new one.
 
 The ClientHello parser (`clienthello.go`) is strict, and a doubt is a
 refusal. To keep the replayable case available, the proxy forwards nothing

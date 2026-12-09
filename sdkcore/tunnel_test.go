@@ -227,3 +227,44 @@ type fakeKey struct{}
 
 func (*fakeKey) PublicKey() ([]byte, error)  { return nil, nil }
 func (*fakeKey) Sign([]byte) ([]byte, error) { return nil, nil }
+
+// Stop must not return while a connect is still on its way into the engine:
+// that connect would begin a session on an engine nobody will stop again.
+func TestStopWaitsForAConnectInFlight(t *testing.T) {
+	h := newHarness(t)
+	h.engine.entered = make(chan struct{}, 1)
+	h.engine.gate = make(chan struct{})
+	h.start(ModeAlways, declaredHost)
+	select {
+	case <-h.engine.entered:
+	case <-time.After(testWait):
+		t.Fatal("the engine was never asked to connect")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		h.sdk.Stop()
+		close(stopped)
+	}()
+	// Give Stop every chance to reach the engine first.
+	time.Sleep(100 * time.Millisecond)
+	close(h.engine.gate)
+	select {
+	case <-stopped:
+	case <-time.After(testWait):
+		t.Fatal("Stop did not return")
+	}
+	eventually(t, "the connect to finish", func() bool {
+		connects, _, _ := h.engine.count()
+		return connects == 1
+	})
+
+	h.engine.mu.Lock()
+	defer h.engine.mu.Unlock()
+	if h.engine.connectedAfterStop {
+		t.Fatal("a connect began a session after the engine had been stopped")
+	}
+	if h.engine.stops != 1 {
+		t.Fatalf("engine stopped %d times, want 1", h.engine.stops)
+	}
+}

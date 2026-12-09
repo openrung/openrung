@@ -259,7 +259,14 @@ func (t *tunnel) networkChanged() {
 
 // stop ends the engine. Connections handed out through it are closed by the
 // engine's teardown.
+//
+// It marks the tunnel stopped under the lock connect holds across its call
+// into the engine. A connect already on its way in therefore finishes before
+// the engine is stopped, and is torn down with it; one that comes later sees
+// the mark. Without that, a connect could begin a session on an engine that
+// nobody would stop again.
 func (t *tunnel) stop() {
+	t.connecting.Lock()
 	t.mu.Lock()
 	t.stopped = true
 	if t.idle != nil {
@@ -269,6 +276,7 @@ func (t *tunnel) stop() {
 	close(t.changed)
 	t.changed = make(chan struct{})
 	t.mu.Unlock()
+	t.connecting.Unlock()
 	t.engine.Stop()
 }
 

@@ -52,6 +52,9 @@ const copyBufferSize = 32 << 10
 // until the connection ends. It owns app from here on.
 func (p *proxy) carry(app net.Conn, req request) {
 	sess := p.session.Load()
+	// Whatever this connection learns about the direct path, it learns about
+	// the network it started on.
+	epoch := sess.networkEpoch()
 	switch sess.route(req.host) {
 	case routeDirect:
 		upstream, err := p.dialDirect("tcp", req.address(), p.timing.plainDial)
@@ -74,7 +77,7 @@ func (p *proxy) carry(app net.Conn, req request) {
 		direct, err := p.dialDirect("tcp", req.address(), p.timing.directDial)
 		if err != nil {
 			// The direct connection never opened, so nothing was sent.
-			if !sess.directFailed(req.host) {
+			if !sess.directFailed(req.host, epoch) {
 				req.refuse(err)
 				_ = app.Close()
 				return
@@ -88,6 +91,7 @@ func (p *proxy) carry(app net.Conn, req request) {
 			return
 		}
 		c := p.newCarried(sess, app, req)
+		c.epoch = epoch
 		c.direct = direct
 		c.phase = phaseWatching
 		go c.pumpFromApp()
@@ -158,6 +162,9 @@ type carried struct {
 	app    net.Conn
 	req    request
 	opened time.Time
+	// epoch is the network epoch the direct connection was dialed in. A
+	// failure is recorded against the host only while it is still current.
+	epoch uint64
 
 	// mu guards the fields below. upstream is the write lock for whichever
 	// connection carries the application's bytes; it is taken while mu is
@@ -439,7 +446,7 @@ func (c *carried) openingEnded(err error) {
 	ours := c.phase == phaseEnded || c.appEOF
 	c.mu.Unlock()
 	if !ours {
-		c.sess.directFailed(c.req.host)
+		c.sess.directFailed(c.req.host, c.epoch)
 	}
 }
 
@@ -458,12 +465,20 @@ func (c *carried) directAnswered() bool {
 	c.held = nil
 	direct := c.direct
 	c.moved.Broadcast()
+	if len(held) == 0 {
+		// Nothing to release, so nothing to wait for. The pump may be in the
+		// middle of a write the destination is not reading, and it holds the
+		// write lock for as long as that takes: an answer that arrives
+		// meanwhile must not queue behind it. (With nothing held, a
+		// half-close has already been passed on by the pump itself.)
+		c.mu.Unlock()
+		return true
+	}
+	// Bytes are held only behind a complete ClientHello, and from then on
+	// the pump forwards nothing, so this lock is free or about to be.
 	c.upstream.Lock()
 	c.mu.Unlock()
-	var err error
-	if len(held) > 0 {
-		_, err = direct.Write(held)
-	}
+	_, err := direct.Write(held)
 	if err == nil && halfClose {
 		closeWrite(direct)
 	}
@@ -503,7 +518,7 @@ func (c *carried) directFailed(silence bool) {
 	c.mu.Unlock()
 
 	_ = direct.Close()
-	relayAllowed := record && c.sess.directFailed(c.req.host)
+	relayAllowed := record && c.sess.directFailed(c.req.host, c.epoch)
 	if !carryOver || !relayAllowed {
 		c.end(true)
 		return

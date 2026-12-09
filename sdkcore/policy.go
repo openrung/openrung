@@ -37,6 +37,9 @@ type session struct {
 	blocked map[string]struct{}
 	netSeen bool
 	netLast NetworkState
+	// epoch counts network changes. A direct connection belongs to the epoch
+	// it was dialed in.
+	epoch uint64
 }
 
 // publish records a state and, when it changed, queues it for the host.
@@ -83,17 +86,31 @@ func (s *session) route(host string) route {
 	return routeDirectFirst
 }
 
+// networkEpoch returns the current network epoch.
+func (s *session) networkEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epoch
+}
+
 // directFailed records that the direct path to a declared host failed, and
 // starts the relay connection the next connection to it will need. It reports
-// whether a relay may be used for this host now. While the platform says the
-// device has no network at all, a failure says nothing about the host, and
-// nothing is recorded.
-func (s *session) directFailed(host string) bool {
+// whether a relay may be used for this host now.
+//
+// epoch is the network epoch the failed connection was dialed in. A
+// connection from before a network change fails because its network is
+// gone, which says nothing about the host on the new one, so nothing is
+// recorded for it. Nothing is recorded either while the platform says the
+// device has no network at all.
+func (s *session) directFailed(host string, epoch uint64) bool {
 	if s == nil || s.mode != ModeAuto || !s.hosts.match(host) {
 		return false
 	}
 	s.mu.Lock()
-	if s.ended || (s.netSeen && !s.netLast.Up) {
+	if s.ended || epoch != s.epoch || (s.netSeen && !s.netLast.Up) {
 		s.mu.Unlock()
 		return false
 	}
@@ -103,8 +120,10 @@ func (s *session) directFailed(host string) bool {
 	return true
 }
 
+// reportFailure is the application's own report. It has no connection to
+// date it by, so it counts for the network in force when it arrives.
 func (s *session) reportFailure(host string) {
-	s.directFailed(host)
+	s.directFailed(host, s.networkEpoch())
 }
 
 // updateNetwork starts a new network epoch when the observation differs from
@@ -120,6 +139,7 @@ func (s *session) updateNetwork(state NetworkState) {
 	s.netSeen = true
 	s.netLast = state
 	if changed {
+		s.epoch++
 		s.blocked = make(map[string]struct{})
 	}
 	s.mu.Unlock()

@@ -178,6 +178,13 @@ type fakeEngine struct {
 	outcome connectcore.Status
 	// hold, when set, keeps a connect attempt at "connecting" until closed.
 	hold chan struct{}
+	// entered and gate, when set, announce a ConnectTarget call and keep it
+	// from proceeding until gate is closed.
+	entered chan struct{}
+	gate    chan struct{}
+	// connectedAfterStop records a connect that began a session on an engine
+	// that had already been stopped.
+	connectedAfterStop bool
 }
 
 func (e *fakeEngine) set(status connectcore.Status) {
@@ -197,8 +204,17 @@ func (e *fakeEngine) Stop() {
 }
 
 func (e *fakeEngine) ConnectTarget(string, connectcore.RelayTarget) error {
+	if e.entered != nil {
+		e.entered <- struct{}{}
+	}
+	if e.gate != nil {
+		<-e.gate
+	}
 	e.mu.Lock()
 	e.connects++
+	if e.stops > 0 {
+		e.connectedAfterStop = true
+	}
 	outcome, hold := e.outcome, e.hold
 	e.mu.Unlock()
 	e.set(connectcore.StatusPreparing)
@@ -272,6 +288,12 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil)
+}
+
+// newHarnessWith lets a test adjust the SDK before the proxy accepts anything.
+func newHarnessWith(t *testing.T, adjust func(*SDK)) *harness {
+	t.Helper()
 	h := &harness{
 		t:           t,
 		direct:      make(map[string]*backend),
@@ -288,6 +310,9 @@ func newHarness(t *testing.T) *harness {
 			h.mu.Unlock()
 			h.engine.sink = sink
 			return h.engine
+		}
+		if adjust != nil {
+			adjust(s)
 		}
 	})
 	if err != nil {
