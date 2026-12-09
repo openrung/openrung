@@ -3,6 +3,8 @@
 package sdkcore
 
 import (
+	"bufio"
+	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"net"
@@ -444,5 +446,37 @@ func TestRelayPathHasItsOwnFirstByteDeadline(t *testing.T) {
 	expectFailure(t, conn)
 	if waited := time.Since(started); waited < testTiming.relayFirstByte/2 || waited > 10*testTiming.relayFirstByte {
 		t.Fatalf("the connection ended after %s, want about %s", waited, testTiming.relayFirstByte)
+	}
+}
+
+// The destination of a CONNECT is its request target. A Host header that
+// leaves out the port, or names something else, changes nothing.
+func TestConnectTargetComesFromTheRequestLine(t *testing.T) {
+	h := newHarness(t)
+	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
+	endpoint := h.sdk.Proxy()
+	token := base64.StdEncoding.EncodeToString([]byte(endpoint.Username + ":" + endpoint.Password))
+
+	for _, hostHeader := range []string{"Host: " + undeclaredHost + "\r\n", "Host: other.example:8443\r\n", ""} {
+		conn, err := net.Dial("tcp", net.JoinHostPort(endpoint.Host, itoa(endpoint.Port)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		request := "CONNECT " + undeclaredHost + ":443 HTTP/1.1\r\n" + hostHeader + "Proxy-Authorization: Basic " + token + "\r\n\r\n"
+		if _, err := io.WriteString(conn, request); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(testWait))
+		response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("with %q: status %d, want 200", hostHeader, response.StatusCode)
+		}
+	}
+	if got := h.directDialCount(undeclaredHost); got != 3 {
+		t.Fatalf("%d dials to the request target, want 3", got)
 	}
 }

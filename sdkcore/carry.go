@@ -165,6 +165,10 @@ type carried struct {
 	// epoch is the network epoch the direct connection was dialed in. A
 	// failure is recorded against the host only while it is still current.
 	epoch uint64
+	// ctx ends with the connection, so a wait for the relay does not outlive
+	// a connection the application has already closed.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// mu guards the fields below. upstream is the write lock for whichever
 	// connection carries the application's bytes; it is taken while mu is
@@ -201,6 +205,7 @@ type carried struct {
 func (p *proxy) newCarried(sess *session, app net.Conn, req request) *carried {
 	c := &carried{p: p, sess: sess, app: app, req: req, opened: time.Now()}
 	c.moved = sync.NewCond(&c.mu)
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	return c
 }
 
@@ -530,7 +535,7 @@ func (c *carried) directFailed(silence bool) {
 // a ClientHello went out on the direct path it is sent again first; anything
 // the application sent since was never forwarded and follows it.
 func (c *carried) switchToRelay() {
-	relay, err := c.sess.tunnel.dial(context.Background(), c.req.address())
+	relay, err := c.sess.tunnel.dial(c.ctx, c.req.address())
 	if err != nil {
 		c.end(true)
 		return
@@ -631,6 +636,7 @@ func (c *carried) end(failed bool) {
 	c.held, c.sent = nil, nil
 	c.moved.Broadcast()
 	c.mu.Unlock()
+	c.cancel()
 
 	if direct != nil {
 		_ = direct.Close()

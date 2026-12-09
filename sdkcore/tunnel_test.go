@@ -3,6 +3,7 @@
 package sdkcore
 
 import (
+	"net"
 	"net/http"
 	"runtime"
 	"slices"
@@ -267,4 +268,29 @@ func TestStopWaitsForAConnectInFlight(t *testing.T) {
 	if h.engine.stops != 1 {
 		t.Fatalf("engine stopped %d times, want 1", h.engine.stops)
 	}
+}
+
+// A connection that is waiting for a relay stops waiting when the
+// application closes it: the relay is never dialed for it afterwards.
+func TestClosingAConnectionEndsItsWaitForTheRelay(t *testing.T) {
+	h := newHarness(t)
+	h.engine.hold = make(chan struct{})
+	// The direct path opens and is reset before anything is sent, so the
+	// connection is accepted and then waits to continue through the relay.
+	h.direct[declaredHost] = newBackend(t, func(conn net.Conn, _ func([]byte)) {
+		_ = conn.(*net.TCPConn).SetLinger(0)
+	})
+	h.start(ModeAuto, declaredHost)
+
+	conn := h.mustConnect(declaredHost)
+	eventually(t, "the engine to start connecting", func() bool { return h.sdk.State() == StateConnecting })
+	_ = conn.Close()
+	// Let the proxy see the close before the relay becomes available.
+	time.Sleep(100 * time.Millisecond)
+	close(h.engine.hold)
+	eventually(t, "the relay connection", func() bool { return h.sdk.State() == StateRelayed })
+	never(t, "a relay dial for the closed connection", func() bool {
+		_, _, dialed := h.engine.count()
+		return len(dialed) != 0
+	})
 }
