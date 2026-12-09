@@ -478,4 +478,13 @@ func TestRelayBlocksPeerToPeerTraffic(t *testing.T) {
 	if !waitForRoute(relay, xunlei, xrayBlockOutboundTag, 1) {
 		t.Fatalf("Xunlei domain was not routed to the blackhole; relay log:\n%s", relay.log)
 	}
+
+	// A BADBOX 2.0 command-and-control domain.
+	badbox := net.JoinHostPort("v.sustat.com", port)
+	if got := echoThrough(proxy, badbox, hello); len(got) != 0 {
+		t.Fatalf("a BADBOX domain reached a destination: %q", got)
+	}
+	if !waitForRoute(relay, badbox, xrayBlockOutboundTag, 1) {
+		t.Fatalf("BADBOX domain was not routed to the blackhole; relay log:\n%s", relay.log)
+	}
 }

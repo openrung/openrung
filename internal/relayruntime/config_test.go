@@ -303,10 +303,14 @@ func assertP2PBlock(t *testing.T, rules []any) {
 		case rule["port"] == p2pBlockPorts:
 			key = "port"
 		case rule["domain"] != nil:
-			if fmt.Sprint(rule["domain"]) != fmt.Sprint(p2pBlockDomains) {
-				t.Fatalf("domain rule = %v, want %v", rule["domain"], p2pBlockDomains)
+			switch fmt.Sprint(rule["domain"]) {
+			case fmt.Sprint(p2pBlockDomains):
+				key = "domain"
+			case fmt.Sprint(malwareBlockDomains):
+				key = "malware"
+			default:
+				t.Fatalf("unexpected domain rule %v", rule["domain"])
 			}
-			key = "domain"
 		default:
 			continue
 		}
@@ -315,7 +319,7 @@ func assertP2PBlock(t *testing.T, rules []any) {
 		}
 		found[key]++
 	}
-	for _, key := range []string{"protocol", "port", "domain"} {
+	for _, key := range []string{"protocol", "port", "domain", "malware"} {
 		if found[key] != 1 {
 			t.Fatalf("peer-to-peer %s rule appears %d times, want once: %v", key, found[key], rules)
 		}
@@ -343,8 +347,8 @@ func TestBuildXrayConfigBlocksP2PWithoutTheEgressGuard(t *testing.T) {
 		t.Fatalf("config is not JSON: %v", err)
 	}
 	rules := cfg["routing"].(map[string]any)["rules"].([]any)
-	if len(rules) != 3 {
-		t.Fatalf("unguarded config has %d rules, want the three peer-to-peer rules only: %v", len(rules), rules)
+	if len(rules) != 4 {
+		t.Fatalf("unguarded config has %d rules, want the three peer-to-peer rules and the malware rule only: %v", len(rules), rules)
 	}
 	assertP2PBlock(t, rules)
 }
