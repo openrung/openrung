@@ -238,6 +238,13 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 			"domain":      p2pBlockDomains,
 			"outboundTag": xrayBlockOutboundTag,
 		},
+		// Known malware command-and-control, refused on every relay.
+		map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{XrayInboundTag},
+			"domain":      malwareBlockDomains,
+			"outboundTag": xrayBlockOutboundTag,
+		},
 	)
 	if input.APIPort != 0 {
 		// The standard xray management layout: the "api" object registers the
