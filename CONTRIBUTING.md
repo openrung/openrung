@@ -9,9 +9,10 @@ OpenRung is licensed under the **GNU General Public License v3.0 or later**
 OpenRung mobile app (developed in its own repository) statically links
 [sing-box](https://github.com/SagerNet/sing-box), which is GPL-3.0-or-later.
 
-The shared Go modules (`brokerapi/`, `connectcore/`, `punchcore/` and
-`wsscore/`) are the exception: they are licensed under the **Mozilla Public
-License 2.0** (MPL-2.0); see the `LICENSE` in each of those directories.
+The shared Go modules (`brokerapi/`, `connectcore/`, `punchcore/`,
+`sdkcore/` and `wsscore/`) are the exception: they are licensed under the
+**Mozilla Public License 2.0** (MPL-2.0); see the `LICENSE` in each of those
+directories.
 
 By submitting a contribution, you agree that it is licensed under the license
 of the files it touches: MPL-2.0 in the shared Go modules, GPL-3.0-or-later
@@ -69,7 +70,7 @@ unambiguous:
 
 - Go: `// SPDX-License-Identifier: GPL-3.0-or-later`
 - Go in the shared modules (`brokerapi/`, `connectcore/`, `punchcore/`,
-  `wsscore/`): `// SPDX-License-Identifier: MPL-2.0`
+  `sdkcore/`, `wsscore/`): `// SPDX-License-Identifier: MPL-2.0`
 
 ## Third-party dependencies
 
@@ -78,3 +79,8 @@ app, a Docker image, or a server binary), update
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) accordingly. Do **not** vendor
 or patch MPL/GPL upstreams (e.g. Xray-core) in-tree without flagging it — that
 changes our source-disclosure obligations.
+
+`sdkcore/` is stricter, because applications under any license embed it: a
+module it links must be in `sdkcore/linked-modules.txt`, with a license that
+allows that, and nothing GPL may be linked at all. `sdkcore/license-gate.sh`
+enforces both in CI.

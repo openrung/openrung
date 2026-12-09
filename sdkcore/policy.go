@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package sdkcore
+
+import "sync"
+
+// route is where a new connection to a host starts.
+type route int
+
+const (
+	// routeDirect: direct, with no fallback. Every undeclared host, and
+	// everything while the SDK is stopped or off.
+	routeDirect route = iota
+	// routeDirectFirst: a declared host whose direct path has not failed on
+	// this network. Direct, watched, with the relay as the fallback.
+	routeDirectFirst
+	// routeRelay: a declared host in ModeAlways, or one whose direct path
+	// failed on this network. Relay only.
+	routeRelay
+)
+
+// session is one Start: the routing policy and the relay connection that go
+// with a configuration. The proxy outlives it.
+type session struct {
+	mode     Mode
+	hosts    *hostSet
+	tunnel   *tunnel // nil in ModeOff
+	notifier *notifier
+	onState  func(State)
+
+	mu      sync.Mutex
+	current State
+	ended   bool
+	// blocked holds the declared hosts whose direct path failed since the
+	// last network change. It is never persisted: what one network refuses
+	// says nothing about the next.
+	blocked map[string]struct{}
+	netSeen bool
+	netLast NetworkState
+}
+
+// publish records a state and, when it changed, queues it for the host.
+// StateIdle ends the session: nothing is published after it.
+func (s *session) publish(state State) {
+	s.mu.Lock()
+	if s.ended || s.current == state {
+		s.mu.Unlock()
+		return
+	}
+	s.current = state
+	if state == StateIdle {
+		s.ended = true
+	}
+	onState := s.onState
+	// Queued under the lock, so the host sees changes in the order they
+	// happened.
+	if onState != nil {
+		s.notifier.post(func() { onState(state) })
+	}
+	s.mu.Unlock()
+}
+
+func (s *session) state() State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current
+}
+
+// route decides how a new connection to host starts. Only the name decides:
+// an undeclared host is direct whatever else is true.
+func (s *session) route(host string) route {
+	if s == nil || s.mode == ModeOff || !s.hosts.match(host) {
+		return routeDirect
+	}
+	if s.mode == ModeAlways {
+		return routeRelay
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, blocked := s.blocked[normalizeHost(host)]; blocked {
+		return routeRelay
+	}
+	return routeDirectFirst
+}
+
+// directFailed records that the direct path to a declared host failed, and
+// starts the relay connection the next connection to it will need. It reports
+// whether a relay may be used for this host now. While the platform says the
+// device has no network at all, a failure says nothing about the host, and
+// nothing is recorded.
+func (s *session) directFailed(host string) bool {
+	if s == nil || s.mode != ModeAuto || !s.hosts.match(host) {
+		return false
+	}
+	s.mu.Lock()
+	if s.ended || (s.netSeen && !s.netLast.Up) {
+		s.mu.Unlock()
+		return false
+	}
+	s.blocked[normalizeHost(host)] = struct{}{}
+	s.mu.Unlock()
+	s.tunnel.need()
+	return true
+}
+
+func (s *session) reportFailure(host string) {
+	s.directFailed(host)
+}
+
+// updateNetwork starts a new network epoch when the observation differs from
+// the last one. The first observation is the baseline. Every observation is
+// passed to the engine, which keeps its own baseline.
+func (s *session) updateNetwork(state NetworkState) {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return
+	}
+	changed := s.netSeen && state != s.netLast
+	s.netSeen = true
+	s.netLast = state
+	if changed {
+		s.blocked = make(map[string]struct{})
+	}
+	s.mu.Unlock()
+	if s.tunnel == nil {
+		return
+	}
+	s.tunnel.engine.UpdateNetworkState(state)
+	if changed {
+		s.tunnel.networkChanged()
+	}
+}

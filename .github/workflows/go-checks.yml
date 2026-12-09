@@ -2,8 +2,8 @@ name: go-checks
 
 # Vet + test every Go module in the repo on each PR and push to main. This is
 # the compile/test gate for the module edges between the root module, the
-# nested brokerapi, connectcore, punchcore, and wsscore modules, and the two
-# Wails app modules. The app modules are tested through their Go service
+# nested brokerapi, connectcore, punchcore, sdkcore, and wsscore modules, and
+# the two Wails app modules. The app modules are tested through their Go service
 # subpackages only, not `./...`, which would require frontend/dist to exist;
 # the desktop app's package main is instead compile-checked by a Windows
 # cross-build over a placeholder dist. These checks are the normal PR gate for
@@ -296,6 +296,56 @@ jobs:
           go test ./persist/... ./directsetup/... ./volunteerservice/...
           go test version.go version_test.go
 
+  # The SDK core is a nested module with its own Go version: it links
+  # Xray-core, whose go.mod asks for a newer toolchain than the rest of the
+  # repository uses, so it gets a job of its own rather than a step in `go`.
+  sdkcore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdkcore/go.mod
+          cache-dependency-path: sdkcore/go.sum
+
+      - name: sdkcore module (vet + test)
+        working-directory: sdkcore
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+
+      # The module's product is a library for Android and iOS; nothing else
+      # here compiles it for a mobile target.
+      - name: sdkcore Android cross-check
+        working-directory: sdkcore
+        run: GOOS=android GOARCH=arm64 CGO_ENABLED=0 go vet ./...
+
+      # sdkcore is embedded in applications under any license. Fail when the
+      # build links a module under github.com/sagernet/ (released Xray-core
+      # does; the fork in sdkcore/go.mod does not) or any module that is not
+      # in the reviewed list.
+      - name: sdkcore license gate
+        run: sh sdkcore/license-gate.sh
+
+      # Same reason as the connectcore pins in the `go` job: a fetched
+      # sdkcore resolves its siblings through these requires, while this job
+      # compiles them from in-tree source.
+      - name: sdkcore sibling require pins
+        run: |
+          for sibling in brokerapi connectcore punchcore wsscore; do
+            version="v$(cat "$sibling/VERSION")"
+            require="$(cd sdkcore && go mod edit -json | \
+              jq -r --arg path "github.com/openrung/openrung/$sibling" \
+              '.Require[] | select(.Path == $path) | .Version')"
+            if [ "$require" != "$version" ]; then
+              echo "sdkcore/go.mod requires $sibling $require but $sibling/VERSION is $version; bump them together (docs/versioning.md)" >&2
+              exit 1
+            fi
+            echo "sdkcore requires $sibling $version (== $sibling/VERSION)"
+          done
+
   # A punchcore change that merges without a VERSION bump would never get a
   # punchcore/vX.Y.Z tag (punchcore-tag.yml triggers on VERSION changes), so
   # the mobile repo could never pin it. Enforce the bump at PR time and make
@@ -444,6 +494,53 @@ jobs:
             exit 1
           fi
           echo "connectcore/VERSION -> $version (will tag $tag on merge)"
+
+  # Keep the SDK core module releasable by requiring every non-documentation
+  # change to declare a fresh module version.
+  # Push-mode and the PR-only tag probe: see the note on punchcore-version.
+  sdkcore-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require a fresh VERSION when sdkcore changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+          else
+            oldrev="${{ github.event.before }}"
+            if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
+              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
+              exit 0
+            fi
+          fi
+          changed="$(git diff --name-only "$oldrev" HEAD -- sdkcore/ ':!sdkcore/README.md')"
+          if [ -z "$changed" ]; then
+            echo "sdkcore/ untouched"
+            exit 0
+          fi
+          if git diff --quiet "$oldrev" HEAD -- sdkcore/VERSION; then
+            echo "sdkcore/ changed without a sdkcore/VERSION bump:" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
+          version="$(tr -d '[:space:]' < sdkcore/VERSION)"
+          if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "invalid sdkcore/VERSION \"$version\" (want X.Y.Z)" >&2
+            exit 1
+          fi
+          tag="sdkcore/v$version"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "sdkcore/VERSION -> $version"
+            exit 0
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "sdkcore/VERSION is $version but $tag already exists; bump to a new version" >&2
+            exit 1
+          fi
+          echo "sdkcore/VERSION -> $version (will tag $tag on merge)"
 
   # Keep the independently consumable broker control-plane client releasable
   # by requiring every non-documentation change to declare a fresh version.

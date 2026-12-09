@@ -35,6 +35,7 @@ Shared Go modules are versioned separately from deployable applications:
 | `github.com/openrung/openrung/connectcore` | `connectcore/VERSION` | `connectcore/vX.Y.Z` | Terminal client and desktop app in this repository; pinned mobile engine bindings |
 | `github.com/openrung/openrung/punchcore` | `punchcore/VERSION` | `punchcore/vX.Y.Z` | Relay/hub and desktop code in this repository; pinned mobile punch bindings |
 | `github.com/openrung/openrung/wsscore` | `wsscore/VERSION` | `wsscore/vX.Y.Z` | Desktop client and relay sidecar in this repository; pinned Android and iOS WSS bindings |
+| `github.com/openrung/openrung/sdkcore` | `sdkcore/VERSION` | `sdkcore/vX.Y.Z` | The headless SDK host in this repository; pinned SDK bindings |
 
 These nested-module versions identify reusable code, not a running service or
 an application release. In-repository Go modules use local replacements so
@@ -69,11 +70,25 @@ namespace, and no workflow triggers on them anymore.
 
 **Modules: merge = release.** Except for a module `README.md`-only edit, a
 pull request that changes files in `brokerapi/`, `connectcore/`, `punchcore/`,
-or `wsscore/`
+`sdkcore/` or `wsscore/`
 must also advance that module's strict `X.Y.Z` `VERSION`; CI rejects a version
 whose nested tag already exists. After merge, the matching `*-tag` workflow
 creates `<module>/vX.Y.Z` on the merge commit. Consumers pin that tag rather
 than copying the implementation.
+
+A module that requires a sibling module (`connectcore` and `sdkcore` do) keeps
+each `require` in its `go.mod` equal to that sibling's `VERSION`; CI checks
+it. So a sibling release is followed through its dependents in the same pull
+request: bump the `require`, and with it the dependent's own `VERSION`.
+
+`sdkcore` also pins a tunnel core. It requires a released Xray-core version
+and replaces it with a tag of the `openrung/xray-core` fork, which carries one
+change on top of that release (see the comment in `sdkcore/go.mod`). A
+`replace` directive applies only in the main module of a build, so every
+module that links `sdkcore` into a binary repeats that line; `sdkcore`'s
+license gate (`sdkcore/license-gate.sh`) fails a build that does not. Moving
+to a newer Xray-core means a new fork tag on the new release, then the
+`require` and the `replace` together.
 
 **Applications: tag = release.** `VERSION` on `main` names the release being
 prepared; it advances in an ordinary reviewed PR (no bump is required just
