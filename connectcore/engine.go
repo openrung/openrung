@@ -1563,7 +1563,11 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 	case result := <-probeCh:
 		// A local stop already observed when verification finishes beats a
 		// remote-looking result (shipping TunnelStartupGuard tie semantics).
-		if res.mobileRun != nil {
+		// The same holds for a core reached through its dialer: its dials
+		// fail the moment it exits, so the probe's failure and the exit
+		// report can arrive together, and the exit must not be recorded
+		// against the relay or unlock its WSS fronts.
+		if res.mobileRun != nil || res.dialer != nil {
 			if err := res.ctx.Err(); err != nil {
 				return 0, err
 			}
@@ -1571,6 +1575,9 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 			case err := <-res.runDone:
 				if err == nil {
 					err = errors.New("engine stopped during verification")
+					if res.dialer != nil {
+						err = errors.New("tunnel core exited during internet verification")
+					}
 				}
 				return 0, markLocalCandidateError("tunnel_probe_process", err)
 			default:

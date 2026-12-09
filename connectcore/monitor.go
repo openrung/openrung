@@ -218,13 +218,13 @@ func (s *Engine) supervise(ctx context.Context, conn *connection, cur *candidate
 		s.notify(Notice{Kind: NoticeFailoverStarted, FromRelayID: oldRelayID, Reason: triggerReason})
 		// Keep the last relay label during recovery: the user sees connecting
 		// plus log lines, not a bogus disconnect.
-		s.setStatus(StatusConnecting, keepLabel, clearError)
-		// Retire the candidate before stopping it, as cleanupConn does: the
-		// stop can take its whole grace, and until it returns neither
-		// ActiveConnectionInfo nor DialTunnel may offer a run that is going
-		// away.
+		// Retire the candidate in the same step that publishes CONNECTING,
+		// and before stopping it (the stop can take its whole grace): from
+		// the moment a host can see the status, neither ActiveConnectionInfo
+		// nor DialTunnel may offer a run that is going away.
 		s.mu.Lock()
 		conn.active = nil
+		s.emitStatusLocked(StatusConnecting, keepLabel, clearError)
 		s.mu.Unlock()
 		cur.teardown()
 		// Let traffic fall back to the normal network during the reconnect gap

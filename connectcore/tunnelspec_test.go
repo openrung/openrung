@@ -796,6 +796,165 @@ func TestDialTunnelRefusesTheRunARecoveryIsStopping(t *testing.T) {
 	e.assertNoSingBoxPath(t)
 }
 
+// statusGate is a sink that holds the engine inside StateChanged the first
+// time it publishes the gated status after arm. StateChanged runs under the
+// engine's state lock, so a DialTunnel call made while the gate holds queues
+// behind the publish and sees exactly what the engine committed with that
+// status. Install it before Connect; the engine reads its sink unsynchronised.
+type statusGate struct {
+	*testSink
+	status  Status
+	armed   atomic.Bool
+	holding chan struct{}
+	release chan struct{}
+	// promotedAtPublish records whether the engine still had a promoted
+	// candidate at the instant it published the gated status. Read under the
+	// state lock the engine holds across StateChanged.
+	engine            *Engine
+	promotedAtPublish atomic.Bool
+}
+
+func gateStatus(e *specEngine, status Status) *statusGate {
+	gate := &statusGate{
+		testSink: e.Sink.(*testSink), status: status, engine: e.Engine,
+		holding: make(chan struct{}), release: make(chan struct{}),
+	}
+	e.Sink = gate
+	return gate
+}
+
+func (g *statusGate) StateChanged(state State) {
+	g.testSink.StateChanged(state)
+	if state.Status == g.status && g.armed.CompareAndSwap(true, false) {
+		g.promotedAtPublish.Store(g.engine.conn != nil && g.engine.conn.active != nil)
+		close(g.holding)
+		select {
+		case <-g.release:
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// dialBehindPublish waits for the gate to hold, starts a DialTunnel that
+// queues behind the held publish, lets the publish finish, and returns what
+// that dial answered.
+func (g *statusGate) dialBehindPublish(t *testing.T, e *specEngine) error {
+	t.Helper()
+	select {
+	case <-g.holding:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the engine never published %s\nlogs:\n%s", g.status, g.testSink.logLines())
+	}
+	answered := make(chan error, 1)
+	go func() {
+		conn, err := e.DialTunnel(context.Background(), "tcp", "app.example:80")
+		if conn != nil {
+			_ = conn.Close()
+		}
+		answered <- err
+	}()
+	// Long enough for the dial to be waiting on the state lock, so it is the
+	// next to take it when the publish returns.
+	time.Sleep(50 * time.Millisecond)
+	close(g.release)
+	select {
+	case err := <-answered:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("DialTunnel never answered")
+		return nil
+	}
+}
+
+// The status a host sees and what DialTunnel offers change together. A host
+// that reacts to CONNECTING at the start of a recovery, or to DISCONNECTING,
+// by dialing at once must be refused: the promoted run is on its way out,
+// though nothing has stopped it yet.
+func TestDialTunnelRefusesTheRunOnceTheStatusLeavesConnected(t *testing.T) {
+	relayA := relayAt("a", "JP", "Tokyo", "Japan", "127.0.0.10")
+	relayB := relayAt("b", "SG", "", "Singapore", "127.0.0.11")
+
+	t.Run("recovery publishes connecting", func(t *testing.T) {
+		e := newSpecEngine(t, relayA, relayB)
+		e.healthTick = 5 * time.Millisecond
+		e.checkNetworkAlive = func(context.Context, []string) bool { return true }
+		gate := gateStatus(e, StatusConnecting)
+		e.connect(t)
+		waitForRelayLabel(t, e.Engine, "Tokyo, Japan")
+
+		gate.armed.Store(true)
+		e.rt.setSilent("127.0.0.10:443", true)
+		if err := gate.dialBehindPublish(t, e); !errors.Is(err, ErrTunnelNotConnected) {
+			t.Fatalf("DialTunnel as the recovery published connecting = %v; want ErrTunnelNotConnected", err)
+		}
+		if gate.promotedAtPublish.Load() {
+			t.Fatal("the recovery published connecting while the failed run was still the promoted candidate")
+		}
+		waitForRelayLabel(t, e.Engine, "Singapore")
+		e.disconnect(t)
+	})
+
+	t.Run("disconnect publishes disconnecting", func(t *testing.T) {
+		e := newSpecEngine(t, relayA)
+		gate := gateStatus(e, StatusDisconnecting)
+		e.connect(t)
+		waitForRelayLabel(t, e.Engine, "Tokyo, Japan")
+
+		gate.armed.Store(true)
+		disconnected := make(chan error, 1)
+		go func() { disconnected <- e.Disconnect() }()
+		if err := gate.dialBehindPublish(t, e); !errors.Is(err, ErrTunnelNotConnected) {
+			t.Fatalf("DialTunnel as the disconnect was requested = %v; want ErrTunnelNotConnected", err)
+		}
+		if err := <-disconnected; err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+		waitForStatus(t, e.Engine, StatusDisconnected)
+		waitIdle(t, e.Engine)
+	})
+}
+
+// exitAtErrCheck is a candidate context that delivers the run's exit report
+// the first time the engine consults Err, which it does only after it has
+// picked up the probe result. That pins the one ordering that matters here:
+// the probe result is received first, and the exit is already reported by
+// the time the engine looks.
+type exitAtErrCheck struct {
+	context.Context
+	exited chan<- error
+	once   sync.Once
+}
+
+func (c *exitAtErrCheck) Err() error {
+	c.once.Do(func() { c.exited <- errors.New("tunnel core crashed") })
+	return c.Context.Err()
+}
+
+// A core reached through its dialer fails its dials the moment it exits, so
+// the probe's failure and the exit report can arrive together. When the probe
+// result is the one the engine receives, an exit already reported must still
+// win: the failure is local, and must not be recorded against the relay or
+// unlock its WSS fronts.
+func TestSpecRunExitBeatsAProbeFailureThatArrivesWithIt(t *testing.T) {
+	s := New()
+	s.probeDialer = func(context.Context, TunnelDialer) (int64, error) {
+		return 0, errors.New("dial through the tunnel failed: core stopped")
+	}
+	exited := make(chan error, 1)
+	res := &candidateResult{
+		relay: relayWithWSS("relay-a", "JP", "Tokyo", "Japan", "127.0.0.10"), accessTransport: brokerapi.TransportDirect,
+		ctx: &exitAtErrCheck{Context: t.Context(), exited: exited}, dialer: stubDialer(nil), runDone: exited,
+	}
+
+	_, err := s.probeCandidate(res)
+	if stage, local := localCandidateErrorStage(err); !local || stage != "tunnel_probe_process" {
+		t.Fatalf("probe result with the core already exited = %T %v (stage %q, local=%t); want a local tunnel_probe_process failure", err, err, stage, local)
+	}
+	if !strings.Contains(err.Error(), "tunnel core crashed") {
+		t.Fatalf("the local failure lost the core's own exit report: %v", err)
+	}
+}
+
 // A disconnect that lands while the runtime is still launching is a clean
 // stop, and no run survives it: neither when the runtime aborts the launch as
 // the seam asks, nor when it returns a run anyway.
@@ -1129,6 +1288,11 @@ func TestTunnelSpecOutboundAddress(t *testing.T) {
 	bridged := TunnelSpec{Relay: relay, BridgeHost: "127.0.0.1", BridgePort: 43123}
 	if host, port := bridged.OutboundAddress(); host != "127.0.0.1" || port != 43123 {
 		t.Fatalf("outbound with a bridge = %s:%d; want the bridge", host, port)
+	}
+	// A bridge needs both halves, as it does in the sing-box config builder.
+	portless := TunnelSpec{Relay: relay, BridgeHost: "127.0.0.1"}
+	if host, port := portless.OutboundAddress(); host != "192.0.2.10" || port != 443 {
+		t.Fatalf("outbound with a bridge host and no port = %s:%d; want the relay endpoint", host, port)
 	}
 }
 

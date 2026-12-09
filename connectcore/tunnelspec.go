@@ -43,7 +43,8 @@ type TunnelSpec struct {
 // OutboundAddress returns the address the core's outbound connects to: the
 // bridge when one is in use, the relay's own endpoint otherwise.
 func (spec TunnelSpec) OutboundAddress() (host string, port int) {
-	if spec.BridgeHost != "" {
+	// The same condition the sing-box config builder applies to its input.
+	if spec.BridgeHost != "" && spec.BridgePort > 0 {
 		return spec.BridgeHost, spec.BridgePort
 	}
 	return spec.Relay.PublicHost, spec.Relay.PublicPort
@@ -101,7 +102,8 @@ type TunnelDialer interface {
 var (
 	// ErrTunnelNotConnected is returned by DialTunnel while no candidate is
 	// promoted: before a connect, during the ladder, in a recovery gap, and
-	// after a disconnect.
+	// from the moment a disconnect (or a switch to another connect) is
+	// requested.
 	ErrTunnelNotConnected = errors.New("no tunnel is connected")
 	// ErrTunnelHasNoDialer is returned by DialTunnel when the connected
 	// tunnel is reached through a local proxy port or a TUN device rather
@@ -122,7 +124,9 @@ var (
 func (s *Engine) DialTunnel(ctx context.Context, network, address string) (net.Conn, error) {
 	s.mu.Lock()
 	var active *candidateResult
-	if s.conn != nil {
+	// A connection being torn down still holds its run until the teardown
+	// reaches it; that run is about to stop and must not be handed out.
+	if s.conn != nil && !s.conn.disconnecting {
 		active = s.conn.active
 	}
 	s.mu.Unlock()
