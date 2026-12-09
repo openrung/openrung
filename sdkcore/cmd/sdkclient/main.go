@@ -11,6 +11,11 @@
 //
 // The proxy URL it prints carries the credentials for this process. They are
 // worthless once the process exits.
+//
+// A mobile binding feeds the SDK the platform's connectivity callbacks. This
+// host has no such callback: it looks at the machine's network once at start,
+// and again each time it receives SIGHUP. Send that signal after moving the
+// machine to another network.
 package main
 
 import (
@@ -82,10 +87,29 @@ func run(args []string) error {
 	if err := sdk.Start(config); err != nil {
 		return err
 	}
+	network := observeNetwork()
+	if !network.Up {
+		stamp("network: no default route, reported to the SDK as down")
+	}
+	sdk.UpdateNetworkState(network)
 
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	<-signals
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	for sig := range signals {
+		if sig != syscall.SIGHUP {
+			break
+		}
+		// The SDK compares observations itself; the comparison here is only
+		// for the line a person or the lab reads.
+		observed := observeNetwork()
+		if observed == network {
+			stamp("network: unchanged")
+		} else {
+			stamp("network: changed")
+		}
+		network = observed
+		sdk.UpdateNetworkState(observed)
+	}
 	signal.Stop(signals) // a second signal ends the process at once
 	stamp("stopping")
 	sdk.Stop()
