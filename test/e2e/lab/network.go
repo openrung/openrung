@@ -237,6 +237,11 @@ const (
 	Reset Action = "reset"
 	// Unreachable answers with ICMP host-unreachable.
 	Unreachable Action = "unreachable"
+	// NoReply lets a TCP connection open and delivers what the sender sends,
+	// then discards everything that comes back after the handshake: the
+	// sender sees a request that reached its destination and is never
+	// answered.
+	NoReply Action = "no-reply"
 )
 
 // Match selects packets. Empty fields match everything.
@@ -270,9 +275,30 @@ func (m Match) args() ([]string, error) {
 	return args, nil
 }
 
+// replyArgs selects the packets that answer the ones m selects: the same
+// flow in the other direction.
+func (m Match) replyArgs() ([]string, error) {
+	if m.Proto != "tcp" {
+		return nil, errors.New("no-reply needs protocol tcp")
+	}
+	var args []string
+	if m.Dst != "" {
+		args = append(args, "-s", m.Dst)
+	}
+	if m.Src != "" {
+		args = append(args, "-d", m.Src)
+	}
+	args = append(args, "-p", m.Proto)
+	if m.Port != 0 {
+		args = append(args, "--sport", strconv.Itoa(m.Port))
+	}
+	// Everything but the handshake's SYN-ACK.
+	return append(args, "!", "--tcp-flags", "SYN", "SYN"), nil
+}
+
 func (a Action) args(m Match) ([]string, error) {
 	switch a {
-	case Drop:
+	case Drop, NoReply:
 		return []string{"-j", "DROP"}, nil
 	case Reset:
 		if m.Proto != "tcp" {
@@ -282,7 +308,7 @@ func (a Action) args(m Match) ([]string, error) {
 	case Unreachable:
 		return []string{"-j", "REJECT", "--reject-with", "icmp-host-unreachable"}, nil
 	}
-	return nil, fmt.Errorf("unknown action %q (want %s, %s or %s)", a, Drop, Reset, Unreachable)
+	return nil, fmt.Errorf("unknown action %q (want %s, %s, %s or %s)", a, Drop, Reset, Unreachable, NoReply)
 }
 
 // Block makes a node refuse matching packets, whether it forwards them (a
@@ -293,6 +319,9 @@ func Block(node string, m Match, action Action) (undo func() error, err error) {
 		return nil, err
 	}
 	spec, err := m.args()
+	if action == NoReply {
+		spec, err = m.replyArgs()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +338,28 @@ func Block(node string, m Match, action Action) (undo func() error, err error) {
 	return func() error {
 		return In(node, append([]string{"iptables", "-D", labChain}, spec...)...)
 	}, nil
+}
+
+// Flows lists the connections a NAT router is carrying or has carried
+// recently, one per line as its connection tracking reports them. The line of
+// a connection the router's LAN side opened holds "dst=<address>" for where
+// it went, so this is the network's own record of what a node behind the
+// router contacted. Refused connections leave no line.
+func Flows(router string) (string, error) {
+	if _, err := uplinkOf(router); err != nil {
+		return "", err
+	}
+	return OutputIn(router, "conntrack", "-L")
+}
+
+// ForgetFlows empties a NAT router's connection tracking, so a later Flows
+// shows only what happened since. Connections still open through the router
+// break, as after SetNAT.
+func ForgetFlows(router string) error {
+	if _, err := uplinkOf(router); err != nil {
+		return err
+	}
+	return In(router, "conntrack", "-F")
 }
 
 // AllowOnly turns a node into a restrictive firewall: only the listed

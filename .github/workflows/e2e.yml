@@ -1,9 +1,9 @@
 name: e2e
 
 # Run the network-lab scenarios (test/e2e) after each merge to main: the real
-# broker, relay hub, relays and command-line client on a simulated internet
-# inside one privileged container. Same entry point as local runs: `make e2e`.
-# See test/e2e/README.md.
+# broker, relay hub, relays, command-line client and SDK headless host on a
+# simulated internet inside one privileged container. Same entry point as
+# local runs: `make e2e`. See test/e2e/README.md.
 #
 # The scenarios share one lab, so they run one at a time within a container.
 # To cut wall-clock time they are split across parallel jobs, each with its own
@@ -33,10 +33,10 @@ jobs:
               -test.run '^(TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart)'
           - shard: failover
             args: >-
-              -test.run '^(TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT)'
+              -test.run '^(TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestSDKRelayDiesMidSession|TestSDKWSSFallbackThroughFront)'
           - shard: rest
             args: >-
-              -test.skip '^(TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT)'
+              -test.skip '^(TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestSDKRelayDiesMidSession|TestSDKWSSFallbackThroughFront)'
     steps:
       - uses: actions/checkout@v4
 
@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/go-build
-          key: e2e-go-build-${{ hashFiles('go.sum', 'test/e2e/Dockerfile') }}
+          key: e2e-go-build-${{ hashFiles('go.sum', 'sdkcore/go.sum', 'test/e2e/Dockerfile') }}
 
       - name: Restore the cache into the image build
         uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
