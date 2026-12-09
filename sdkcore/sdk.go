@@ -91,9 +91,16 @@ type Config struct {
 	// relay credential; nil uses the public relay list.
 	Key connectcore.InstallationKey
 	// StateDir is a private directory for what the SDK keeps between runs:
-	// telemetry not yet uploaded and the broker-assigned user ID. Empty keeps
-	// nothing.
+	// the telemetry client ID, telemetry not yet uploaded and the
+	// broker-assigned user ID. Empty keeps nothing, and the client ID is then
+	// the one under the user configuration directory, or a new one in every
+	// process where there is no such directory.
 	StateDir string
+	// DisableTelemetry turns off the connection-outcome telemetry the engine
+	// reports to the broker. Nothing is recorded, queued or sent, no client
+	// ID is created, and broker requests carry no client or session
+	// identifier. Telemetry is on by default.
+	DisableTelemetry bool
 	// OnState receives every state change, in order, on a goroutine of its
 	// own. It may call back into the SDK.
 	OnState func(State)

@@ -5,6 +5,7 @@
 package lab
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -39,18 +40,41 @@ type SDK struct {
 	logStart   int64
 }
 
+// SDKRun is one start of the application that embeds the SDK.
+type SDKRun struct {
+	Mode  string
+	Hosts []string
+	// Restart starts the application again on the state its last run left.
+	// Otherwise it starts as a fresh installation.
+	Restart bool
+	// NoTelemetry is the application turning the SDK's telemetry off.
+	NoTelemetry bool
+}
+
 // StartSDK runs sdkclient as a fresh installation in the user's node against
 // the lab broker, with the given mode and declared hosts, and waits until it
 // has printed its proxy. It trusts the lab CA, so the engine's HTTPS checks
 // through a relay reach the internet stand-in.
 func StartSDK(mode string, hosts ...string) (*SDK, error) {
-	if err := os.RemoveAll(StateDir(SDKService)); err != nil {
-		return nil, err
+	return StartSDKRun(SDKRun{Mode: mode, Hosts: hosts})
+}
+
+// StartSDKRun is StartSDK with every choice an application has.
+func StartSDKRun(run SDKRun) (*SDK, error) {
+	if !run.Restart {
+		if err := os.RemoveAll(StateDir(SDKService)); err != nil {
+			return nil, err
+		}
 	}
 	sdk := &SDK{Name: SDKService, Node: "user", logStart: LogSize(SDKService)}
-	argv := []string{"sdkclient", "-mode", mode, "-hosts", strings.Join(hosts, ","),
+	argv := []string{"sdkclient", "-mode", run.Mode, "-hosts", strings.Join(run.Hosts, ","),
 		"-broker", ClientBrokerURL, "-state-dir", StateDir(SDKService) + "/sdk"}
-	env := []string{"SSL_CERT_FILE=" + CAPath}
+	if run.NoTelemetry {
+		argv = append(argv, "-no-telemetry")
+	}
+	// An application's process on a phone has no home directory. The SDK is
+	// given its state directory and must need nothing else.
+	env := []string{"SSL_CERT_FILE=" + CAPath, "HOME="}
 	if err := Start(Service{Name: sdk.Name, Node: sdk.Node, Argv: argv, Env: env}); err != nil {
 		return nil, err
 	}
@@ -199,3 +223,37 @@ func (s *SDK) Log() string {
 
 // Stop ends the SDK host, which disconnects its relay connection first.
 func (s *SDK) Stop() error { return Stop(s.Name) }
+
+// TelemetryRecord is one line of the broker's telemetry log: an event a
+// client reported, or the broker's own note of a client it saw on discovery.
+type TelemetryRecord struct {
+	ReceivedAt time.Time `json:"received_at"`
+	Event      struct {
+		Event     string `json:"event"`
+		ClientID  string `json:"client_id"`
+		SessionID string `json:"session_id"`
+	} `json:"event"`
+}
+
+// TelemetrySince returns what the broker has written to its telemetry log
+// since a moment. The broker writes the log a few seconds behind what it
+// receives.
+func TelemetrySince(since time.Time) ([]TelemetryRecord, error) {
+	data, err := os.ReadFile(TelemetryPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var records []TelemetryRecord
+	for _, line := range strings.Split(string(data), "\n") {
+		var record TelemetryRecord
+		// The last line may be half written.
+		if json.Unmarshal([]byte(line), &record) != nil || record.ReceivedAt.Before(since) {
+			continue
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}

@@ -49,6 +49,7 @@ func run(args []string) error {
 	mode := flags.String("mode", string(sdkcore.ModeAuto), "auto, always or off")
 	broker := flags.String("broker", "", "broker base URL; empty uses the built-in endpoints")
 	stateDir := flags.String("state-dir", "", "private directory for the installation key and SDK state; empty keeps nothing and uses no key")
+	noTelemetry := flags.Bool("no-telemetry", false, "report no connection outcomes to the broker")
 	coreLog := flags.Bool("core-log", false, "also print the tunnel core's own log (names every destination; debugging only)")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -75,6 +76,8 @@ func run(args []string) error {
 		StateDir:  *stateDir,
 		OnState:   func(state sdkcore.State) { stamp("state: %s", state) },
 		Log:       func(line string) { stamp("%s", line) },
+
+		DisableTelemetry: *noTelemetry,
 	}
 	for _, host := range strings.Split(*hosts, ",") {
 		if host = strings.TrimSpace(host); host != "" {

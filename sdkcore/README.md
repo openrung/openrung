@@ -35,7 +35,7 @@ err = sdk.Start(sdkcore.Config{
     Hosts:    []string{"api.example.org", "*.cdn.example.org"},
     Mode:     sdkcore.ModeAuto,    // or ModeAlways, ModeOff
     Key:      installationKey,     // connectcore.InstallationKey, from private storage
-    StateDir: privateDir,
+    StateDir: privateDir,              // client ID, unsent telemetry, user ID
     OnState:  func(state sdkcore.State) { /* idle, direct, connecting, relayed, failed */ },
 })
 
@@ -59,6 +59,33 @@ sdk.Stop()
   connection failed. The SDK never retries anything itself.
 - **`UpdateNetworkState`.** A change of network clears the memory of which
   declared hosts needed a relay, so the direct path is tried again.
+- **`StateDir`.** A private directory for what the SDK keeps between runs:
+  its telemetry client ID, telemetry not yet uploaded and the broker-assigned
+  user ID. The SDK looks nowhere else, so it needs no home or user
+  configuration directory, which an application's process may not have.
+
+## Telemetry
+
+The connection engine reports the outcome of its relay connections to the
+broker: a closed set of events (a connect was attempted, succeeded or failed
+and why, a relay was replaced, the connection ended, and a heartbeat while it
+is up) with timings. Each is labelled with the SDK version, the platform,
+and the device's public address with its country, city and network operator,
+which the engine looks up once per connect. No event names a declared host
+or a destination of the application's traffic.
+
+Events carry a **client ID**: a random identifier kept in
+`StateDir/client-id`, so an installation is one client however often the
+application starts. With no `StateDir` the engine falls back to the user
+configuration directory, and where there is none (an application process on
+Android) every process is a new client.
+
+`Config.DisableTelemetry` turns all of it off. Nothing is recorded, queued or
+sent, the address lookup is not made, no client ID is created, and the SDK's
+broker requests carry no client or session identifier. Relaying works the
+same. Telemetry is **on by default**: the outcomes are what shows whether
+relaying works for an application's users, and telling those users what is
+collected is the application's part, so the switch is the application's too.
 
 ## The proxy
 
@@ -139,7 +166,7 @@ for the first byte through one.
   understands.
 - `sdkcore/cmd/sdkclient` — a headless host with the wiring a binding uses
   (declared hosts, mode, broker, a file-backed installation key, a state
-  directory), for the network lab and for debugging:
+  directory, `-no-telemetry`), for the network lab and for debugging:
 
   ```bash
   go run ./cmd/sdkclient -hosts 'api.example.org' -state-dir ./state

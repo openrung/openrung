@@ -63,8 +63,13 @@ func newConnectEngine(cfg Config, sink connectcore.EventSink) relayEngine {
 	engine.Key = cfg.Key
 	engine.TunnelRuntime = xrayrt.New()
 	engine.PunchEnabled = false
+	engine.TelemetryDisabled = cfg.DisableTelemetry
 	if cfg.StateDir != "" {
 		engine.Persistence = &stateStore{dir: cfg.StateDir}
+		// An application's process may have no user configuration directory
+		// (Android), and that directory would not be the SDK's to write to
+		// anyway: the client ID lives with the rest of the SDK's state.
+		engine.ClientIDDirectory = cfg.StateDir
 		engine.TelemetryOutboxDirectory = filepath.Join(cfg.StateDir, "telemetry")
 	}
 	return engine
