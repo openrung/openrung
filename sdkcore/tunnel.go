@@ -81,7 +81,11 @@ type tunnel struct {
 	log       func(string)
 	timing    tunnelTiming
 
-	// connecting serializes the decision to start a connect.
+	// connecting serializes every decision about the relay connection as a
+	// whole, each taken together with the engine call that carries it out:
+	// starting a connect, dropping an idle connection, handing a connection
+	// out, and stopping. It is held across those engine calls and never
+	// taken from the engine's callbacks, which only need mu.
 	connecting sync.Mutex
 
 	mu       sync.Mutex
@@ -155,6 +159,11 @@ func (t *tunnel) armIdleLocked() {
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(t.timing.idleAfter, func() {
+		// Decide and disconnect in one step with respect to dial. Otherwise
+		// a connection could be handed out between the two and go down with
+		// the relay connection it was just given.
+		t.connecting.Lock()
+		defer t.connecting.Unlock()
 		t.mu.Lock()
 		expired := t.idle == timer
 		t.mu.Unlock()
@@ -209,9 +218,9 @@ func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 		}
 		switch status {
 		case connectcore.StatusConnected:
-			conn, err := t.engine.DialTunnel(ctx, "tcp", address)
+			conn, err := t.handOut(ctx, address)
 			if err == nil {
-				return t.track(conn), nil
+				return conn, nil
 			}
 			// The promoted run went away between the status and the dial:
 			// the status change that says so is already on its way.
@@ -229,6 +238,21 @@ func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 			return nil, errRelayUnavailable
 		}
 	}
+}
+
+// handOut dials through the engine and counts the connection, as one step
+// with respect to the idle disconnect: either the connection is counted
+// before the idle timer decides, and the timer finds it was re-armed, or the
+// disconnect has already reached the engine and the dial reports that no
+// tunnel is connected. The dial itself returns at once (see dial).
+func (t *tunnel) handOut(ctx context.Context, address string) (net.Conn, error) {
+	t.connecting.Lock()
+	defer t.connecting.Unlock()
+	conn, err := t.engine.DialTunnel(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	return t.track(conn), nil
 }
 
 func (t *tunnel) track(conn net.Conn) net.Conn {

@@ -294,3 +294,42 @@ func TestClosingAConnectionEndsItsWaitForTheRelay(t *testing.T) {
 		return len(dialed) != 0
 	})
 }
+
+// The idle disconnect and a new relayed connection can arrive together. The
+// connection must not be handed out on a relay connection that the idle
+// timer has already decided to drop: it waits, and gets the next one.
+func TestIdleDisconnectDoesNotTakeANewConnectionWithIt(t *testing.T) {
+	h := newHarnessWith(t, func(s *SDK) { s.tunnelTiming.idleAfter = 100 * time.Millisecond })
+	h.engine.relayed[declaredHost] = newBackend(t, answering("relayed"))
+	h.engine.disconnectEntered = make(chan struct{}, 1)
+	h.engine.disconnectGate = make(chan struct{})
+	h.start(ModeAlways, declaredHost)
+	eventually(t, "the relay connection", func() bool { return h.sdk.State() == StateRelayed })
+
+	// The idle timer has decided, and its disconnect has not taken effect.
+	select {
+	case <-h.engine.disconnectEntered:
+	case <-time.After(testWait):
+		t.Fatal("the idle timer never disconnected")
+	}
+	answered := make(chan net.Conn, 1)
+	go func() { answered <- h.mustConnect(declaredHost) }()
+	select {
+	case <-answered:
+		t.Fatal("a connection was handed out on a relay connection that was being dropped")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(h.engine.disconnectGate)
+	var conn net.Conn
+	select {
+	case conn = <-answered:
+	case <-time.After(testWait):
+		t.Fatal("the connection was never carried")
+	}
+	send(t, conn, []byte("hello"))
+	expect(t, conn, "relayed")
+	if connects, disconnects, dialed := h.engine.count(); connects != 2 || disconnects != 1 || len(dialed) != 1 {
+		t.Fatalf("connects %d, disconnects %d, relay dials %d; want 2, 1, 1", connects, disconnects, len(dialed))
+	}
+}

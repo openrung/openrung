@@ -185,6 +185,10 @@ type fakeEngine struct {
 	// connectedAfterStop records a connect that began a session on an engine
 	// that had already been stopped.
 	connectedAfterStop bool
+	// disconnectEntered and disconnectGate do for Disconnect what entered
+	// and gate do for ConnectTarget.
+	disconnectEntered chan struct{}
+	disconnectGate    chan struct{}
 }
 
 func (e *fakeEngine) set(status connectcore.Status) {
@@ -229,6 +233,12 @@ func (e *fakeEngine) ConnectTarget(string, connectcore.RelayTarget) error {
 }
 
 func (e *fakeEngine) Disconnect() error {
+	if e.disconnectEntered != nil {
+		e.disconnectEntered <- struct{}{}
+	}
+	if e.disconnectGate != nil {
+		<-e.disconnectGate
+	}
 	e.mu.Lock()
 	e.disconnects++
 	e.mu.Unlock()
