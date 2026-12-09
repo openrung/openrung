@@ -40,6 +40,10 @@ const CAPath = RunDir + "/ca.pem"
 //	/generate_204   an empty 204, the usual connectivity-check reply
 //	/api/v1/wss-bridge  on the WSS front host, a CDN edge for relay-f
 //	anything else   a short text page naming the requested host
+//
+// Every TLS ClientHello and every request is logged with the address it came
+// from, so a scenario can count what a backend received (see BackendSaw), and
+// a hostname can be made to misbehave towards one address (see BreakBackend).
 func ServeInternet(caPath string) error {
 	issuer, err := newCertIssuer()
 	if err != nil {
@@ -81,13 +85,19 @@ func ServeInternet(caPath string) error {
 	// The WSS front for relay-f (see wss.go).
 	mux.HandleFunc(wssbridge.BridgePath, serveFront(page))
 
+	handler := backend(mux)
 	failed := make(chan error, 2)
-	go func() { failed <- (&http.Server{Addr: ":80", Handler: mux}).ListenAndServe() }()
+	go func() { failed <- (&http.Server{Addr: ":80", Handler: handler}).ListenAndServe() }()
 	go func() {
 		server := &http.Server{
-			Addr:      ":443",
-			Handler:   mux,
-			TLSConfig: &tls.Config{GetCertificate: issuer.certificate},
+			Addr:    ":443",
+			Handler: handler,
+			TLSConfig: &tls.Config{GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if err := breakHandshake(hello); err != nil {
+					return nil, err
+				}
+				return issuer.certificate(hello)
+			}},
 		}
 		failed <- server.ListenAndServeTLS("", "")
 	}()

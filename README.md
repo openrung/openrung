@@ -411,10 +411,11 @@ source from the `desktop/mobile-app` submodule, so fetch it first with
 `git submodule update --init`. Full Wails builds additionally require the
 platform's native dependencies.
 
-`make e2e` runs the broker, relay hub, relays and terminal client against each
-other on a simulated internet inside a single container, under scenarios such
-as NAT, unreachable relays, link outages and degraded links. It needs only
-Docker; see [test/e2e](test/e2e/README.md).
+`make e2e` runs the broker, relay hub, relays, terminal client and the SDK's
+headless host against each other on a simulated internet inside a single
+container, under scenarios such as NAT, unreachable relays, link outages,
+degraded links and refused backends. It needs only Docker; see
+[test/e2e](test/e2e/README.md).
 
 `make broker` starts a loopback development broker with a temporary signing
 seed unless `OPENRUNG_RELAY_SIGNING_KEY` is already set. Set that variable to

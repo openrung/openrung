@@ -37,16 +37,25 @@ Drive the client (runs in node "user"):
   client [connect flags]     start the headless client and wait for it
   fetch [url]                fetch through the client's proxy (default: exit IP)
 
+Drive the SDK's headless host (runs in node "user"):
+  sdk start <hosts> [auto|always|off]   start it with comma-separated declared hosts
+  sdk fetch [url]            fetch through the SDK's proxy (default: exit IP)
+  sdk network                have it look at the network again, after a move
+
 Change the network:
   net shape <link> <profile | key=value...>   keys: delay jitter loss rate
   net shape <link> clear
-  net block <node> <dst>[:port] [tcp|udp] [drop|reset|unreachable]
+  net block <node> <dst>[:port] [tcp|udp] [drop|reset|unreachable|no-reply]
   net allow-only <node> <proto:port,...> [drop|reset|unreachable]
   net down|up <link>         cut or restore a link
   net nat <router> cone|symmetric
   net forward <router> <port> <host:port>
   net clear [node]           remove impairments (everywhere by default)
   net list                   nodes, links and shape profiles
+
+Break a backend of the internet stand-in:
+  backend break <host> silent|half-handshake [from-address]
+  backend mend               every backend behaves again
 
 -v prints every command the lab runs.
 `
@@ -116,11 +125,28 @@ func dispatch(command string, args []string) error {
 		body, err := lab.CurrentClient().Fetch(url, 30*time.Second)
 		fmt.Println(body)
 		return err
+	case "sdk":
+		if len(args) == 0 {
+			return errors.New("sdk needs a subcommand")
+		}
+		return sdk(args[0], args[1:])
 	case "net":
 		if len(args) == 0 {
 			return errors.New("net needs a subcommand")
 		}
 		return network(args[0], args[1:])
+	case "backend":
+		switch {
+		case len(args) == 1 && args[0] == "mend":
+			return lab.MendBackends()
+		case (len(args) == 3 || len(args) == 4) && args[0] == "break":
+			from := ""
+			if len(args) == 4 {
+				from = args[3]
+			}
+			return lab.BreakBackend(args[1], from, lab.Fault(args[2]))
+		}
+		return errors.New("backend needs `break <host> <fault> [from-address]` or `mend`")
 	case "internet":
 		if len(args) != 1 {
 			return errors.New("internet needs a CA output path")
@@ -186,6 +212,54 @@ func client(args []string) error {
 	}
 	fmt.Printf("connected via %s; traffic exits at %s\n", via, exit)
 	return nil
+}
+
+func sdk(command string, args []string) error {
+	switch command {
+	case "start":
+		if len(args) == 0 || len(args) > 2 {
+			return errors.New("sdk start needs declared hosts and at most a mode")
+		}
+		mode := lab.SDKAuto
+		if len(args) == 2 {
+			mode = args[1]
+		}
+		_ = lab.Stop(lab.SDKService)
+		sdk, err := lab.StartSDK(mode, strings.Split(args[0], ",")...)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s is running in mode %s; its proxy:\n  %s\n  %s\n", sdk.Name, mode, sdk.HTTPProxy, sdk.SOCKSProxy)
+		return nil
+	case "fetch":
+		sdk, err := lab.CurrentSDK()
+		if err != nil {
+			return err
+		}
+		url := "http://exit.example/ip"
+		if len(args) > 0 {
+			url = args[0]
+		}
+		body, err := sdk.Fetch(url, 30*time.Second)
+		fmt.Println(body)
+		return err
+	case "network":
+		sdk, err := lab.CurrentSDK()
+		if err != nil {
+			return err
+		}
+		changed, err := sdk.LookAtNetwork()
+		if err != nil {
+			return err
+		}
+		if changed {
+			fmt.Println("the SDK's host sees a different network")
+		} else {
+			fmt.Println("the SDK's host sees the same network as before")
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown sdk subcommand %q", command)
 }
 
 func network(command string, args []string) error {

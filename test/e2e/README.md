@@ -1,8 +1,10 @@
 # Network lab and end-to-end scenarios
 
-`make e2e` runs the real broker, relay hub, relays (with Xray) and the
-command-line client against each other on a simulated internet, and checks
-that a user's traffic actually leaves through the relay it should.
+`make e2e` runs the real broker, relay hub, relays (with Xray), the
+command-line client and the SDK's headless host against each other on a
+simulated internet, and checks that a user's traffic actually leaves through
+the relay it should, or, for an application that embeds the SDK, directly
+when that is what should happen.
 
 Everything runs inside **one container that has no network of its own**. The
 simulated internet is built from Linux network namespaces inside it, so
@@ -36,7 +38,8 @@ is installed on the host, including Go.
 - Every box is a network namespace ("node"). Public nodes hang off the
   backbone router `core` on their own link; `gw-*` and `cgn` are NAT routers
   with one private node behind each.
-- `user` runs the client. It has two uplinks: a home router and a mobile one.
+- `user` runs the client, or an application that embeds the SDK. It has two
+  uplinks: a home router and a mobile one.
 - `relay-a` and `relay-b` are relays with public addresses. `vol` is a
   volunteer behind a home router, published through the relay hub. These
   three are what the broker lists in a fresh lab.
@@ -51,7 +54,11 @@ is installed on the host, including Go.
   hostname to itself, it answers on every address the lab does not assign, and
   it serves HTTPS for any hostname with certificates from a lab CA that the
   client is told to trust. `http://<anything>/ip` returns the address the
-  request came from, which is how scenarios see where traffic exits.
+  request came from, which is how scenarios see where traffic exits. Every
+  hostname is in effect a backend of its own: `inet` logs each TLS
+  ClientHello and each request with the address it came from, so a scenario
+  can count what a backend received, and one hostname can be made to
+  misbehave towards one address (`lab backend break`).
 - Public addresses come from the documentation ranges (RFC 5737).
 
 ### How the stock binaries are kept happy
@@ -68,6 +75,7 @@ requirements from the outside:
 | The broker looks up relay locations online. | Switched off with `OPENRUNG_GEOIP_ENDPOINT=off`. |
 | A Foundation-class relay accepts a plain-HTTP broker only on loopback. | The same loopback translation, in `relay-f`. |
 | A WSS front is a CDN in front of a relay-local sidecar. | `inet` terminates TLS for the front's hostname, adds the origin-token and viewer-address headers, and forwards the WebSocket to the sidecar. |
+| An application learns of a network change from the platform, and tells the SDK. | The SDK's headless host looks at the machine's default route when it receives `SIGHUP`; the lab sends it after moving the user's route. |
 
 Relays are started through `deploy/relay/entrypoint.sh` with the Xray pinned
 by `deploy/relay/Dockerfile`, so the lab also covers the entrypoint's
@@ -98,6 +106,18 @@ puts a user or a relay in.
 | Hole punching impossible (symmetric NAT, UDP dropped): falls back to the hub | `TestPunchFailsBehindSymmetricNAT`, `TestPunchFailsWhenUserNetworkBlocksUDP` |
 | Network refuses a Foundation relay's address but not its front: WSS fallback | `TestWSSFallbackThroughFront` |
 | Direct path works: the front is never used | `TestWSSUnusedWhenDirectWorks` |
+| **Application that embeds the SDK** | |
+| Its backends are reachable: everything goes direct, no relay session is opened | `TestSDKBackendReachable` |
+| Network refuses a declared backend (silently, with a reset, with ICMP): the same request succeeds through a relay | `TestSDKNetworkRefusesBackend` |
+| A request's answer never arrives (the network discards replies, or the backend stays silent): plain HTTP fails once and is never sent twice, TLS is carried over | `TestSDKAnswerNeverArrives` |
+| A backend starts its TLS handshake and then resets: the connection fails, the next one is relayed | `TestSDKBackendResetsMidHandshake` |
+| Network refuses a host that was not declared: it is never relayed | `TestSDKUndeclaredHostRefused` |
+| Another process uses the SDK's proxy without its credentials | `TestSDKProxyRequiresCredentials` |
+| Network refuses a declared backend and every relay's address, but not a relay's front: WSS fallback | `TestSDKWSSFallbackThroughFront` |
+| Relay dies mid-session *(slow)* | `TestSDKRelayDiesMidSession` |
+| Moves to an access network that does not refuse the backend: direct again | `TestSDKUserChangesNetwork` |
+| Mode `always`: declared hosts are relayed, others never | `TestSDKModeAlways` |
+| Mode `off`: nothing is relayed | `TestSDKModeOff` |
 | **Relay** | |
 | Crashes and restarts, keeps its identity | `TestRelayCrashAndRestart` |
 | Loses its path to the broker, then regains it | `TestRelayLosesBroker` |
@@ -135,6 +155,16 @@ Describe the real-world situation in the comment, change the network with the
 `lab` package, and assert on what a user would observe: which relay the client
 reports, where traffic exits, what the client logs.
 
+The SDK scenarios (`sdk_test.go`) follow the same pattern with an application
+in place of the client: `startSDK` runs the SDK's headless host with two
+declared backends, and a request through its loopback proxy is a request the
+application makes. They assert on what the application and its backends
+observe: whether the request succeeds, the address the backend sees it come
+from, and what the backend received (`lab.BackendSaw`). That nothing was
+relayed is never taken from the SDK's own word: it is read from the relays'
+logs (`lab.MarkRelays`) and from the connections the user's router carried
+(`lab.Flows`).
+
 ## Exploring by hand
 
 `make e2e-lab` leaves the lab running. From another terminal:
@@ -144,6 +174,8 @@ docker exec -it openrung-lab sh
 lab status                          # services, relays the broker lists, impairments
 lab client                          # connect, print the relay and exit address
 lab fetch https://example.org/      # fetch through the client's proxy
+lab sdk start 'api.example,*.cdn.example'  # the SDK's headless host and its declared hosts
+lab sdk fetch https://api.example/ip  # through the SDK's proxy: the address the backend sees
 lab logs client                     # any service's log; also in /var/log/lab/
 lab sh user                         # a shell inside a node (ip, curl, tcpdump, ...)
 lab -v net shape user mobile-3g     # -v prints the ip/tc/iptables commands used
@@ -155,6 +187,9 @@ Ways to change the network (`lab net list` shows nodes, links and profiles):
 | --- | --- |
 | A link of a given quality | `lab net shape <link> <profile>` or `lab net shape <link> delay=80ms jitter=20ms loss=2 rate=2mbit` |
 | A node refuses a destination | `lab net block <node> <address>[:port] [tcp\|udp] [drop\|reset\|unreachable]` |
+| A node lets connections open and discards the replies | `lab net block <node> <address>:<port> tcp no-reply` |
+| A backend that never answers, or resets during its TLS handshake | `lab backend break <host> silent\|half-handshake [from-address]` (back with `lab backend mend`) |
+| The user moves to the mobile uplink | `lab sh user ip route replace default via 10.20.0.1 dev eth1`, then `lab sdk network` so the SDK's host notices |
 | A firewall that allows only some ports | `lab net allow-only <node> tcp:80,tcp:443,udp:53,tcp:8080` (8080 is the lab broker) |
 | A link goes dead / comes back | `lab net down <link>` / `lab net up <link>` |
 | A router with symmetric NAT | `lab net nat <router> symmetric` (back with `cone`) |
@@ -178,7 +213,7 @@ measurements.
 | Path | What it holds |
 | --- | --- |
 | `Dockerfile` | The lab image: every binary under test, Xray, and the network tools. |
-| `lab/` | The library: topology, network conditions, service supervision, client driver, internet stand-in. |
+| `lab/` | The library: topology, network conditions, service supervision, drivers for the client and for the SDK's headless host, internet stand-in and its backends. |
 | `cmd/lab/` | The `lab` command, the image's entrypoint. |
 | `*_test.go` | The scenarios. |
 
@@ -200,5 +235,8 @@ pass a proxy or other build options with `E2E_BUILD_FLAGS`.
   the images.
 - The desktop and mobile apps. They share `connectcore` with the command-line
   client, which is what runs here.
+- The SDK's bindings and wrappers, and a real application's HTTP client. What
+  runs here is the SDK core in its headless host (`sdkcore/cmd/sdkclient`),
+  with `curl` as the application.
 - Host-level tooling such as `volunteer-up.sh` and `egress-limit.sh`, which
   have their own tests under `deploy/relay/`.

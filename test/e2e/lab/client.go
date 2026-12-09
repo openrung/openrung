@@ -111,10 +111,17 @@ func (c *Client) Log() string {
 // Fetch requests a URL through the client's local proxy and returns the
 // body. Hostnames are resolved on the far side of the tunnel.
 func (c *Client) Fetch(url string, timeout time.Duration) (string, error) {
+	return FetchThrough(c.Node, fmt.Sprintf("socks5h://127.0.0.1:%d", c.ProxyPort), url, timeout)
+}
+
+// FetchThrough requests a URL from a node through a proxy, given as a URL
+// curl understands, and returns the body. The request is made once: nothing
+// retries it.
+func FetchThrough(node, proxy, url string, timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
 	defer cancel()
-	return OutputInContext(ctx, c.Node, "curl", "-fsS", "--max-time", seconds(timeout),
-		"--cacert", CAPath, "-x", fmt.Sprintf("socks5h://127.0.0.1:%d", c.ProxyPort), url)
+	return OutputInContext(ctx, node, "curl", "-fsS", "--max-time", seconds(timeout),
+		"--cacert", CAPath, "-x", proxy, url)
 }
 
 // Download fetches a URL through the client's local proxy, discards the body

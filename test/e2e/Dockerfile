@@ -12,6 +12,21 @@
 ARG XRAY_IMAGE=openrung-e2e-xray:latest
 FROM ${XRAY_IMAGE} AS xray
 
+# The SDK's headless host. sdkcore is a module of its own, with its own Go
+# version and its own replace lines (the sibling modules, and the Xray-core
+# fork it links), so it is built from its module directory by the toolchain
+# its go.mod names, not as a package of the root module.
+FROM golang:1.26-alpine AS sdk
+WORKDIR /src
+COPY brokerapi brokerapi
+COPY connectcore connectcore
+COPY punchcore punchcore
+COPY wsscore wsscore
+COPY sdkcore sdkcore
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    cd sdkcore && CGO_ENABLED=0 go build -trimpath -o /out/sdkclient ./cmd/sdkclient
+
 FROM golang:1.25-alpine AS deps
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -40,6 +55,7 @@ COPY --from=xray /xray/ /usr/local/bin/
 COPY --from=build /out/broker /out/relay /out/relayhub /out/lab /out/e2e.test /usr/local/bin/
 COPY --from=build /out/wsssidecar /usr/local/bin/wss-sidecar
 COPY --from=build /out/client /usr/local/bin/openrung-client
+COPY --from=sdk /out/sdkclient /usr/local/bin/sdkclient
 # Relays start through the shipped entrypoint so the lab covers its env mapping.
 COPY deploy/relay/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

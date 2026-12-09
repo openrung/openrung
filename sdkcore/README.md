@@ -146,7 +146,9 @@ for the first byte through one.
   ```
 
   It prints the proxy URL, with this process's credentials, and then the
-  state changes and the engine's log.
+  state changes and the engine's log. It has no platform to tell it about
+  the network, so it looks at the machine's default route at start and again
+  on `SIGHUP`, and reports what it sees through `UpdateNetworkState`.
 
 ## What it links, and why that is checked
 
@@ -194,8 +196,9 @@ The tests run the real proxy on loopback with both ways out replaced: the
 direct path by a dialer that maps hostnames to in-process backends, the relay
 path by a fake engine. Every backend records what it received, which is how
 the replay rules are checked. Nothing leaves the process. End-to-end
-behaviour against a real broker and relay belongs to the network lab
-(`test/e2e`).
+behaviour against a real broker and relays is covered by the network lab
+(`test/e2e`, `make e2e` from the repository root), which runs the headless
+host on a simulated internet.
 
 ## Versioning
 

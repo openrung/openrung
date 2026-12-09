@@ -76,6 +76,16 @@ func Stop(name string) error { return signalAndWait(name, syscall.SIGTERM, 5*tim
 // Kill ends a service abruptly, like a crash or a power cut.
 func Kill(name string) error { return signalAndWait(name, syscall.SIGKILL, 0) }
 
+// Signal sends a signal to a running service's own process and leaves it
+// running.
+func Signal(name string, sig syscall.Signal) error {
+	pid, ok := servicePID(name)
+	if !ok || !processAlive(pid) {
+		return fmt.Errorf("service %s is not running", name)
+	}
+	return syscall.Kill(pid, sig)
+}
+
 func signalAndWait(name string, sig syscall.Signal, grace time.Duration) error {
 	pid, ok := servicePID(name)
 	if !ok {

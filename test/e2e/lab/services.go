@@ -10,8 +10,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
+
+	"openrung/internal/relayruntime"
 )
 
 // Fixed lab credentials. The lab has no network, so these protect nothing;
@@ -166,6 +169,43 @@ func ExitAddr(label string) string {
 	}[label]
 }
 
+// relayServices are the services that run a relay's Xray.
+var relayServices = []string{"relay-a", "relay-b", FoundationRelay, "vol", "vol-direct", "vol2"}
+
+// RelayMark is a point in every relay's log.
+type RelayMark map[string]int64
+
+// MarkRelays notes where every relay's log ends now.
+func MarkRelays() RelayMark {
+	mark := make(RelayMark)
+	for _, name := range relayServices {
+		mark[name] = LogSize(name)
+	}
+	return mark
+}
+
+// accepted matches the line a relay's Xray logs for each connection it
+// accepts from a client and forwards. The inbound's tag keeps out the calls
+// the relay makes to its own Xray.
+var accepted = regexp.MustCompile(`accepted (?:tcp|udp):(\S+) \[` + regexp.QuoteMeta(relayruntime.XrayInboundTag) + `\b`)
+
+// Forwarded returns what the relays have forwarded since the mark, from
+// their own logs: one "<relay> <host:port>" per connection a relay accepted
+// from a client. Empty means no relay carried anything.
+func (m RelayMark) Forwarded() ([]string, error) {
+	var forwarded []string
+	for _, name := range relayServices {
+		log, err := ReadLog(name, m[name])
+		if err != nil {
+			return nil, err
+		}
+		for _, match := range accepted.FindAllStringSubmatch(log, -1) {
+			forwarded = append(forwarded, name+" "+match[1])
+		}
+	}
+	return forwarded, nil
+}
+
 // ServiceByName returns the definition of a default or optional service.
 func ServiceByName(name string) (Service, bool) {
 	for _, s := range append(DefaultServices(), OptionalServices()...) {
@@ -277,14 +317,17 @@ func waitBroker() error {
 }
 
 // Restore returns a running lab to its fresh state: no impairments, the
-// user's routing as built, optional services stopped, default services
-// running and their relays listed and reachable.
+// user's routing as built, every backend behaving, optional services stopped,
+// default services running and their relays listed and reachable.
 func Restore() error {
 	remapped, err := clearNetwork()
 	if err != nil {
 		return err
 	}
 	if err := resetUserRouting(); err != nil {
+		return err
+	}
+	if err := MendBackends(); err != nil {
 		return err
 	}
 	for _, s := range OptionalServices() {
@@ -371,5 +414,8 @@ func Status() (string, error) {
 		return "", err
 	}
 	b.WriteString("network:\n" + network)
+	if backends := DescribeBackends(); backends != "" {
+		b.WriteString("broken backends:\n" + backends)
+	}
 	return b.String(), nil
 }
