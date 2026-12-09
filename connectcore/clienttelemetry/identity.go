@@ -40,7 +40,24 @@ func ClientID() (string, error) {
 	if err != nil {
 		return newUUID()
 	}
+	return clientIDAt(path)
+}
 
+// ClientIDIn is ClientID for a host that says where the identifier is kept:
+// the file client-id in dir, created on first use. It is for a host whose
+// process has no user configuration directory, or runs inside another
+// application and keeps its files in a directory of its own. The fallback is
+// the same: an ephemeral identifier when the file cannot be read or written.
+func ClientIDIn(dir string) (string, error) {
+	identityMu.Lock()
+	defer identityMu.Unlock()
+
+	return clientIDAt(filepath.Join(dir, identityFileName))
+}
+
+// clientIDAt reads the identifier at path, creating it when it is absent or
+// empty. The caller holds identityMu.
+func clientIDAt(path string) (string, error) {
 	if file, err := sudouser.OpenRegularFile(path, os.O_RDONLY, 0); err == nil {
 		data, readErr := io.ReadAll(file)
 		if id := strings.TrimSpace(string(data)); readErr == nil && id != "" {

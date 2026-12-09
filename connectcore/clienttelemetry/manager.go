@@ -75,6 +75,22 @@ func NewWithPlatform(
 	if err != nil {
 		return nil, err
 	}
+	return NewWithClientID(brokerURL, appVersion, platform, clientID, httpClient)
+}
+
+// NewWithClientID is NewWithPlatform with a client identifier the caller has
+// already resolved (see ClientIDIn), instead of the one under the user
+// configuration directory. Everything else about the Manager is the same.
+func NewWithClientID(
+	brokerURL string,
+	appVersion string,
+	platform brokerapi.Platform,
+	clientID string,
+	httpClient *http.Client,
+) (*Manager, error) {
+	if clientID == "" {
+		return nil, errors.New("empty client ID")
+	}
 	return &Manager{
 		poster: HTTPClient{
 			BaseURL:    brokerURL,

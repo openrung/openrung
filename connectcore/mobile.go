@@ -168,6 +168,9 @@ func (s *Engine) validateMobile() error {
 	if s.TelemetryOutboxDirectory != "" {
 		return errors.New("mobile host must lend the single process-owned outbox")
 	}
+	if s.ClientIDDirectory != "" {
+		return errors.New("mobile host supplies the install UUID itself")
+	}
 	if s.Platform == brokerapi.PlatformAndroid && s.currentProtector() == nil {
 		return errors.New("Android mobile host requires socket protection")
 	}
@@ -406,7 +409,7 @@ func (s *Engine) InstallID() (string, error) {
 		}
 		return s.Mobile.InstallID, nil
 	}
-	return clientID()
+	return s.installClientID()
 }
 func (s *Engine) appVersion() string {
 	if s.Mobile != nil {
