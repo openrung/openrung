@@ -40,6 +40,11 @@ func (s *Engine) supervise(ctx context.Context, conn *connection, cur *candidate
 				_, err := s.verifyMobilePath(ctx, run, VerificationHealth)
 				return err
 			}
+		} else if cur.dialer != nil {
+			// No loopback port carries this tunnel: sweep through the run's
+			// own dialer.
+			sweep, dialer := s.dialerHealthProber(), cur.dialer
+			probe = func(ctx context.Context, _ int) error { return sweep(ctx, dialer) }
 		}
 		if cur.mobileRun != nil {
 			done := make(chan struct{})
@@ -213,11 +218,15 @@ func (s *Engine) supervise(ctx context.Context, conn *connection, cur *candidate
 		s.notify(Notice{Kind: NoticeFailoverStarted, FromRelayID: oldRelayID, Reason: triggerReason})
 		// Keep the last relay label during recovery: the user sees connecting
 		// plus log lines, not a bogus disconnect.
-		s.setStatus(StatusConnecting, keepLabel, clearError)
-		cur.teardown()
+		// Retire the candidate in the same step that publishes CONNECTING,
+		// and before stopping it (the stop can take its whole grace): from
+		// the moment a host can see the status, neither ActiveConnectionInfo
+		// nor DialTunnel may offer a run that is going away.
 		s.mu.Lock()
 		conn.active = nil
+		s.emitStatusLocked(StatusConnecting, keepLabel, clearError)
 		s.mu.Unlock()
+		cur.teardown()
 		// Let traffic fall back to the normal network during the reconnect gap
 		// instead of blackholing it against the dead loopback port.
 		s.releaseProxy(conn)
@@ -392,8 +401,8 @@ func (s *Engine) reladder(ctx context.Context, conn *connection, port int, targe
 	// The stable port was released while fetching and ranking. Recheck it at
 	// the last possible moment so a competing process that claimed it during
 	// that gap is reported as a local endpoint collision, not as a fleet of
-	// failed relays. TUN mode holds no such port.
-	if !s.tunMode() {
+	// failed relays. TUN mode and a SpecRuntime hold no such port.
+	if s.reservesProxyPort() {
 		if err := EnsureProxyPortAvailable(port); err != nil {
 			return nil, 0, "proxy_bind", err
 		}

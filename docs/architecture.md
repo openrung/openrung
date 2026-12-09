@@ -481,7 +481,11 @@ transports. Everything platform-specific reaches the engine through narrow
 interfaces: event sink, persistence, OS proxy control, elevation, and the NAT
 punch transport (`PunchEstablisher`), implemented in the root module's
 `internal/enginepunch` over `internal/punch`'s quic-go transport and wired in
-by each host. Relay wire
+by each host. The tunnel core is behind a seam too: a `TunnelRuntime` executes
+the sing-box config the engine builds, and a runtime that also implements
+`SpecRuntime` is handed a core-neutral `TunnelSpec` instead and is reached
+through its runs' dialer rather than a loopback proxy port (see the module
+README). Relay wire
 types come from `brokerapi`'s exported relay schema and WSS transport
 mechanics from `wsscore`, both pinned by version in the module's `go.mod` for
 external consumers while in-repo builds resolve them through local `replace`
