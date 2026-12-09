@@ -1,0 +1,43 @@
+# Modules that may be linked into a binary built from sdkcore, each with the
+# license it was reviewed under. license-gate.sh fails a build that links a
+# module missing from this file, so a new dependency is a deliberate edit
+# here, made together with THIRD_PARTY_NOTICES.md.
+#
+# sdkcore is meant to be embedded in applications under any license. A module
+# belongs here only if its license allows that: permissive, MPL-2.0 (file-level
+# copyleft), or LGPL with an exception that covers static linking. Nothing
+# under github.com/sagernet/ may be linked at all; the gate refuses that path
+# whatever this file says.
+#
+# Format: <module path> <license>
+
+github.com/openrung/openrung/brokerapi    MPL-2.0
+github.com/openrung/openrung/connectcore  MPL-2.0
+github.com/openrung/openrung/punchcore    MPL-2.0
+github.com/openrung/openrung/sdkcore      MPL-2.0
+github.com/openrung/openrung/wsscore      MPL-2.0
+
+github.com/xtls/xray-core                 MPL-2.0
+github.com/xtls/reality                   MPL-2.0
+github.com/hashicorp/yamux                MPL-2.0
+
+# LGPL-3.0 with the copyright holder's exception for combined works that link
+# the library statically or dynamically (see the module's LICENSE).
+github.com/juju/ratelimit                 LGPL-3.0-only-with-linking-exception
+
+github.com/andybalholm/brotli             MIT
+github.com/apernet/quic-go                MIT
+github.com/cloudflare/circl               BSD-3-Clause
+github.com/gorilla/websocket              BSD-2-Clause
+github.com/klauspost/compress             BSD-3-Clause-AND-Apache-2.0-AND-MIT
+github.com/klauspost/cpuid/v2             MIT
+github.com/miekg/dns                      BSD-3-Clause
+github.com/pires/go-proxyproto            Apache-2.0
+github.com/refraction-networking/utls     BSD-3-Clause
+golang.org/x/crypto                       BSD-3-Clause
+golang.org/x/net                          BSD-3-Clause
+golang.org/x/sys                          BSD-3-Clause
+golang.org/x/text                         BSD-3-Clause
+google.golang.org/grpc                    Apache-2.0
+google.golang.org/protobuf                BSD-3-Clause
+lukechampine.com/blake3                   MIT

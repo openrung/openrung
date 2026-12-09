@@ -443,9 +443,10 @@ OpenRung is licensed under the **GNU General Public License v3.0 or later**
 (GPL-3.0-or-later). See [`LICENSE`](LICENSE).
 
 The shared Go modules ([`brokerapi`](brokerapi), [`connectcore`](connectcore),
-[`punchcore`](punchcore) and [`wsscore`](wsscore)) are licensed under the
-**Mozilla Public License 2.0** (MPL-2.0) instead; each carries its own
-`LICENSE`. Copyright in them is held by the OpenRung Foundation.
+[`punchcore`](punchcore), [`sdkcore`](sdkcore) and [`wsscore`](wsscore)) are
+licensed under the **Mozilla Public License 2.0** (MPL-2.0) instead; each
+carries its own `LICENSE`. Copyright in them is held by the OpenRung
+Foundation.
 
 The mobile app (maintained in its own repository), the terminal client
 (`cmd/client`), and the desktop app statically link
@@ -453,7 +454,10 @@ The mobile app (maintained in its own repository), the terminal client
 combined apps are GPL-3.0-or-later. The relay
 transport's VLESS + REALITY + Vision support comes
 from [Xray-core](https://github.com/XTLS/Xray-core) (MPL-2.0), which the
-relay runs as a separate process.
+relay runs as a separate process. [`sdkcore`](sdkcore), the core of the SDK
+that other applications embed, is the exception among the clients: it links
+Xray-core instead of sing-box, and a CI check keeps GPL-licensed modules out
+of its build.
 
 Third-party components bundled or linked into distributed artifacts (Docker
 images, server binaries), and the attribution and source-offer

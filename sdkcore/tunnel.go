@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package sdkcore
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/openrung/openrung/connectcore"
+	"github.com/openrung/openrung/connectcore/client"
+
+	"github.com/openrung/openrung/sdkcore/xrayrt"
+)
+
+// tunnelTiming paces the relay connection.
+type tunnelTiming struct {
+	// idleAfter is how long the relay connection is kept with no relayed
+	// connection open before the engine disconnects.
+	idleAfter time.Duration
+	// waitLimit bounds how long a connection that needs a relay waits for
+	// the engine to have one.
+	waitLimit time.Duration
+	// retryAfter is the least time between two connect attempts after one
+	// failed, so a burst of connections does not become a burst of broker
+	// requests. A network change lifts it.
+	retryAfter time.Duration
+}
+
+var defaultTunnelTiming = tunnelTiming{
+	idleAfter:  10 * time.Minute,
+	waitLimit:  30 * time.Second,
+	retryAfter: 30 * time.Second,
+}
+
+var (
+	errRelayUnavailable = errors.New("no relay is available")
+	errSessionStopped   = errors.New("the SDK was stopped")
+)
+
+// relayEngine is what the SDK uses of the connection engine.
+type relayEngine interface {
+	Start()
+	Stop()
+	ConnectTarget(brokerURL string, target connectcore.RelayTarget) error
+	Disconnect() error
+	DialTunnel(ctx context.Context, network, address string) (net.Conn, error)
+	UpdateNetworkState(state connectcore.NetworkState)
+}
+
+// newConnectEngine wires the shared engine the way every SDK host does: proxy
+// mode, Xray-core in the process as the tunnel runtime, no OS proxy, no OS
+// DNS, no elevation, no NAT punch.
+func newConnectEngine(cfg Config, sink connectcore.EventSink) relayEngine {
+	client.SetAppVersion(Version())
+	engine := connectcore.New()
+	engine.Sink = sink
+	engine.Platform = platform()
+	engine.Key = cfg.Key
+	engine.TunnelRuntime = xrayrt.New()
+	engine.PunchEnabled = false
+	if cfg.StateDir != "" {
+		engine.Persistence = &stateStore{dir: cfg.StateDir}
+		engine.TelemetryOutboxDirectory = filepath.Join(cfg.StateDir, "telemetry")
+	}
+	return engine
+}
+
+// tunnel owns the relay connection of one session: it connects the engine
+// when a connection first needs a relay, hands out connections through it,
+// and disconnects it once it has been idle for long enough. It is the
+// engine's event sink.
+type tunnel struct {
+	engine    relayEngine
+	brokerURL string
+	publish   func(State)
+	log       func(string)
+	timing    tunnelTiming
+
+	// connecting serializes every decision about the relay connection as a
+	// whole, each taken together with the engine call that carries it out:
+	// starting a connect, dropping an idle connection, handing a connection
+	// out, and stopping. It is held across those engine calls and never
+	// taken from the engine's callbacks, which only need mu.
+	connecting sync.Mutex
+
+	mu       sync.Mutex
+	status   connectcore.Status
+	changed  chan struct{} // closed and replaced on every status change
+	failedAt time.Time
+	relayed  int // open connections handed out by dial
+	idle     *time.Timer
+	stopped  bool
+}
+
+func newTunnel(brokerURL string, timing tunnelTiming, publish func(State), log func(string)) *tunnel {
+	return &tunnel{
+		brokerURL: brokerURL,
+		publish:   publish,
+		log:       log,
+		timing:    timing,
+		status:    connectcore.StatusDisconnected,
+		changed:   make(chan struct{}),
+	}
+}
+
+// StateChanged implements connectcore.EventSink. The engine calls it under
+// its own lock, so it only records the status and never calls the engine.
+func (t *tunnel) StateChanged(state connectcore.State) {
+	t.mu.Lock()
+	if t.stopped || state.Status == t.status {
+		t.mu.Unlock()
+		return
+	}
+	t.setStatusLocked(state.Status)
+	t.mu.Unlock()
+}
+
+func (t *tunnel) setStatusLocked(status connectcore.Status) {
+	t.status = status
+	close(t.changed)
+	t.changed = make(chan struct{})
+	if status == connectcore.StatusFailed {
+		t.failedAt = time.Now()
+	}
+	t.armIdleLocked()
+	switch status {
+	case connectcore.StatusPreparing, connectcore.StatusConnecting:
+		t.publish(StateConnecting)
+	case connectcore.StatusConnected:
+		t.publish(StateRelayed)
+	case connectcore.StatusFailed:
+		t.publish(StateFailed)
+	default:
+		t.publish(StateDirect)
+	}
+}
+
+// Log implements connectcore.EventSink.
+func (t *tunnel) Log(entry connectcore.LogEntry) {
+	if t.log != nil {
+		t.log(entry.Line)
+	}
+}
+
+// armIdleLocked runs the idle timer exactly while the engine is connected and
+// no relayed connection is open.
+func (t *tunnel) armIdleLocked() {
+	if t.idle != nil {
+		t.idle.Stop()
+		t.idle = nil
+	}
+	if t.stopped || t.status != connectcore.StatusConnected || t.relayed > 0 {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(t.timing.idleAfter, func() {
+		// Decide and disconnect in one step with respect to dial. Otherwise
+		// a connection could be handed out between the two and go down with
+		// the relay connection it was just given.
+		t.connecting.Lock()
+		defer t.connecting.Unlock()
+		t.mu.Lock()
+		expired := t.idle == timer
+		t.mu.Unlock()
+		if expired {
+			_ = t.engine.Disconnect()
+		}
+	})
+	t.idle = timer
+}
+
+// need starts connecting if the engine is not connected or connecting. It
+// returns at once; dial is what waits.
+func (t *tunnel) need() {
+	go func() { _ = t.connect() }()
+}
+
+func (t *tunnel) connect() error {
+	t.connecting.Lock()
+	defer t.connecting.Unlock()
+	t.mu.Lock()
+	status, stopped := t.status, t.stopped
+	tooSoon := status == connectcore.StatusFailed && time.Since(t.failedAt) < t.timing.retryAfter
+	t.mu.Unlock()
+	switch {
+	case stopped:
+		return errSessionStopped
+	case status != connectcore.StatusDisconnected && status != connectcore.StatusFailed:
+		return nil
+	case tooSoon:
+		return errRelayUnavailable
+	}
+	// Publishes "preparing" through StateChanged before it returns.
+	return t.engine.ConnectTarget(t.brokerURL, connectcore.RelayTarget{})
+}
+
+// dial opens a connection to address through the relay, connecting the engine
+// first when needed and waiting up to waitLimit for it. The returned
+// connection counts against the idle timer until it is closed.
+//
+// A connection comes back before the relay has been contacted (see
+// connectcore.TunnelDialer), so the caller bounds the wait for the first
+// byte itself.
+func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.timing.waitLimit)
+	defer cancel()
+	for {
+		t.mu.Lock()
+		status, changed, stopped := t.status, t.changed, t.stopped
+		t.mu.Unlock()
+		if stopped {
+			return nil, errSessionStopped
+		}
+		switch status {
+		case connectcore.StatusConnected:
+			conn, err := t.handOut(ctx, address)
+			if err == nil {
+				return conn, nil
+			}
+			// The promoted run went away between the status and the dial:
+			// the status change that says so is already on its way.
+			if !errors.Is(err, connectcore.ErrTunnelNotConnected) {
+				return nil, err
+			}
+		case connectcore.StatusDisconnected, connectcore.StatusFailed:
+			if err := t.connect(); err != nil {
+				return nil, err
+			}
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, errRelayUnavailable
+		}
+	}
+}
+
+// handOut dials through the engine and counts the connection, as one step
+// with respect to the idle disconnect: either the connection is counted
+// before the idle timer decides, and the timer finds it was re-armed, or the
+// disconnect has already reached the engine and the dial reports that no
+// tunnel is connected. The dial itself returns at once (see dial).
+func (t *tunnel) handOut(ctx context.Context, address string) (net.Conn, error) {
+	t.connecting.Lock()
+	defer t.connecting.Unlock()
+	conn, err := t.engine.DialTunnel(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	return t.track(conn), nil
+}
+
+func (t *tunnel) track(conn net.Conn) net.Conn {
+	t.mu.Lock()
+	t.relayed++
+	t.armIdleLocked()
+	t.mu.Unlock()
+	return &relayedConn{Conn: conn, tunnel: t}
+}
+
+func (t *tunnel) release() {
+	t.mu.Lock()
+	t.relayed--
+	t.armIdleLocked()
+	t.mu.Unlock()
+}
+
+// networkChanged lifts the retry interval and forgets a failure: both were
+// verdicts on the previous network.
+func (t *tunnel) networkChanged() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.failedAt = time.Time{}
+	if !t.stopped && t.status == connectcore.StatusFailed {
+		t.setStatusLocked(connectcore.StatusDisconnected)
+	}
+}
+
+// stop ends the engine. Connections handed out through it are closed by the
+// engine's teardown.
+//
+// It marks the tunnel stopped under the lock connect holds across its call
+// into the engine. A connect already on its way in therefore finishes before
+// the engine is stopped, and is torn down with it; one that comes later sees
+// the mark. Without that, a connect could begin a session on an engine that
+// nobody would stop again.
+func (t *tunnel) stop() {
+	t.connecting.Lock()
+	t.mu.Lock()
+	t.stopped = true
+	if t.idle != nil {
+		t.idle.Stop()
+		t.idle = nil
+	}
+	close(t.changed)
+	t.changed = make(chan struct{})
+	t.mu.Unlock()
+	t.connecting.Unlock()
+	t.engine.Stop()
+}
+
+// relayedConn releases its place in the tunnel's count when it is closed.
+type relayedConn struct {
+	net.Conn
+	tunnel *tunnel
+	once   sync.Once
+}
+
+func (c *relayedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.tunnel.release)
+	return err
+}
+
+// stateStore is the engine's persistence for an SDK host. The engine's
+// interface is shaped for the apps: recents are a user-interface list, and
+// the proxy port and proxy snapshot belong to a loopback listener and an OS
+// proxy setting the SDK does not have. What is left to keep is the
+// broker-assigned user ID, so support can identify an installation.
+type stateStore struct {
+	dir string
+}
+
+var (
+	_ connectcore.Persistence       = (*stateStore)(nil)
+	_ connectcore.UserIDPersistence = (*stateStore)(nil)
+)
+
+func (*stateStore) LoadRecents() []connectcore.RecentNode      { return nil }
+func (*stateStore) SaveRecents([]connectcore.RecentNode) error { return nil }
+func (*stateStore) LoadProxyPort() (int, bool)                 { return 0, false }
+func (*stateStore) LoadOrSaveProxyPort(candidate int) (int, error) {
+	return candidate, nil
+}
+func (*stateStore) SaveProxySnapshot(connectcore.OSProxySnapshot) error { return nil }
+func (*stateStore) LoadProxySnapshot() (connectcore.OSProxySnapshot, bool) {
+	return nil, false
+}
+func (*stateStore) ClearProxySnapshot() error { return nil }
+
+// SaveUserID implements connectcore.UserIDPersistence.
+func (s *stateStore) SaveUserID(userID string) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(s.dir, "user-id"), []byte(userID+"\n"), 0o600)
+}

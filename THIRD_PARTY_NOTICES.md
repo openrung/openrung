@@ -22,6 +22,12 @@ must surface it:
   file plus `LICENSE`; a frontend test pins the bundled GPL text to `LICENSE`
   and the Windows driver license texts).
 
+- **SDK core (`sdkcore`)** — a different linked set from every channel above,
+  with no GPL component: section 9. It applies to any binary that links the
+  module, including the headless host (`sdkcore/cmd/sdkclient`). SDK packages
+  for applications are built and distributed from their own repository and
+  carry their own notices, which start from that section.
+
 The OpenRung mobile app is developed and distributed from its own repository
 and must carry its own third-party notices (in-app "Open Source Licenses"
 screen), including the sing-box / Libbox transitive set for the exact engine
@@ -521,6 +527,114 @@ extracted/loaded at runtime by sing-box's own code.
   (text: https://www.gnu.org/licenses/lgpl-3.0.txt; it incorporates GPL-3.0,
   bundled in this repository as `LICENSE`); complete corresponding source:
   https://github.com/basil00/WinDivert (v2.2.2).
+
+---
+
+## 9. SDK core (`sdkcore`)
+
+`sdkcore` is the part of OpenRung that other applications embed. It links
+Xray-core as its tunnel core instead of sing-box, so that **no GPL-licensed
+component is part of the build**; sections 1, 7 and 8 do not apply to it.
+`sdkcore/license-gate.sh` runs in CI and fails if the build links any module
+under `github.com/sagernet/`, or any module that is not listed in
+`sdkcore/linked-modules.txt`.
+
+This is the complete linked set of `sdkcore/cmd/sdkclient`: the union of
+`go list -deps ./cmd/sdkclient` for Android, iOS, Linux and macOS, at the
+versions in `sdkcore/go.mod`. A binary that links `sdkcore` must surface these
+notices.
+
+### 9.1 MPL-2.0 — notice and source pointer
+
+- **OpenRung shared modules** — `brokerapi`, `connectcore`, `punchcore`,
+  `sdkcore`, `wsscore`. Copyright OpenRung Foundation. Source: this
+  repository, at the module tag (`<module>/vX.Y.Z`) each build pins.
+- **Xray-core, modified** — `github.com/xtls/xray-core` v1.260327.0
+  (release v26.3.27). Copyright the Xray-core authors.
+  - **Modification:** the build uses the fork
+    https://github.com/openrung/xray-core at tag `v1.260327.0-openrung.1`,
+    which is that release plus one commit. The commit changes three files
+    (`transport/internet/system_dialer.go`,
+    `transport/internet/system_listener.go` and
+    `app/proxyman/outbound/uot.go`) so that the core dial and listen path no
+    longer imports `github.com/sagernet/sing`: the socket control callback
+    type is declared locally, and the outbound handler's UDP-over-TCP helper
+    is disabled. Those files remain under MPL-2.0.
+  - **Source for the exact version (MPL-2.0 §3.2):**
+    https://github.com/openrung/xray-core/tree/v1.260327.0-openrung.1
+  - **License text:** https://github.com/XTLS/Xray-core/blob/main/LICENSE
+- **REALITY** — `github.com/xtls/reality`
+  v0.0.0-20260322125925-9234c772ba8f. Copyright (c) 2023 RPRX; it is a
+  modified copy of Go's `crypto/tls`, Copyright (c) 2009 The Go Authors
+  (BSD-3-Clause, the module's `LICENSE-Go`). Source and license:
+  https://github.com/XTLS/REALITY
+- **yamux** — `github.com/hashicorp/yamux` v0.1.2. Copyright (c) 2014
+  HashiCorp, Inc. Source and license:
+  https://github.com/hashicorp/yamux/tree/v0.1.2
+
+### 9.2 LGPL-3.0 with a linking exception
+
+- **ratelimit** — `github.com/juju/ratelimit` v1.0.2 (used by REALITY).
+  Copyright (C) 2015 Canonical Ltd. Licensed under the GNU Lesser General
+  Public License version 3, with this exception from the module's `LICENSE`:
+
+  > As a special exception to the GNU Lesser General Public License version 3
+  > ("LGPL3"), the copyright holders of this Library give you permission to
+  > convey to a third party a Combined Work that links statically or
+  > dynamically to this Library without providing any Minimal Corresponding
+  > Source or Minimal Application Code as set out in 4d or providing the
+  > installation information set out in section 4e, provided that you comply
+  > with the other provisions of LGPL3 and provided that you meet, for the
+  > Application the terms and conditions of the license(s) which apply to the
+  > Application.
+
+  The library is used unmodified. Source and full license text:
+  https://github.com/juju/ratelimit/tree/v1.0.2 ; LGPL-3.0 text:
+  https://www.gnu.org/licenses/lgpl-3.0.txt (it incorporates GPL-3.0, bundled
+  in this repository as `LICENSE`).
+
+### 9.3 Permissive components (attribution required on distribution)
+
+**BSD-3-Clause** (text: Appendix A)
+
+- `github.com/refraction-networking/utls`
+  v1.8.3-0.20260301010127-aa6edf4b11af (uTLS) — Copyright (c) 2009 The Go
+  Authors
+- `github.com/cloudflare/circl` v1.6.3 — Copyright (c) 2019 Cloudflare;
+  portions Copyright (c) 2009 The Go Authors
+- `github.com/miekg/dns` v1.1.72 — Copyright (c) 2009 The Go Authors;
+  extensions Copyright (c) 2011 Miek Gieben
+- `github.com/klauspost/compress` v1.17.4 — Copyright (c) 2012 The Go
+  Authors; Copyright (c) 2019 Klaus Post. Parts of the module are under
+  Apache-2.0 and MIT (see its `LICENSE`).
+- `google.golang.org/protobuf` v1.36.11 — Copyright (c) 2018 The Go Authors
+- `golang.org/x/crypto` v0.49.0, `golang.org/x/net` v0.52.0,
+  `golang.org/x/sys` v0.45.0, `golang.org/x/text` v0.35.0, and the Go
+  standard library and runtime — Copyright (c) 2009 The Go Authors
+
+**BSD-2-Clause**
+
+- `github.com/gorilla/websocket` v1.5.3 — Copyright (c) 2013 The Gorilla
+  WebSocket Authors. License text:
+  https://github.com/gorilla/websocket/blob/v1.5.3/LICENSE
+
+**MIT** (text: Appendix A)
+
+- `github.com/andybalholm/brotli` v1.0.6 — Copyright (c) 2009, 2010,
+  2013-2016 by the Brotli Authors
+- `github.com/apernet/quic-go` v0.59.1-0.20260217092621-db4786c77a22 —
+  Copyright (c) 2016 the quic-go authors & Google, Inc.
+- `github.com/klauspost/cpuid/v2` v2.3.0 — Copyright (c) 2015 Klaus Post
+- `lukechampine.com/blake3` v1.4.1 — Copyright (c) 2020 Luke Champine
+
+**Apache-2.0** (text: https://www.apache.org/licenses/LICENSE-2.0)
+
+- `github.com/pires/go-proxyproto` v0.11.0 — the go-proxyproto authors (the
+  module states no copyright line)
+- `google.golang.org/grpc` v1.79.3 — Copyright 2014 gRPC authors
+
+OpenRung is **not affiliated with or endorsed by** Xray-core or its authors;
+the names are used only descriptively.
 
 ---
 
