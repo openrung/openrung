@@ -8,8 +8,9 @@ import "sync"
 type route int
 
 const (
-	// routeDirect: direct, with no fallback. Every undeclared host, and
-	// everything while the SDK is stopped or off.
+	// routeDirect: direct, with no fallback. Every undeclared host,
+	// everything while the SDK is stopped or off, and every connection to
+	// the plain-HTTP port.
 	routeDirect route = iota
 	// routeDirectFirst: a declared host whose direct path has not failed on
 	// this network. Direct, watched, with the relay as the fallback.
@@ -69,10 +70,17 @@ func (s *session) state() State {
 	return s.current
 }
 
-// route decides how a new connection to host starts. Only the name decides:
-// an undeclared host is direct whatever else is true.
-func (s *session) route(host string) route {
-	if s == nil || s.mode == ModeOff || !s.hosts.match(host) {
+// plainHTTPPort is the port whose traffic a relay could read and alter. A
+// relay is meant to see a destination and ciphertext, so a connection to it
+// is never carried through one.
+const plainHTTPPort = 80
+
+// route decides how a new connection to host and port starts. An undeclared
+// host is direct whatever else is true, and so is the plain-HTTP port of a
+// declared one: in every mode, and whatever is known about the host's direct
+// path.
+func (s *session) route(host string, port int) route {
+	if s == nil || s.mode == ModeOff || port == plainHTTPPort || !s.hosts.match(host) {
 		return routeDirect
 	}
 	if s.mode == ModeAlways {

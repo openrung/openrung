@@ -37,7 +37,7 @@ var versionFile string
 func Version() string { return strings.TrimSpace(versionFile) }
 
 // Mode selects how declared hosts are routed. Undeclared hosts go direct in
-// every mode.
+// every mode, and so does every connection to port 80.
 type Mode string
 
 const (

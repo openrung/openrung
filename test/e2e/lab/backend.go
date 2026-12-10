@@ -138,7 +138,8 @@ func backend(next http.Handler) http.Handler {
 		if r.TLS != nil {
 			scheme = "https"
 		}
-		logSeen("request", r.Method+" "+scheme+"://"+host+r.URL.Path, from)
+		// The URL as the client wrote it: with the port when it named one.
+		logSeen("request", r.Method+" "+scheme+"://"+strings.ToLower(r.Host)+r.URL.Path, from)
 		// Over TLS a silent backend never gets as far as a request.
 		if r.TLS == nil && faultFor(host, from) == Silent {
 			<-r.Context().Done()
@@ -196,7 +197,8 @@ type Seen struct {
 	// then the request.
 	Kind string
 	// Request is the method and URL of a request, such as
-	// "GET https://example.org/ip". Empty for a hello.
+	// "GET https://example.org/ip", with the port when the client named
+	// one. Empty for a hello.
 	Request string
 	// From is the address the connection came from: the user's router for
 	// direct traffic, a relay's exit address for relayed traffic.

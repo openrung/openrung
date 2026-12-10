@@ -62,7 +62,7 @@ func (p *proxy) carry(app net.Conn, req request) {
 	// Whatever this connection learns about the direct path, it learns about
 	// the network it started on.
 	epoch := sess.networkEpoch()
-	switch sess.route(req.host) {
+	switch sess.route(req.host, req.port) {
 	case routeDirect:
 		upstream, err := p.dialDirect("tcp", req.address(), p.timing.plainDial)
 		if err != nil {

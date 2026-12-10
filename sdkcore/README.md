@@ -20,6 +20,10 @@ and declares which hosts are its own backends.
 - A connection to a **declared** host goes direct first. If the direct path
   fails, the host is remembered as needing a relay until the network changes,
   and later connections to it go through an OpenRung relay.
+- A connection to **port 80** always goes direct, to a declared host as to
+  any other, in every mode. Plain HTTP is something a relay could read and
+  alter, and a relay is meant to see a destination and ciphertext. Such a
+  connection is not watched, and its failure says nothing about the host.
 - The relay path is the shared connection engine (`connectcore`) with
   Xray-core running inside the process (`xrayrt`). Nothing listens for the
   tunnel. The proxy reaches it through `Engine.DialTunnel`, so no other
@@ -48,8 +52,9 @@ sdk.Stop()
   suffix but not the suffix itself. IP addresses, ports, schemes and patterns
   for a whole top-level domain are refused.
 - **Modes.** `auto` is the behaviour above. `always` sends every connection to
-  a declared host through a relay and never falls back to the direct path.
-  `off` sends everything direct and contacts neither a broker nor a relay.
+  a declared host, other than one to port 80, through a relay and never falls
+  back to the direct path. `off` sends everything direct and contacts neither
+  a broker nor a relay.
 - **States.** `idle` (not started), `direct` (no relay connection open or
   wanted), `connecting`, `relayed`, `failed` (no relay could be reached;
   direct traffic is unaffected).
@@ -113,23 +118,27 @@ Two things follow from "the proxy opens connections and nothing more":
   one. HTTP CONNECT always carries the name; with SOCKS5, use the form that
   leaves resolution to the proxy (`socks5h`).
 - An `http://` URL sent through an HTTP proxy is a request in absolute form,
-  not a `CONNECT`, and is answered `405`. SOCKS5 on the same port carries
-  plain HTTP.
+  not a `CONNECT`, and is answered `405`. SOCKS5 on the same port takes
+  plain HTTP, and so does a `CONNECT` to the backend's plain-HTTP port. On
+  either side a connection to port 80 goes direct and is never relayed. Plain
+  HTTP on another port is routed like any other connection, so a relay that
+  carries it sees it unencrypted: use TLS for what a relay should not read.
 
 ## When a failing connection moves to the relay
 
 "No answer came back" does not prove that the backend received nothing, so
 the proxy never sends application data twice. A declared host's direct
-connection is watched until the backend has sent its first byte, and it
-counts as failed if the dial fails, the connection is reset or closed, or
-nothing arrives within a deadline of the application's first byte. What
-happens to that one connection then depends on what it has already sent:
+connection, on any port but 80, is watched until the backend has sent its
+first byte, and it counts as failed if the dial fails, the connection is
+reset or closed, or nothing arrives within a deadline of the application's
+first byte. What happens to that one connection then depends on what it has
+already sent:
 
 | The application has sent on the direct path | The connection |
 | --- | --- |
 | Nothing | continues through the relay |
 | Exactly one complete TLS ClientHello with no early data, and nothing after it | has the ClientHello sent again through the relay; the application sees one slow connection |
-| Anything else: plain HTTP, another protocol, early data, a ClientHello the parser does not fully account for, any byte after the ClientHello | is closed with an error; later connections use the relay |
+| Anything else: plain HTTP (on a port other than 80), another protocol, early data, a ClientHello the parser does not fully account for, any byte after the ClientHello | is closed with an error; later connections use the relay |
 
 Once any byte from the backend has reached the application, the connection is
 never moved: the application is inside an exchange no other connection can
@@ -140,6 +149,10 @@ follows the application ending its own side of a connection, unless the
 backend then stays silent until the deadline. A connection dialed before a
 network change marks nothing when it fails after it: it failed with its
 network, which says nothing about the host on the new one.
+
+A connection to port 80 is outside all of this. It is never moved and never
+marks its host, and it goes direct even when the host's other connections use
+the relay.
 
 The ClientHello parser (`clienthello.go`) is strict, and a doubt is a
 refusal. To keep the replayable case available, the proxy forwards nothing
