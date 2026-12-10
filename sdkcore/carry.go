@@ -42,6 +42,13 @@ import (
 // forwards nothing beyond a complete ClientHello on the direct path until the
 // destination has answered.
 
+// The proxy's own log lines, one for each connection a relay carries. They
+// say which way a connection went and never where it was going.
+const (
+	noteRelayed = "a connection to a declared host is carried through the relay"
+	noteMoved   = "a connection to a declared host moved to the relay after its direct path failed"
+)
+
 // maxHeld bounds the application bytes kept back while a verdict or a relay
 // is awaited. Beyond it the proxy stops reading from the application.
 const maxHeld = 64 << 10
@@ -112,6 +119,7 @@ func (p *proxy) carryThroughRelay(sess *session, app net.Conn, req request) {
 		_ = app.Close()
 		return
 	}
+	sess.tunnel.note(noteRelayed)
 	c := p.newCarried(sess, app, req)
 	c.relay = relay
 	c.phase = phaseRelay
@@ -548,6 +556,7 @@ func (c *carried) switchToRelay() {
 	}
 	c.phase = phaseRelay
 	c.relay = relay
+	c.sess.tunnel.note(noteMoved)
 	first := append(c.sent, c.held...)
 	c.sent, c.held = nil, nil
 	if len(first) > 0 {

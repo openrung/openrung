@@ -294,6 +294,7 @@ type harness struct {
 	directDials map[string]int
 	engines     int
 	states      []State
+	logged      []string
 }
 
 func newHarness(t *testing.T) *harness {
@@ -369,10 +370,25 @@ func (h *harness) start(mode Mode, hosts ...string) {
 		h.mu.Lock()
 		h.states = append(h.states, state)
 		h.mu.Unlock()
+	}, Log: func(line string) {
+		h.mu.Lock()
+		h.logged = append(h.logged, line)
+		h.mu.Unlock()
 	}})
 	if err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+// logLines returns how often each line was logged.
+func (h *harness) logLines() map[string]int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lines := make(map[string]int)
+	for _, line := range h.logged {
+		lines[line]++
+	}
+	return lines
 }
 
 func (h *harness) seenStates() []State {

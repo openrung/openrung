@@ -104,8 +104,9 @@ type Config struct {
 	// OnState receives every state change, in order, on a goroutine of its
 	// own. It may call back into the SDK.
 	OnState func(State)
-	// Log receives the connection engine's log lines. They name relays and
-	// broker endpoints, never the destinations of the application's traffic.
+	// Log receives the connection engine's log lines, and one line for each
+	// connection that a relay carries. They name relays and broker
+	// endpoints, never the destinations of the application's traffic.
 	Log func(line string)
 }
 
