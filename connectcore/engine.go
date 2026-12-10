@@ -484,9 +484,14 @@ type Engine struct {
 	// durable on-disk outbox (clienttelemetry.Outbox, ADR-003 A3): events a
 	// session could not flush — a killed process, an expired Shutdown budget
 	// — are uploaded by the next session instead of dying with the process.
-	// The mobile hosts set it (Android files dir, the iOS App Group
-	// container); desktop and the TUI may leave it empty and keep the
-	// in-memory queue their single foreground sessions have always had.
+	// The engine creates the directory when it first opens the outbox, and
+	// owns the outbox it opened: it holds the outbox's file lock from the
+	// first session that records an event until Stop, so the next engine on
+	// the same directory, in this process or a later one, finds the queue.
+	// A host that ends an engine without Stop keeps the lock until the
+	// process exits. Hosts that leave this empty (desktop, the TUI) keep the
+	// in-memory queue their single foreground sessions have always had; a
+	// mobile host lends its own outbox instead (MobileHost.Outbox).
 	// Assign before Start or the first Connect.
 	TelemetryOutboxDirectory string
 
@@ -503,7 +508,7 @@ type Engine struct {
 	// TelemetryDisabled turns the engine's telemetry off. No telemetry
 	// session is begun, so no event is recorded, queued or uploaded and no
 	// heartbeat is sent; the outbox in TelemetryOutboxDirectory is not
-	// opened; the public-address lookup that labels events with a location
+	// opened and its directory is not created; the public-address lookup that labels events with a location
 	// is not made; a connect reads or creates no client ID; and discovery
 	// and WSS ticket requests carry no client or session identifier.
 	// Connecting, failover and per-user access are unaffected. Assign before
@@ -527,12 +532,13 @@ type Engine struct {
 	// sockets.go), rebuilt when the protector changes.
 	protectedHTTP protectedHTTPClients
 
-	// outboxOnce lazily opens the one shared persistent outbox (nil when
-	// TelemetryOutboxDirectory is unset or the open failed); every session's
-	// manager attaches to it, so the cross-process file lock is taken once
-	// for the engine's lifetime.
-	outboxOnce sync.Once
-	outbox     *clienttelemetry.Outbox
+	// outbox is the persistent outbox this engine opened (nil when
+	// TelemetryOutboxDirectory is unset, before the first session, after
+	// Stop, or when the open failed). Every session's manager attaches to
+	// it, so the cross-process file lock is taken once and held until Stop
+	// releases it. outboxMu guards the field.
+	outboxMu sync.Mutex
+	outbox   *clienttelemetry.Outbox
 
 	// connectMu serializes the Connect/Disconnect mutation surface. Hosts may
 	// dispatch every call on its own goroutine (the desktop webview bridge
@@ -794,11 +800,19 @@ func (s *Engine) restoreLeftoverSnapshot() bool {
 
 // Stop tears down any live tunnel so the OS proxy is restored on quit. It is
 // Shutdown with the engine's default flush budget, its outcome dropped — a
-// desktop quit has no one left to tell. Held under connectMu like
-// Connect/Disconnect so a connect racing app-quit can't slip a new connection
-// in behind the teardown.
+// desktop quit has no one left to tell — followed by the release of the
+// telemetry outbox this engine opened in TelemetryOutboxDirectory, so that
+// another engine on the same directory can take the queue over without
+// waiting for this process to exit. Events that did not flush stay in the
+// file. An engine connected again after Stop opens the outbox again. Held
+// under connectMu like Connect/Disconnect so a connect racing app-quit can't
+// slip a new connection in behind the teardown, or open the outbox between
+// the teardown and the release.
 func (s *Engine) Stop() {
-	_ = s.Shutdown(0)
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	_ = s.shutdownLocked(0)
+	s.releaseTelemetryOutbox()
 }
 
 // Prepare mirrors the mobile bridge's OS-consent step: proxy mode needs no OS

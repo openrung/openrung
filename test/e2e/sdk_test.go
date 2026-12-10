@@ -6,6 +6,8 @@ package e2e
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -523,5 +525,62 @@ func TestSDKTelemetryOffAndOneClientAcrossStarts(t *testing.T) {
 	}
 	if len(clients) != 1 {
 		t.Errorf("the broker recorded %d client(s) for one installation: %v", len(clients), clients)
+	}
+}
+
+// The application stops while its network refuses the broker, so the SDK
+// cannot report how the session ended. The report waits in the SDK's state
+// directory, and the broker receives it after the application has been
+// started again on a network that reaches the broker: both sessions' ends are
+// recorded, the first one's by the second process.
+func TestSDKTelemetryWaitsForTheBroker(t *testing.T) {
+	scenario(t)
+	since := time.Now()
+	start := func(run lab.SDKRun) *lab.SDK {
+		run.Mode, run.Hosts = lab.SDKAlways, appHosts
+		must(t, lab.Stop(lab.SDKService))
+		sdk, err := lab.StartSDKRun(run)
+		must(t, err)
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("sdkclient log:\n%s", sdk.Log())
+			}
+			_ = lab.Stop(lab.SDKService)
+		})
+		exitsFromRelay(t, sdk, "https://"+appAPI)
+		return sdk
+	}
+
+	sdk := start(lab.SDKRun{})
+	reachBroker, err := lab.Block("gw-user", lab.Match{Dst: lab.BrokerAddr, Proto: "tcp", Port: 8080}, lab.Reset)
+	must(t, err)
+	must(t, sdk.Stop())
+	queue := filepath.Join(lab.StateDir(lab.SDKService), "sdk", "telemetry", "openrung-telemetry-outbox.jsonl")
+	kept, err := os.ReadFile(queue)
+	must(t, err)
+	if !strings.Contains(string(kept), "connection_ended") {
+		t.Fatalf("the end of the session is not in the SDK's state directory:\n%s", kept)
+	}
+	must(t, reachBroker())
+
+	must(t, start(lab.SDKRun{Restart: true}).Stop())
+	sessions := map[string]bool{}
+	must(t, lab.Eventually(30*time.Second, func() error {
+		records, err := lab.TelemetrySince(since)
+		if err != nil {
+			return err
+		}
+		for _, record := range records {
+			if record.Event.Event == "connection_ended" {
+				sessions[record.Event.SessionID] = true
+			}
+		}
+		if len(sessions) < 2 {
+			return fmt.Errorf("the broker has recorded the end of %d session(s), want 2", len(sessions))
+		}
+		return nil
+	}))
+	if left, err := os.ReadFile(queue); err != nil || len(left) != 0 {
+		t.Errorf("the SDK still keeps reports the broker accepted (%v):\n%s", err, left)
 	}
 }

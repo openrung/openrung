@@ -70,6 +70,11 @@ func newConnectEngine(cfg Config, sink connectcore.EventSink) relayEngine {
 		// (Android), and that directory would not be the SDK's to write to
 		// anyway: the client ID lives with the rest of the SDK's state.
 		engine.ClientIDDirectory = cfg.StateDir
+		// The engine creates this directory when a session first records an
+		// event, so nothing appears with telemetry off, and holds the queue
+		// in it until Stop. The SDK builds an engine for every Start and
+		// stops the one before it first (see SDK.stopLocked), so each engine
+		// finds what the last one could not upload.
 		engine.TelemetryOutboxDirectory = filepath.Join(cfg.StateDir, "telemetry")
 	}
 	return engine

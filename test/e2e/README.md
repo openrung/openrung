@@ -119,6 +119,7 @@ puts a user or a relay in.
 | Mode `always`: declared hosts are relayed, others never | `TestSDKModeAlways` |
 | Mode `off`: nothing is relayed | `TestSDKModeOff` |
 | Started again with no home directory, and with telemetry off: one client to the broker, and nothing reported while it is off | `TestSDKTelemetryOffAndOneClientAcrossStarts` |
+| Stopped while the network refuses the broker, then started again: the report of the first session's end waits in the state directory and is delivered by the second process | `TestSDKTelemetryWaitsForTheBroker` |
 | **Relay** | |
 | Crashes and restarts, keeps its identity | `TestRelayCrashAndRestart` |
 | Loses its path to the broker, then regains it | `TestRelayLosesBroker` |

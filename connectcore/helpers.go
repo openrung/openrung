@@ -13,6 +13,7 @@ import (
 
 	"github.com/openrung/openrung/connectcore/client"
 	"github.com/openrung/openrung/connectcore/clienttelemetry"
+	"github.com/openrung/openrung/connectcore/sudouser"
 )
 
 // newManager builds a best-effort telemetry manager (parity with the mobile
@@ -62,9 +63,11 @@ func (s *Engine) newManager(brokerURL string) *clienttelemetry.Manager {
 // engine artifact, not host configuration.
 const telemetryOutboxFileName = "openrung-telemetry-outbox.jsonl"
 
-// telemetryOutbox lazily opens the shared persistent outbox, once for the
-// engine's lifetime. Nil when the host set no directory or the open failed —
-// telemetry then stays on the in-memory queue, and must never fail a connect.
+// telemetryOutbox returns the persistent outbox, opening it (and creating its
+// directory) on first use and again after Stop released it. Nil when the host
+// set no directory or the open failed — telemetry then stays on the in-memory
+// queue, and must never fail a connect. A failed open is tried again by the
+// next session.
 func (s *Engine) telemetryOutbox() *clienttelemetry.Outbox {
 	if s.Mobile != nil {
 		return s.Mobile.Outbox
@@ -72,35 +75,55 @@ func (s *Engine) telemetryOutbox() *clienttelemetry.Outbox {
 	if s.TelemetryOutboxDirectory == "" {
 		return nil
 	}
-	s.outboxOnce.Do(func() {
-		outbox, err := clienttelemetry.NewOutbox(
-			s.TelemetryOutboxDirectory,
-			telemetryOutboxFileName,
-			func(ctx context.Context, brokerURL string, events []clienttelemetry.Event) error {
-				err := clienttelemetry.HTTPClient{
-					BaseURL:    brokerURL,
-					HTTP:       s.brokerHTTPClient(),
-					AppVersion: client.AppVersion(),
-					Platform:   s.telemetryPlatform(),
-				}.Send(ctx, events)
-				var statusErr *brokerapi.BrokerStatusError
-				if errors.As(err, &statusErr) && statusErr.StatusCode >= 400 && statusErr.StatusCode < 500 &&
-					statusErr.StatusCode != 408 && statusErr.StatusCode != 429 {
-					// A definitive broker refusal no retry can repair: mark it
-					// so the outbox discards the poison batch instead of
-					// wedging the queue behind it forever.
-					return fmt.Errorf("%w: %w", clienttelemetry.ErrBatchRejected, err)
-				}
-				return err
-			},
-		)
-		if err != nil {
-			s.appendLog("telemetry outbox unavailable; events stay in memory")
-			return
-		}
-		s.outbox = outbox
-	})
-	return s.outbox
+	s.outboxMu.Lock()
+	defer s.outboxMu.Unlock()
+	if s.outbox != nil {
+		return s.outbox
+	}
+	// The outbox keeps its lock file beside the queue and does not create
+	// the directory itself. Created the way the client ID's directory is, so
+	// an elevated run leaves it to the invoking user.
+	err := sudouser.MkdirAll(s.TelemetryOutboxDirectory, 0o700)
+	var outbox *clienttelemetry.Outbox
+	if err == nil {
+		outbox, err = clienttelemetry.NewOutbox(s.TelemetryOutboxDirectory, telemetryOutboxFileName, s.sendTelemetryBatch)
+	}
+	if err != nil {
+		s.appendLog("telemetry outbox unavailable; events stay in memory")
+		return nil
+	}
+	s.outbox = outbox
+	return outbox
+}
+
+// releaseTelemetryOutbox closes the outbox this engine opened, if any, which
+// releases its file lock. The queue file is left as it is. A borrowed outbox
+// (MobileHost.Outbox) is its owner's to close and is never touched here.
+func (s *Engine) releaseTelemetryOutbox() {
+	s.outboxMu.Lock()
+	outbox := s.outbox
+	s.outbox = nil
+	s.outboxMu.Unlock()
+	outbox.Close()
+}
+
+// sendTelemetryBatch is the persistent outbox's send function.
+func (s *Engine) sendTelemetryBatch(ctx context.Context, brokerURL string, events []clienttelemetry.Event) error {
+	err := clienttelemetry.HTTPClient{
+		BaseURL:    brokerURL,
+		HTTP:       s.brokerHTTPClient(),
+		AppVersion: client.AppVersion(),
+		Platform:   s.telemetryPlatform(),
+	}.Send(ctx, events)
+	var statusErr *brokerapi.BrokerStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode >= 400 && statusErr.StatusCode < 500 &&
+		statusErr.StatusCode != 408 && statusErr.StatusCode != 429 {
+		// A definitive broker refusal no retry can repair: mark it so the
+		// outbox discards the poison batch instead of wedging the queue
+		// behind it forever.
+		return fmt.Errorf("%w: %w", clienttelemetry.ErrBatchRejected, err)
+	}
+	return err
 }
 
 // geoLookupTimeout is the hard backstop on the public-IP geo lookup, above
