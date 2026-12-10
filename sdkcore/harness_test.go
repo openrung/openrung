@@ -407,13 +407,34 @@ func (h *harness) connect(host string) (net.Conn, int) {
 
 func (h *harness) connectAs(host, username, password string) (net.Conn, int) {
 	h.t.Helper()
+	return h.connectTo(host, 443, username, password)
+}
+
+// connectPort is connect for a port other than 443.
+func (h *harness) connectPort(host string, port int) (net.Conn, int) {
+	h.t.Helper()
+	endpoint := h.sdk.Proxy()
+	return h.connectTo(host, port, endpoint.Username, endpoint.Password)
+}
+
+func (h *harness) mustConnectPort(host string, port int) net.Conn {
+	h.t.Helper()
+	conn, status := h.connectPort(host, port)
+	if status != http.StatusOK {
+		h.t.Fatalf("CONNECT %s:%d: status %d", host, port, status)
+	}
+	return conn
+}
+
+func (h *harness) connectTo(host string, port int, username, password string) (net.Conn, int) {
+	h.t.Helper()
 	endpoint := h.sdk.Proxy()
 	conn, err := net.Dial("tcp", net.JoinHostPort(endpoint.Host, fmt.Sprint(endpoint.Port)))
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	h.t.Cleanup(func() { _ = conn.Close() })
-	request := fmt.Sprintf("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n", host, host)
+	request := fmt.Sprintf("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n", host, port, host, port)
 	if username != "" || password != "" {
 		token := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
 		request += "Proxy-Authorization: Basic " + token + "\r\n"

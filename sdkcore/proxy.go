@@ -224,7 +224,7 @@ func (p *proxy) httpHandshake(client net.Conn, reader *bufio.Reader) (request, b
 	if httpRequest.Method != http.MethodConnect {
 		// A request for an http:// URL in absolute form would have to be
 		// parsed and forwarded request by request. This proxy only opens
-		// connections; SOCKS5 on the same port carries plain HTTP.
+		// connections; SOCKS5 on the same port takes plain HTTP.
 		respond(http.StatusMethodNotAllowed, "Allow: CONNECT")
 		return request{}, false
 	}

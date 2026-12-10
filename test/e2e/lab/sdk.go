@@ -38,6 +38,8 @@ type SDK struct {
 	HTTPProxy  string
 	SOCKSProxy string
 	logStart   int64
+	// socksOnly sends https URLs through the SOCKS5 side too.
+	socksOnly bool
 }
 
 // SDKRun is one start of the application that embeds the SDK.
@@ -135,13 +137,21 @@ func (s *SDK) ProxyAddr() string {
 // Fetch makes one request through the SDK's proxy, the way an application's
 // HTTP client would, and returns the body. An https URL goes through the
 // proxy's HTTP CONNECT side and an http URL through its SOCKS5 side, which is
-// the one that carries plain HTTP. The proxy is always handed the hostname.
+// the one that takes plain HTTP. The proxy is always handed the hostname.
 func (s *SDK) Fetch(url string, timeout time.Duration) (string, error) {
 	proxy := s.HTTPProxy
-	if strings.HasPrefix(url, "http://") {
+	if s.socksOnly || strings.HasPrefix(url, "http://") {
 		proxy = s.SOCKSProxy
 	}
 	return FetchThrough(s.Node, proxy, url, timeout)
+}
+
+// OverSOCKS returns the same application with an HTTP client that uses the
+// proxy's SOCKS5 side for every request, https URLs included.
+func (s *SDK) OverSOCKS() *SDK {
+	over := *s
+	over.socksOnly = true
+	return &over
 }
 
 // ExitIP returns the address a backend sees a request to it coming from: the

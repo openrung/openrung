@@ -33,6 +33,13 @@ const (
 
 var appHosts = []string{appAPI, "*.cdn.app.example"}
 
+// plainHTTP is a backend's plain-HTTP service on a port other than 80. The
+// SDK never sends port 80 through a relay; plain HTTP anywhere else is
+// carried like any other connection.
+func plainHTTP(host string) string {
+	return fmt.Sprintf("http://%s:%d", host, lab.AltHTTPPort)
+}
+
 // startSDK starts the application for the rest of the scenario.
 func startSDK(t *testing.T, mode string) *lab.SDK {
 	t.Helper()
@@ -198,14 +205,14 @@ func TestSDKNetworkRefusesBackend(t *testing.T) {
 	for _, action := range []lab.Action{lab.Drop, lab.Reset, lab.Unreachable} {
 		t.Run(string(action), func(t *testing.T) {
 			scenario(t)
-			refuseBackends(t, action, 80, 443)
+			refuseBackends(t, action, 443)
 			relays := lab.MarkRelays()
 			sdk := startSDK(t, lab.SDKAuto)
 
 			via := exitsFromRelay(t, sdk, "https://"+appAPI)
 			// Another declared host meets the refusal for itself, this time
 			// through the proxy's SOCKS5 side.
-			exitsFromRelay(t, sdk, "http://"+appCDN)
+			exitsFromRelay(t, sdk.OverSOCKS(), "https://"+appCDN)
 			if state := sdk.State(); state != "relayed" {
 				t.Fatalf("the SDK reports state %q, want relayed", state)
 			}
@@ -237,24 +244,25 @@ func TestSDKAnswerNeverArrives(t *testing.T) {
 		}},
 	}
 	for _, cause := range causes {
-		// A plain-HTTP request went out in full. It is never sent again: the
-		// application gets an error, the backend received the request exactly
-		// once, and only the application's next request uses a relay.
+		// A plain-HTTP request went out in full, to a port where plain HTTP
+		// may be relayed. It is never sent again: the application gets an
+		// error, the backend received the request exactly once, and only the
+		// application's next request uses a relay.
 		t.Run(cause.name+"/plain HTTP", func(t *testing.T) {
 			scenario(t)
-			cause.arrange(t, 80)
+			cause.arrange(t, lab.AltHTTPPort)
 			sdk := startSDK(t, lab.SDKAuto)
 			seen, relays := lab.LogSize("internet"), lab.MarkRelays()
-			request := "request GET http://" + appAPI + "/ip from "
+			request := "request GET " + plainHTTP(appAPI) + "/ip from "
 
-			fails(t, sdk, "http://"+appAPI+"/ip")
+			fails(t, sdk, plainHTTP(appAPI)+"/ip")
 			settle()
 			wantSaw(t, appAPI, seen, request+lab.GwUserAddr)
 			if forwarded := forwardedTo(t, relays, appAPI); len(forwarded) > 0 {
 				t.Fatalf("the failed request also went through a relay: %v", forwarded)
 			}
 
-			via := exitsFromRelay(t, sdk, "http://"+appAPI)
+			via := exitsFromRelay(t, sdk, plainHTTP(appAPI))
 			wantSaw(t, appAPI, seen, request+lab.GwUserAddr, request+lab.ExitAddr(via))
 		})
 
@@ -358,9 +366,9 @@ func TestSDKWSSFallbackThroughFront(t *testing.T) {
 			scenario(t)
 			wssRelay(t)
 			// In the lab the front and every backend are the same stand-in on
-			// port 443, so the backend is refused on port 80 and requested
-			// there.
-			refuseBackends(t, action, 80)
+			// port 443, so the backend is refused on its other plain-HTTP port
+			// and requested there. (Port 80 would not do: it is never relayed.)
+			refuseBackends(t, action, lab.AltHTTPPort)
 			for _, addr := range []string{lab.RelayAAddr, lab.RelayBAddr, lab.HubAddr, lab.HubAltAddr, lab.RelayFAddr} {
 				_, err := lab.Block("gw-user", lab.Match{Dst: addr, Proto: "tcp"}, action)
 				must(t, err)
@@ -373,7 +381,7 @@ func TestSDKWSSFallbackThroughFront(t *testing.T) {
 			// requests may fail; the application keeps asking.
 			var exit string
 			err := lab.Eventually(3*time.Minute, func() (err error) {
-				exit, err = sdk.ExitIP("http://"+appAPI, 40*time.Second)
+				exit, err = sdk.ExitIP(plainHTTP(appAPI), 40*time.Second)
 				return err
 			})
 			must(t, err)
@@ -451,12 +459,71 @@ func TestSDKModeAlways(t *testing.T) {
 	sdk := startSDK(t, lab.SDKAlways)
 
 	exitsFromRelay(t, sdk, "https://"+appAPI)
-	exitsFromRelay(t, sdk, "http://"+appCDN)
+	exitsFromRelay(t, sdk.OverSOCKS(), "https://"+appCDN)
 	exitsAt(t, sdk, "https://"+otherHost, lab.GwUserAddr)
 	exitsAt(t, sdk, "http://"+otherHost, lab.GwUserAddr)
 	if forwarded := forwardedTo(t, relays, otherHost); len(forwarded) > 0 {
 		t.Fatalf("an undeclared host was relayed: %v", forwarded)
 	}
+}
+
+// The application also makes plain-HTTP requests to port 80 of a declared
+// backend. A relay could read and alter those, so the SDK never carries them
+// through one, whatever it does with the same backend's other connections.
+func TestSDKPlainHTTPPortIsNeverRelayed(t *testing.T) {
+	request := "request GET http://" + appAPI + "/ip from " + lab.GwUserAddr
+	// direct asserts that a plain-HTTP request to the backend leaves from the
+	// user's own address and that no relay has forwarded a connection to the
+	// backend's port 80, while the backend's TLS connections are relayed
+	// before it and after it.
+	direct := func(t *testing.T, sdk *lab.SDK, relays lab.RelayMark) {
+		t.Helper()
+		exitsFromRelay(t, sdk, "https://"+appAPI)
+		seen := lab.LogSize("internet")
+		exitsAt(t, sdk, "http://"+appAPI, lab.GwUserAddr)
+		wantSaw(t, appAPI, seen, request)
+		exitsFromRelay(t, sdk, "https://"+appAPI)
+		for _, forwarded := range forwardedTo(t, relays, appAPI) {
+			if strings.HasSuffix(forwarded, ":80") {
+				t.Fatalf("a relay forwarded plain HTTP: %s", forwarded)
+			}
+		}
+	}
+
+	// Mode always relays every other connection to the backend.
+	t.Run("always", func(t *testing.T) {
+		scenario(t)
+		relays := lab.MarkRelays()
+		direct(t, startSDK(t, lab.SDKAlways), relays)
+	})
+
+	// In mode auto the backend's direct path has failed on this network, so
+	// its other connections use a relay.
+	t.Run("auto, backend relayed", func(t *testing.T) {
+		scenario(t)
+		refuseBackends(t, lab.Reset, 443)
+		relays := lab.MarkRelays()
+		direct(t, startSDK(t, lab.SDKAuto), relays)
+	})
+
+	// The user's network refuses port 80 itself. The request fails however
+	// often it is tried, and its failure is not taken as a sign that the
+	// backend needs a relay: no relay session is opened, and the backend's
+	// TLS connections stay direct.
+	t.Run("auto, port 80 refused", func(t *testing.T) {
+		scenario(t)
+		watch := watchForRelaySession(t)
+		refuseBackends(t, lab.Reset, 80)
+		sdk := startSDK(t, lab.SDKAuto)
+
+		fails(t, sdk, "http://"+appAPI+"/ip")
+		fails(t, sdk, "http://"+appAPI+"/ip")
+		exitsAt(t, sdk, "https://"+appAPI, lab.GwUserAddr)
+		noRelaySession(t, watch)
+		if state := sdk.State(); state != "direct" {
+			t.Fatalf("the SDK reports state %q, want direct", state)
+		}
+	})
 }
 
 // The application switches the SDK off. A declared backend that the user's

@@ -53,8 +53,9 @@ is installed on the host, including Go.
 - `inet` stands in for the rest of the internet. Its DNS resolves every
   hostname to itself, it answers on every address the lab does not assign, and
   it serves HTTPS for any hostname with certificates from a lab CA that the
-  client is told to trust. `http://<anything>/ip` returns the address the
-  request came from, which is how scenarios see where traffic exits. Every
+  client is told to trust, and plain HTTP on port 80 and on port 8000.
+  `http://<anything>/ip` returns the address the request came from, which is
+  how scenarios see where traffic exits. Every
   hostname is in effect a backend of its own: `inet` logs each TLS
   ClientHello and each request with the address it came from, so a scenario
   can count what a backend received, and one hostname can be made to
@@ -109,7 +110,7 @@ puts a user or a relay in.
 | **Application that embeds the SDK** | |
 | Its backends are reachable: everything goes direct, no relay session is opened | `TestSDKBackendReachable` |
 | Network refuses a declared backend (silently, with a reset, with ICMP): the same request succeeds through a relay | `TestSDKNetworkRefusesBackend` |
-| A request's answer never arrives (the network discards replies, or the backend stays silent): plain HTTP fails once and is never sent twice, TLS is carried over | `TestSDKAnswerNeverArrives` |
+| A request's answer never arrives (the network discards replies, or the backend stays silent): plain HTTP, on a port other than 80, fails once and is never sent twice, TLS is carried over | `TestSDKAnswerNeverArrives` |
 | A backend starts its TLS handshake and then resets: the connection fails, the next one is relayed | `TestSDKBackendResetsMidHandshake` |
 | Network refuses a host that was not declared: it is never relayed | `TestSDKUndeclaredHostRefused` |
 | Another process uses the SDK's proxy without its credentials | `TestSDKProxyRequiresCredentials` |
@@ -117,6 +118,7 @@ puts a user or a relay in.
 | Relay dies mid-session *(slow)* | `TestSDKRelayDiesMidSession` |
 | Moves to an access network that does not refuse the backend: direct again | `TestSDKUserChangesNetwork` |
 | Mode `always`: declared hosts are relayed, others never | `TestSDKModeAlways` |
+| Plain HTTP to port 80 of a declared backend: always direct, never relayed, and its failure opens no relay session | `TestSDKPlainHTTPPortIsNeverRelayed` |
 | Mode `off`: nothing is relayed | `TestSDKModeOff` |
 | Started again with no home directory, and with telemetry off: one client to the broker, and nothing reported while it is off | `TestSDKTelemetryOffAndOneClientAcrossStarts` |
 | Stopped while the network refuses the broker, then started again: the report of the first session's end waits in the state directory and is delivered by the second process | `TestSDKTelemetryWaitsForTheBroker` |

@@ -336,6 +336,53 @@ func TestAlwaysModeRelaysDeclaredHostsOnly(t *testing.T) {
 	}
 }
 
+// Plain HTTP is something a relay could read and alter, so a connection to
+// port 80 always goes direct: in always mode, and in auto mode for a host
+// whose direct path is known to have failed. Its failure says nothing about
+// the host either, and starts no relay connection.
+func TestThePlainHTTPPortIsNeverRelayed(t *testing.T) {
+	for _, mode := range []Mode{ModeAuto, ModeAlways} {
+		t.Run(string(mode), func(t *testing.T) {
+			h := newHarness(t)
+			h.direct[declaredHost] = newBackend(t, answering("direct"))
+			h.engine.relayed[declaredHost] = newBackend(t, answering("relayed"))
+			h.start(mode, declaredHost)
+			h.sdk.ReportFailure(declaredHost)
+			eventually(t, "the relay connection", func() bool { return h.sdk.State() == StateRelayed })
+
+			conn := h.mustConnectPort(declaredHost, 80)
+			send(t, conn, []byte("GET / HTTP/1.1\r\n\r\n"))
+			expect(t, conn, "direct")
+			if _, _, dialed := h.engine.count(); len(dialed) != 0 {
+				t.Fatalf("port 80 was dialed through the relay: %v", dialed)
+			}
+
+			// The same host on another port still takes the relay.
+			conn = h.mustConnect(declaredHost)
+			send(t, conn, []byte("hello"))
+			expect(t, conn, "relayed")
+			if got := h.directDialCount(declaredHost); got != 1 {
+				t.Fatalf("%d direct dials, want only the one to port 80", got)
+			}
+		})
+	}
+
+	t.Run("a refused port 80 marks nothing", func(t *testing.T) {
+		h := newHarness(t)
+		h.engine.relayed[declaredHost] = newBackend(t, answering("relayed"))
+		h.start(ModeAuto, declaredHost)
+		for attempt := 0; attempt < 2; attempt++ {
+			if _, status := h.connectPort(declaredHost, 80); status != http.StatusBadGateway {
+				t.Fatalf("refused port 80: status %d, want 502", status)
+			}
+		}
+		h.mustNotBeBlocked()
+		if connects, _, dialed := h.engine.count(); connects != 0 || len(dialed) != 0 {
+			t.Fatalf("a refused port 80 reached the relay path (%d connects, dials %v)", connects, dialed)
+		}
+	})
+}
+
 func TestReportedFailureSendsLaterConnectionsThroughTheRelay(t *testing.T) {
 	h := newHarness(t)
 	h.direct[declaredHost] = newBackend(t, answering("direct"))
@@ -428,7 +475,7 @@ func (h *harness) mustNotBeBlocked() {
 	h.sdk.mu.Lock()
 	sess := h.sdk.session
 	h.sdk.mu.Unlock()
-	if got := sess.route(declaredHost); got != routeDirectFirst {
+	if got := sess.route(declaredHost, 443); got != routeDirectFirst {
 		h.t.Fatalf("route %d, want direct first", got)
 	}
 }
