@@ -40,10 +40,8 @@ permissions:
 
 jobs:
   e2e:
-    name: e2e (${{ github.event_name == 'pull_request' && 'short' || matrix.shard }})
-    # On a pull request only the last shard's job runs, with -test.short in
-    # place of its skip list.
-    if: github.event_name != 'pull_request' || matrix.shard == 'rest'
+    name: e2e (${{ matrix.shard }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -59,7 +57,7 @@ jobs:
           - shard: rest
             args: >-
               -test.skip '^(TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestSDKRelayDiesMidSession|TestSDKWSSFallbackThroughFront)'
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
 
       # Most of the image build is compiling, in the Dockerfile's Go build
@@ -87,5 +85,18 @@ jobs:
 
       - name: Build the lab image and run the shard's scenarios
         env:
-          E2E_ARGS: ${{ github.event_name == 'pull_request' && '-test.short' || matrix.args }}
+          E2E_ARGS: ${{ matrix.args }}
         run: make e2e
+
+  # The pull request job: one lab, every scenario that -test.short keeps.
+  short:
+    name: e2e (${{ matrix.shard }})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - shard: short
+            args: -test.short
+    steps: *steps
