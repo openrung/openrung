@@ -167,6 +167,26 @@ Counting people needs clients to connect to xray directly: with
 loopback, and the relay then reports traffic only.
 `OPENRUNG_USAGE_STATS=off` turns the counting off.
 
+### Dashboard
+
+The running relay also keeps its current status in a file of its own
+(`-status-file`, by default `openrung-relay-status.json` in the temporary
+directory, which in the container is the `/tmp` tmpfs): state, public and
+access address, time running, the usage totals above and the average speed
+between counter readings. It is rewritten every few seconds, removed when the
+relay stops, and never leaves the host. `relay -dashboard` reads it and shows
+it as a live terminal screen; `q` leaves the screen and the relay keeps
+running. Without a terminal it prints the same numbers once.
+
+```sh
+docker exec -it openrung-relay relay -dashboard
+```
+
+The one-line script installs that command as `openrung-relay` (run it with
+`sudo openrung-relay`) and, on a terminal, ends inside the screen;
+`OPENRUNG_DASHBOARD=0` only prints the command. Like the usage page, the
+numbers start again from zero whenever the relay restarts or updates.
+
 ## Run
 
 ### One-line volunteer VPS bring-up

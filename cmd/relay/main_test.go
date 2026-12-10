@@ -113,6 +113,8 @@ func TestFlagSurfaceAndDefaultsAreStable(t *testing.T) {
 		"credential-epoch":     "",
 		"access-leases":        "true",
 		"usage-stats":          "true",
+		"status-file":          filepath.Join(os.TempDir(), "openrung-relay-status.json"),
+		"dashboard":            "false",
 	}
 
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
