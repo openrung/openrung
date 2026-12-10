@@ -105,6 +105,29 @@ func exitIP(t *testing.T, client *lab.Client, want string) {
 	}
 }
 
+// exitIPFromReportedRelay asserts that the client's traffic leaves through
+// the relay the client reports being connected through, for a client that may
+// just have changed relays. It returns that relay's label.
+func exitIPFromReportedRelay(t *testing.T, client *lab.Client) string {
+	t.Helper()
+	// A new tunnel carries requests a moment before the client has finished
+	// checking it and printed "connected via", so one reading of the two can
+	// pair the new relay's exit address with the old relay's label.
+	var via string
+	err := lab.Eventually(10*time.Second, func() error {
+		exit, err := client.ExitIP(5 * time.Second)
+		if err != nil {
+			return fmt.Errorf("fetch through the tunnel: %w", err)
+		}
+		if via = client.Via(); via == "" || exit != lab.ExitAddr(via) {
+			return fmt.Errorf("traffic exits at %s; the client reports relay %q, whose exit address is %q", exit, via, lab.ExitAddr(via))
+		}
+		return nil
+	})
+	must(t, err)
+	return via
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
