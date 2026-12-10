@@ -79,6 +79,16 @@ type State struct {
 // os.UserConfigDir()/openrung/client-id with correct per-OS paths.
 var clientID = clienttelemetry.ClientID
 
+// installClientID is the identifier of this installation on broker requests
+// and telemetry for a non-mobile host: the one kept in ClientIDDirectory when
+// the host set it, else the one under the user configuration directory.
+func (s *Engine) installClientID() (string, error) {
+	if s.ClientIDDirectory != "" {
+		return clienttelemetry.ClientIDIn(s.ClientIDDirectory)
+	}
+	return clientID()
+}
+
 // defaultGeoLookup resolves the client's public-IP geo for telemetry
 // (ipwho.is, best-effort). Tests stub the per-engine lookupGeo seam instead:
 // a mutable package global cannot be swapped and restored safely around a
@@ -479,6 +489,26 @@ type Engine struct {
 	// in-memory queue their single foreground sessions have always had.
 	// Assign before Start or the first Connect.
 	TelemetryOutboxDirectory string
+
+	// ClientIDDirectory, when set, is where the engine keeps the
+	// installation's client ID (the file client-id, created on first use), in
+	// place of os.UserConfigDir()/openrung. A host sets it when its process
+	// has no user configuration directory, or when it runs inside another
+	// application and keeps its files in a directory of its own; without it
+	// such a host reports a new ID in every process. A mobile host supplies
+	// the ID itself (MobileHost.InstallID) and must leave this empty. Assign
+	// before Start or the first Connect.
+	ClientIDDirectory string
+
+	// TelemetryDisabled turns the engine's telemetry off. No telemetry
+	// session is begun, so no event is recorded, queued or uploaded and no
+	// heartbeat is sent; the outbox in TelemetryOutboxDirectory is not
+	// opened; the public-address lookup that labels events with a location
+	// is not made; a connect reads or creates no client ID; and discovery
+	// and WSS ticket requests carry no client or session identifier.
+	// Connecting, failover and per-user access are unaffected. Assign before
+	// Start or the first Connect.
+	TelemetryDisabled bool
 
 	// SocketProtector keeps the engine's own physical-network sockets out of
 	// the host's device-wide tunnel capture (ADR-003 A2): the Android adapter

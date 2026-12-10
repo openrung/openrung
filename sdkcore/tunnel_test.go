@@ -5,6 +5,8 @@ package sdkcore
 import (
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -221,6 +223,54 @@ func TestEngineWiring(t *testing.T) {
 	// The two values the engine knows have the shape platform() produces.
 	if connectcore.PlatformSDKAndroid != "sdk-android" || connectcore.PlatformSDKIOS != "sdk-ios" {
 		t.Error("the engine's SDK platform values no longer match sdk-<GOOS>")
+	}
+}
+
+// The client ID lives in the state directory, so an application whose process
+// has no user configuration directory is still one client from one start to
+// the next, and the host's telemetry switch reaches the engine.
+func TestTelemetryWiring(t *testing.T) {
+	for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "AppData", "home"} {
+		t.Setenv(name, "")
+	}
+	if dir, err := os.UserConfigDir(); err == nil {
+		t.Skipf("the user configuration directory resolves without the environment: %s", dir)
+	}
+	wire := func(cfg Config) *connectcore.Engine {
+		return newConnectEngine(cfg, &tunnel{}).(*connectcore.Engine)
+	}
+
+	dir := t.TempDir()
+	first := wire(Config{StateDir: dir})
+	if first.ClientIDDirectory != dir {
+		t.Fatalf("client ID directory %q, want the state directory", first.ClientIDDirectory)
+	}
+	if first.TelemetryDisabled {
+		t.Error("telemetry is off by default")
+	}
+	id, err := first.InstallID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := wire(Config{StateDir: dir}).InstallID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == "" || again != id {
+		t.Fatalf("two engines on one state directory are clients %q and %q", id, again)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "client-id")); err != nil || string(data) != id+"\n" {
+		t.Fatalf("client-id in the state directory = %q, %v", data, err)
+	}
+	if other, err := wire(Config{StateDir: t.TempDir()}).InstallID(); err != nil || other == id {
+		t.Fatalf("another state directory is client %q, %v", other, err)
+	}
+
+	if !wire(Config{StateDir: dir, DisableTelemetry: true}).TelemetryDisabled {
+		t.Error("the telemetry switch did not reach the engine")
+	}
+	if got := wire(Config{}).ClientIDDirectory; got != "" {
+		t.Errorf("client ID directory %q without a state directory", got)
 	}
 }
 

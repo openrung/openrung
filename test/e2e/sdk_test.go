@@ -471,3 +471,57 @@ func TestSDKModeOff(t *testing.T) {
 	exitsAt(t, sdk, "http://"+appAPI, lab.GwUserAddr)
 	noRelaySession(t, watch)
 }
+
+// The application's process has no home directory, as on a phone, and it is
+// started three times. The first time it has turned the SDK's telemetry off:
+// its backend is relayed all the same, and the broker hears of no client and
+// no event. The second and third times telemetry is on, and the broker sees
+// two sessions of one client: the SDK keeps its client ID with the rest of
+// its state.
+func TestSDKTelemetryOffAndOneClientAcrossStarts(t *testing.T) {
+	scenario(t)
+	since := time.Now()
+	for i, run := range []lab.SDKRun{{NoTelemetry: true}, {Restart: true}, {Restart: true}} {
+		run.Mode, run.Hosts = lab.SDKAlways, appHosts
+		must(t, lab.Stop(lab.SDKService))
+		sdk, err := lab.StartSDKRun(run)
+		must(t, err)
+		t.Cleanup(func() {
+			if t.Failed() {
+				t.Logf("sdkclient log, start %d:\n%s", i+1, sdk.Log())
+			}
+			_ = lab.Stop(lab.SDKService)
+		})
+		exitsFromRelay(t, sdk, "https://"+appAPI)
+		must(t, sdk.Stop())
+	}
+
+	// A session ends with connection_ended. Once the broker has written two
+	// of them, everything an earlier start sent has been written too.
+	var clients, sessions map[string]bool
+	must(t, lab.Eventually(30*time.Second, func() error {
+		records, err := lab.TelemetrySince(since)
+		if err != nil {
+			return err
+		}
+		clients, sessions = map[string]bool{}, map[string]bool{}
+		ended := 0
+		for _, record := range records {
+			clients[record.Event.ClientID] = true
+			sessions[record.Event.SessionID] = true
+			if record.Event.Event == "connection_ended" {
+				ended++
+			}
+		}
+		if ended < 2 {
+			return fmt.Errorf("the broker has recorded the end of %d session(s), want 2", ended)
+		}
+		return nil
+	}))
+	if len(sessions) != 2 {
+		t.Errorf("the broker recorded %d session(s), want the 2 that had telemetry on", len(sessions))
+	}
+	if len(clients) != 1 {
+		t.Errorf("the broker recorded %d client(s) for one installation: %v", len(clients), clients)
+	}
+}

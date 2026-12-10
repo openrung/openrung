@@ -80,6 +80,28 @@ A host that embeds the engine in another application identifies itself with
 through the `platform` attribute, so such a session is not counted as an
 OpenRung app.
 
+## Telemetry identity and the off switch
+
+The engine reports a closed set of connection outcomes to the broker
+(`clienttelemetry`), under a client ID that is the same for every session of
+an installation. Where the ID comes from depends on the host:
+
+- A mobile host supplies it (`MobileHost.InstallID`).
+- Every other host has it in a file named `client-id`, created on first use.
+  By default the file is under `os.UserConfigDir()/openrung`. A host that
+  sets `Engine.ClientIDDirectory` has it in that directory instead: the choice
+  for a host whose process has no user configuration directory, or that runs
+  inside another application and keeps its files in a directory of its own.
+  When the file can be kept in neither place, each process reports a new ID.
+
+`Engine.TelemetryDisabled` turns telemetry off. No telemetry session is begun,
+so no event is recorded, queued or uploaded and no heartbeat is sent; the
+outbox in `TelemetryOutboxDirectory` is not opened; the public-address lookup
+that labels events with a location is not made; a connect reads or creates no
+client ID; and discovery and WSS ticket requests carry no client or session
+identifier. Connecting, failover and per-user access work as they do with
+telemetry on.
+
 ## Diagnostics
 
 The engine also keeps a bounded in-memory diagnostic log (`diagnostics.go`)

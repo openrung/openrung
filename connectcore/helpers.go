@@ -16,9 +16,13 @@ import (
 )
 
 // newManager builds a best-effort telemetry manager (parity with the mobile
-// apps). A nil result means telemetry is unavailable; every call site guards
-// for nil so connecting never fails on telemetry.
+// apps). A nil result means telemetry is unavailable or the host turned it
+// off (TelemetryDisabled); every call site guards for nil so connecting never
+// fails on telemetry.
 func (s *Engine) newManager(brokerURL string) *clienttelemetry.Manager {
+	if s.TelemetryDisabled {
+		return nil
+	}
 	if brokerURL == "" {
 		brokerURL = TelemetryBrokerURL
 	}
@@ -29,6 +33,11 @@ func (s *Engine) newManager(brokerURL string) *clienttelemetry.Manager {
 		mgr, err = clienttelemetry.NewWithIdentity(brokerURL, s.appVersion(), platform, s.platformVersion(), s.Mobile.InstallID, s.brokerHTTPClient())
 		if mgr != nil {
 			mgr.SetHostAttributes(s.mobileAttributes)
+		}
+	} else if s.ClientIDDirectory != "" {
+		var id string
+		if id, err = clienttelemetry.ClientIDIn(s.ClientIDDirectory); err == nil {
+			mgr, err = clienttelemetry.NewWithClientID(brokerURL, s.appVersion(), platform, id, s.brokerHTTPClient())
 		}
 	} else {
 		mgr, err = clienttelemetry.NewWithPlatform(brokerURL, s.appVersion(), platform, s.brokerHTTPClient())

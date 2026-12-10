@@ -509,7 +509,7 @@ func TestMobileIdentityTelemetryOwnershipAndRestart(t *testing.T) {
 			}
 			continue
 		}
-		if e.Attributes["engine"] != "connectcore" || e.Attributes["engine_version"] != "0.17.0" || e.Attributes["platform"] != "android" || e.Attributes["app_version"] != "0.3.9" || e.Attributes["device_model"] != "test" {
+		if e.Attributes["engine"] != "connectcore" || e.Attributes["engine_version"] != "0.18.0" || e.Attributes["platform"] != "android" || e.Attributes["app_version"] != "0.3.9" || e.Attributes["device_model"] != "test" {
 			t.Fatalf("release metadata %+v", e.Attributes)
 		}
 		if e.Event == "connection_ended" {
@@ -723,7 +723,7 @@ func TestMobileHeartbeatMetadataAndTraffic(t *testing.T) {
 }
 
 func TestMobileMissingConfigurationFailsBeforeDiscovery(t *testing.T) {
-	for _, kind := range []string{"identity", "runtime", "settings", "protector", "mode", "platform", "dual runtime", "dual outbox", "missing outbox", "missing punch"} {
+	for _, kind := range []string{"identity", "runtime", "settings", "protector", "mode", "platform", "dual runtime", "dual outbox", "dual identity", "missing outbox", "missing punch"} {
 		t.Run(kind, func(t *testing.T) {
 			s, _, _ := mobileTestEngine(t)
 			switch kind {
@@ -745,6 +745,8 @@ func TestMobileMissingConfigurationFailsBeforeDiscovery(t *testing.T) {
 				s.TunnelRuntime = &recordingRuntime{}
 			case "dual outbox":
 				s.TelemetryOutboxDirectory = t.TempDir()
+			case "dual identity":
+				s.ClientIDDirectory = t.TempDir()
 			case "missing outbox":
 				s.Mobile.Outbox = nil
 			case "missing punch":

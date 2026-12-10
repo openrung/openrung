@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/openrung/openrung/brokerapi"
 )
 
 func TestClientIDPersists(t *testing.T) {
@@ -83,5 +85,108 @@ func TestClientIDDoesNotFollowSymlink(t *testing.T) {
 	}
 	if string(data) != "sensitive\n" {
 		t.Fatalf("symlink target changed to %q", data)
+	}
+}
+
+// withoutUserConfigDir gives the test a process environment in which
+// os.UserConfigDir does not resolve, as in an application process that has no
+// HOME. It skips where the directory resolves some other way.
+func withoutUserConfigDir(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"HOME", "XDG_CONFIG_HOME", "AppData", "home"} {
+		t.Setenv(name, "")
+	}
+	if dir, err := os.UserConfigDir(); err == nil {
+		t.Skipf("the user configuration directory resolves without the environment: %s", dir)
+	}
+}
+
+// A host that names the directory gets one identifier per directory however
+// often it asks, where the default has no directory to keep one in and makes
+// a new identifier each time.
+func TestClientIDInHostDirectoryNeedsNoUserConfigDir(t *testing.T) {
+	withoutUserConfigDir(t)
+
+	ephemeral, err := ClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := ClientID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ephemeral == again {
+		t.Fatalf("the default identifier %q survived with nowhere to keep it", ephemeral)
+	}
+
+	dir := filepath.Join(t.TempDir(), "state")
+	first, err := ClientIDIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ValidInstallID(first) {
+		t.Fatalf("identifier %q is not a UUID", first)
+	}
+	second, err := ClientIDIn(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != first {
+		t.Fatalf("identifier changed between calls: %q, then %q", first, second)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "client-id"))
+	if err != nil {
+		t.Fatalf("the identifier is not in the host's directory: %v", err)
+	}
+	if string(data) != first+"\n" {
+		t.Fatalf("file holds %q, want %q", data, first+"\n")
+	}
+	if info, err := os.Stat(filepath.Join(dir, "client-id")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode %v (%v), want 600", info.Mode().Perm(), err)
+	}
+
+	other, err := ClientIDIn(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == first {
+		t.Fatal("two directories share one identifier")
+	}
+}
+
+// A directory that cannot hold the file costs the stable identifier, never
+// the session.
+func TestClientIDInFallsBackWhenDirectoryIsUnusable(t *testing.T) {
+	notADirectory := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADirectory, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := ClientIDIn(notADirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ValidInstallID(id) {
+		t.Fatalf("fallback identifier %q is not a UUID", id)
+	}
+}
+
+func TestNewWithClientIDUsesTheGivenIdentifier(t *testing.T) {
+	withoutUserConfigDir(t)
+	mgr, err := NewWithClientID("https://broker.test", "1.0.0", brokerapi.PlatformNone, "client-given", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mgr.ClientID() != "client-given" {
+		t.Fatalf("client ID %q", mgr.ClientID())
+	}
+	session, err := mgr.BeginSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.ClientID != "client-given" {
+		t.Fatalf("session client ID %q", session.ClientID)
+	}
+	if _, err := NewWithClientID("https://broker.test", "1.0.0", brokerapi.PlatformNone, "", nil); err == nil {
+		t.Fatal("an empty client ID was accepted")
 	}
 }
