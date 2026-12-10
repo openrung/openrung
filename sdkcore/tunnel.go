@@ -157,6 +157,14 @@ func (t *tunnel) Log(entry connectcore.LogEntry) {
 	}
 }
 
+// note writes one of the SDK's own lines to the host's log, beside the
+// engine's. A line never names a destination.
+func (t *tunnel) note(line string) {
+	if t.log != nil {
+		t.log(line)
+	}
+}
+
 // armIdleLocked runs the idle timer exactly while the engine is connected and
 // no relayed connection is open.
 func (t *tunnel) armIdleLocked() {

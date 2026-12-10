@@ -444,3 +444,35 @@ func TestFailureOfAConnectionFromThePreviousNetworkIsIgnored(t *testing.T) {
 		t.Fatal("a failure from the previous network involved the relay")
 	}
 }
+
+// The log says which way each relayed connection went, so a host application
+// can see the SDK working, and never where a connection was going.
+func TestRelayedConnectionsAreLoggedWithoutTheirDestination(t *testing.T) {
+	h, _, relaySide := replayHarness(t, silentBackend)
+	h.direct[undeclaredHost] = newBackend(t, answering("direct"))
+
+	other := h.mustConnect(undeclaredHost)
+	send(t, other, []byte("hello"))
+	expect(t, other, "direct")
+	if lines := h.logLines(); lines[noteRelayed]+lines[noteMoved] != 0 {
+		t.Fatalf("a direct connection was logged as relayed: %v", lines)
+	}
+
+	conn := h.mustConnect(declaredHost)
+	send(t, conn, testClientHello())
+	expect(t, conn, serverHello)
+	if lines := h.logLines(); lines[noteMoved] != 1 || lines[noteRelayed] != 0 {
+		t.Fatalf("after one connection moved to the relay: %v", lines)
+	}
+
+	assertNextConnectionIsRelayed(t, h, relaySide)
+	lines := h.logLines()
+	if lines[noteMoved] != 1 || lines[noteRelayed] != 1 {
+		t.Fatalf("after one more connection opened through the relay: %v", lines)
+	}
+	for line := range lines {
+		if strings.Contains(line, declaredHost) || strings.Contains(line, undeclaredHost) {
+			t.Fatalf("a log line names a destination: %q", line)
+		}
+	}
+}
