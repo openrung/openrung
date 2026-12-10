@@ -169,7 +169,7 @@ func TestUserChangesNetwork(t *testing.T) {
 		return err
 	})
 	must(t, err)
-	exitIP(t, client, lab.ExitAddr(client.Via()))
+	exitIPFromReportedRelay(t, client)
 	if !lab.Running(client.Name) {
 		t.Fatalf("client exited after the network change")
 	}
