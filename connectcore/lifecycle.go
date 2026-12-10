@@ -94,6 +94,11 @@ func (s *Engine) awaitResumed(ctx context.Context) bool {
 func (s *Engine) Shutdown(flushBudget time.Duration) error {
 	s.connectMu.Lock()
 	defer s.connectMu.Unlock()
+	return s.shutdownLocked(flushBudget)
+}
+
+// shutdownLocked is Shutdown for a caller that holds connectMu.
+func (s *Engine) shutdownLocked(flushBudget time.Duration) error {
 	s.mu.Lock()
 	conn := s.conn
 	var inFlightFlush context.CancelFunc

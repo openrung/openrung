@@ -94,9 +94,23 @@ an installation. Where the ID comes from depends on the host:
   inside another application and keeps its files in a directory of its own.
   When the file can be kept in neither place, each process reports a new ID.
 
+Events wait in a queue until the broker has accepted them. By default the
+queue is in memory and ends with the process. A host that sets
+`Engine.TelemetryOutboxDirectory` has it in a file there instead
+(`clienttelemetry.Outbox`): the engine creates the directory when a session
+first records an event, and what a session could not upload is uploaded by a
+later one. One engine at a time owns the file, through a lock it takes with
+its first session and releases in `Stop`; an engine that finds the file owned
+keeps its events in memory. So a host that builds a new engine on the same
+directory calls `Stop` on the old one first, and a host whose process ends
+without `Stop` loses nothing, because the lock ends with the process. A
+mobile host opens the outbox itself and lends it (`MobileHost.Outbox`); the
+engine never closes that one.
+
 `Engine.TelemetryDisabled` turns telemetry off. No telemetry session is begun,
 so no event is recorded, queued or uploaded and no heartbeat is sent; the
-outbox in `TelemetryOutboxDirectory` is not opened; the public-address lookup
+outbox in `TelemetryOutboxDirectory` is not opened and its directory is not
+created; the public-address lookup
 that labels events with a location is not made; a connect reads or creates no
 client ID; and discovery and WSS ticket requests carry no client or session
 identifier. Connecting, failover and per-user access work as they do with

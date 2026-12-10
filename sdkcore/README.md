@@ -80,8 +80,16 @@ application starts. With no `StateDir` the engine falls back to the user
 configuration directory, and where there is none (an application process on
 Android) every process is a new client.
 
+Events the broker has not yet accepted are kept in `StateDir/telemetry`, a
+directory the SDK creates when it first has an event to keep. They are
+uploaded by a later session: after `Stop` and `Start` in the same process, or
+after the application has been started again. With no `StateDir` they are
+held in memory and end with the session. If two processes use one `StateDir`
+at the same time, the first owns the file and the other keeps its events in
+memory.
+
 `Config.DisableTelemetry` turns all of it off. Nothing is recorded, queued or
-sent, the address lookup is not made, no client ID is created, and the SDK's
+sent, `StateDir/telemetry` is not created, the address lookup is not made, no client ID is created, and the SDK's
 broker requests carry no client or session identifier. Relaying works the
 same. Telemetry is **on by default**: the outcomes are what shows whether
 relaying works for an application's users, and telling those users what is

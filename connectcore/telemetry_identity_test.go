@@ -132,8 +132,8 @@ func TestTelemetryDisabledSendsAndKeepsNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			relay := relayAt("a", "JP", "Tokyo", "Japan", "127.0.0.10")
 			s, _ := newLadderService(t, func() []brokerapi.RelayDescriptor { return nil })
-			// The outbox directory is the host's to create; the client ID's is not.
-			idDir, outboxDir := filepath.Join(t.TempDir(), "id"), t.TempDir()
+			// Neither directory exists yet: the engine creates what it uses.
+			idDir, outboxDir := filepath.Join(t.TempDir(), "id"), filepath.Join(t.TempDir(), "outbox")
 			s.ClientIDDirectory = idDir
 			s.TelemetryOutboxDirectory = outboxDir
 			s.TelemetryDisabled = disabled
@@ -174,10 +174,7 @@ func TestTelemetryDisabledSendsAndKeepsNothing(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			_, idErr := os.Stat(filepath.Join(idDir, "client-id"))
-			outboxFiles, err := os.ReadDir(outboxDir)
-			if err != nil {
-				t.Fatal(err)
-			}
+			outboxFiles, outboxErr := os.ReadDir(outboxDir)
 			if !disabled {
 				if requests.Load() == 0 || lookups.Load() == 0 || clientID == "" || sessionID == "" || engineSession == "" || idErr != nil || !outboxOpened || len(outboxFiles) == 0 {
 					t.Fatalf("telemetry on: requests=%d lookups=%d client=%q session=%q engine session=%q id file=%v outbox opened=%v files=%d",
@@ -197,8 +194,8 @@ func TestTelemetryDisabledSendsAndKeepsNothing(t *testing.T) {
 			if !os.IsNotExist(idErr) {
 				t.Errorf("a client ID was created: %v", idErr)
 			}
-			if outboxOpened || len(outboxFiles) != 0 {
-				t.Errorf("the outbox was opened (%v) or written (%d file(s))", outboxOpened, len(outboxFiles))
+			if outboxOpened || !os.IsNotExist(outboxErr) {
+				t.Errorf("the outbox was opened (%v) or its directory created (%d file(s), %v)", outboxOpened, len(outboxFiles), outboxErr)
 			}
 		})
 	}

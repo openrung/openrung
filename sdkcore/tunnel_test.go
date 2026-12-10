@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -178,12 +179,65 @@ func TestStopEndsTheEngine(t *testing.T) {
 	}
 }
 
+// Telemetry that one session could not upload waits on disk for the next,
+// which needs the file lock the last engine held. The engine releases it in
+// Stop (connectcore tests that), so the SDK must have stopped one engine
+// before it builds the next: on Stop followed by Start, as a wrapper changes
+// mode, and on Start over a started SDK.
+func TestEachEngineIsStoppedBeforeTheNextIsBuilt(t *testing.T) {
+	var mu sync.Mutex
+	var engines []*fakeEngine
+	var runningAtBuild []int
+	h := newHarnessWith(t, func(s *SDK) {
+		s.newEngine = func(_ Config, sink connectcore.EventSink) relayEngine {
+			mu.Lock()
+			defer mu.Unlock()
+			running := 0
+			for _, engine := range engines {
+				engine.mu.Lock()
+				if engine.stops == 0 {
+					running++
+				}
+				engine.mu.Unlock()
+			}
+			runningAtBuild = append(runningAtBuild, running)
+			engine := &fakeEngine{sink: sink, outcome: connectcore.StatusConnected}
+			engines = append(engines, engine)
+			return engine
+		}
+	})
+	h.start(ModeAlways, "api.example")
+	h.sdk.Stop()
+	h.start(ModeAuto, "api.example")
+	h.start(ModeAlways, "api.example")
+	h.sdk.Stop()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(engines) != 3 {
+		t.Fatalf("%d engines were built, want one for each Start", len(engines))
+	}
+	for i, running := range runningAtBuild {
+		if running != 0 {
+			t.Errorf("engine %d was built while %d earlier engine(s) had not been stopped", i+1, running)
+		}
+	}
+	for i, engine := range engines {
+		engine.mu.Lock()
+		if engine.stops != 1 {
+			t.Errorf("engine %d was stopped %d times, want 1", i+1, engine.stops)
+		}
+		engine.mu.Unlock()
+	}
+}
+
 // The real engine is wired the way every SDK host needs it: Xray-core in the
 // process, proxy mode, no punch, and a platform value that is never one of
 // the OpenRung apps'.
 func TestEngineWiring(t *testing.T) {
 	key := &fakeKey{}
-	wired := newConnectEngine(Config{Key: key, StateDir: t.TempDir()}, &tunnel{})
+	stateDir := t.TempDir()
+	wired := newConnectEngine(Config{Key: key, StateDir: stateDir}, &tunnel{})
 	engine, ok := wired.(*connectcore.Engine)
 	if !ok {
 		t.Fatalf("engine is a %T", wired)
@@ -200,8 +254,16 @@ func TestEngineWiring(t *testing.T) {
 	if _, ok := engine.Persistence.(connectcore.UserIDPersistence); !ok {
 		t.Error("the state directory does not keep the user ID")
 	}
-	if engine.TelemetryOutboxDirectory == "" {
-		t.Error("the state directory does not hold the telemetry outbox")
+	if got, want := engine.TelemetryOutboxDirectory, filepath.Join(stateDir, "telemetry"); got != want {
+		t.Errorf("telemetry outbox directory %q, want %q", got, want)
+	}
+	// The engine creates what it keeps, when it first has something to keep
+	// (connectcore tests that, and that it creates nothing with telemetry
+	// off). Wiring and starting an engine leaves the directory as it was.
+	engine.Start()
+	engine.Stop()
+	if entries, err := os.ReadDir(stateDir); err != nil || len(entries) != 0 {
+		t.Errorf("an engine that never connected left %d entries in the state directory (%v)", len(entries), err)
 	}
 	if engine.Mode() != connectcore.ModeProxy {
 		t.Errorf("engine mode %v, want proxy", engine.Mode())
@@ -269,8 +331,12 @@ func TestTelemetryWiring(t *testing.T) {
 	if !wire(Config{StateDir: dir, DisableTelemetry: true}).TelemetryDisabled {
 		t.Error("the telemetry switch did not reach the engine")
 	}
-	if got := wire(Config{}).ClientIDDirectory; got != "" {
+	stateless := wire(Config{})
+	if got := stateless.ClientIDDirectory; got != "" {
 		t.Errorf("client ID directory %q without a state directory", got)
+	}
+	if got := stateless.TelemetryOutboxDirectory; got != "" {
+		t.Errorf("telemetry outbox directory %q without a state directory", got)
 	}
 }
 
