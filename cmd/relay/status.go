@@ -198,10 +198,12 @@ func (w *statusWriter) snapshot(now time.Time) relayStatus {
 // rateSampleMinGap newer than the last one used. Three readings only move
 // the baseline, because a speed measured across them would be invented: one
 // from the other set of counters than the last (xray's first reading arrives
-// about a minute after the engine's zeros), one where nothing has been
-// counted yet, and a total that went backwards.
+// about a minute after the engine's zeros), the engine's own zeros (it
+// counts nothing when xray does, so they say nothing about traffic), and a
+// total that went backwards. A zero from xray is a real reading: an idle
+// relay carries nothing, and its speed is zero.
 func (w *statusWriter) sample(readAt time.Time, up, down int64, fromUsage bool) {
-	if !w.haveReading || fromUsage != w.lastFromUsage || up+down == 0 {
+	if !w.haveReading || fromUsage != w.lastFromUsage || (!fromUsage && up+down == 0) {
 		w.haveReading, w.lastFromUsage = true, fromUsage
 		w.lastReadAt, w.lastUp, w.lastDown = readAt, up, down
 		return

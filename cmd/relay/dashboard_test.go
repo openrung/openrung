@@ -79,6 +79,23 @@ func TestStatusWriterWaitsForRealReadings(t *testing.T) {
 	}
 }
 
+// A relay nobody has used yet has a speed, and it is zero.
+func TestStatusWriterMeasuresAnIdleRelay(t *testing.T) {
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	w := &statusWriter{
+		startedAt: start,
+		status:    func() engine.Status { return engine.Status{Phase: engine.PhaseOnline} },
+		usage:     func() *relay.UsageReport { return &relay.UsageReport{} },
+	}
+	if got := w.snapshot(start.Add(60 * time.Second)); len(got.Rates) != 0 {
+		t.Fatalf("first xray reading: rates = %+v, want none", got.Rates)
+	}
+	got := w.snapshot(start.Add(120 * time.Second))
+	if len(got.Rates) != 1 || got.Rates[0] != (rateSample{}) {
+		t.Fatalf("second xray reading of an idle relay: rates = %+v, want one sample of zero", got.Rates)
+	}
+}
+
 // Before the first registration the engine reports no endpoint; the screen
 // shows the configured one, and a direct relay's alone.
 func TestStatusWriterShowsConfiguredEndpointUntilRegistered(t *testing.T) {
