@@ -1031,9 +1031,12 @@ remove_dashboard_command() {
 }
 
 # Ends the run inside the dashboard. Standard input is this script under
-# curl|sh, so the screen reads its keys from the terminal device.
+# curl|sh, so the screen reads its keys from the terminal device. It replaces
+# this shell rather than running under it, for the reason ask_operator_contact
+# reads in the main shell: the terminal must be taken by the process sudo
+# started. Call it last, with nothing left to do and no trap pending.
 open_dashboard() { # container
-    docker exec -it "$1" relay -dashboard <"$TTY_DEVICE" || true
+    exec docker exec -it "$1" relay -dashboard <"$TTY_DEVICE"
 }
 
 # Reports whether the broker accepted the relay and, while the port is closed,

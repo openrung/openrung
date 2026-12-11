@@ -1359,6 +1359,13 @@ test_dashboard_opens_on_the_terminal_device() {
         '. "$1"; TTY_DEVICE=$2; open_dashboard openrung-relay' sh "$LIB_SCRIPT" "$TTY_FILE" </dev/null >/dev/null 2>&1
     if grep -qx 'exec -it openrung-relay relay -dashboard' "$DOCKER_LOG"; then pass; else fail "dashboard open: docker.log has: $(cat "$DOCKER_LOG")"; fi
     rm -f "$TTY_FILE"
+    # The screen must take over the script's own process, as its last act.
+    if grep -qx '    exec docker exec -it "\$1" relay -dashboard <"\$TTY_DEVICE"' "$SCRIPT" \
+        && [ "$(grep -v '^[[:space:]]*$' "$SCRIPT" | tail -n 5 | grep -c 'open_dashboard "\$CONTAINER"')" = 1 ]; then
+        pass
+    else
+        fail "dashboard open: the screen is not exec'd as the last step of main"
+    fi
     if grep -q '\[ "\$DASHBOARD_READY" = 1 \] && \[ "\$DASHBOARD" = 1 \] && \[ -t 1 \] && have_terminal' "$SCRIPT"; then
         pass
     else

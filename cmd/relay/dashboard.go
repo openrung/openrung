@@ -177,7 +177,7 @@ func renderDashboard(s relayStatus, err error, now time.Time, width int, p palet
 	}
 	row("Running for", formatDuration(now.Sub(s.StartedAt)))
 	b.WriteString("\n")
-	if s.PublicHost != "" {
+	if s.PublicHost != "" && s.PublicPort > 0 {
 		row("Address", net.JoinHostPort(s.PublicHost, strconv.Itoa(s.PublicPort)))
 	}
 	if s.AccessHost != "" {
@@ -213,7 +213,11 @@ func dashboardStateNote(s relayStatus) string {
 	case s.Phase == engine.PhaseOnline:
 		return ""
 	case portClosed(s):
-		return fmt.Sprintf("The broker cannot connect to this server on TCP %d, so nobody is sent here yet. Open that port in your provider's firewall; the relay retries by itself.", s.PublicPort)
+		port := "its relay port"
+		if s.PublicPort > 0 {
+			port = "TCP " + strconv.Itoa(s.PublicPort)
+		}
+		return "The broker cannot connect to this server on " + port + ", so nobody is sent here yet. Open that port in your provider's firewall; the relay retries by itself."
 	case s.LastError != "":
 		return "Last error: " + s.LastError
 	}

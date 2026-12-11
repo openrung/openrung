@@ -51,6 +51,47 @@ func TestStatusWriterSamplesSpeedPerReading(t *testing.T) {
 	}
 }
 
+// A default relay has no xray reading for its first minute, only the engine's
+// zeros. Neither those zeros nor the jump to xray's first total is a speed.
+func TestStatusWriterWaitsForRealReadings(t *testing.T) {
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	var usage *relay.UsageReport
+	w := &statusWriter{
+		startedAt: start,
+		status:    func() engine.Status { return engine.Status{Phase: engine.PhaseRegistering} },
+		usage:     func() *relay.UsageReport { return usage },
+	}
+	for at := time.Duration(0); at <= 60*time.Second; at += 5 * time.Second {
+		if got := w.snapshot(start.Add(at)); len(got.Rates) != 0 {
+			t.Fatalf("at %v, before any reading: rates = %+v", at, got.Rates)
+		}
+	}
+	// xray's first reading: a minute of traffic, seen two seconds later.
+	usage = &relay.UsageReport{ReadAgeSeconds: 2, BytesDown: 6000}
+	if got := w.snapshot(start.Add(62 * time.Second)); len(got.Rates) != 0 {
+		t.Fatalf("first xray reading: rates = %+v, want none", got.Rates)
+	}
+	usage = &relay.UsageReport{ReadAgeSeconds: 2, BytesDown: 12000}
+	got := w.snapshot(start.Add(122 * time.Second))
+	if len(got.Rates) != 1 || got.Rates[0] != (rateSample{Down: 100}) {
+		t.Fatalf("second xray reading: rates = %+v, want one sample of 100 B/s down", got.Rates)
+	}
+}
+
+// Before the first registration the engine reports no endpoint; the screen
+// shows the configured one, and a direct relay's alone.
+func TestStatusWriterShowsConfiguredEndpointUntilRegistered(t *testing.T) {
+	direct := engine.Config{Mode: engine.ModeDirect, PublicHost: "203.0.113.7", PublicPort: 443}
+	got := newStatusWriter("", "relay/test", direct, engine.New(direct, engine.Events{})).snapshot(time.Now())
+	if got.PublicHost != "203.0.113.7" || got.PublicPort != 443 {
+		t.Fatalf("unregistered direct relay shows %s:%d", got.PublicHost, got.PublicPort)
+	}
+	tunnel := engine.Config{Mode: engine.ModeTunnel, HubAddr: "hub.example:9443", PublicPort: 443}
+	if got := newStatusWriter("", "relay/test", tunnel, engine.New(tunnel, engine.Events{})).snapshot(time.Now()); got.PublicPort != 0 {
+		t.Fatalf("tunnel relay shows its own port %d before the hub gives one", got.PublicPort)
+	}
+}
+
 func TestStatusFileRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status.json")
 	if _, err := readStatusFile(path); !errors.Is(err, fs.ErrNotExist) {
@@ -129,6 +170,11 @@ func TestRenderDashboard(t *testing.T) {
 	got = renderDashboard(closed, nil, now, 80, palette{})
 	if !strings.Contains(got, "○ port closed") || !strings.Contains(got, "TCP 443") {
 		t.Errorf("closed port:\n%s", got)
+	}
+
+	closed.PublicHost, closed.PublicPort = "", 0
+	if got = renderDashboard(closed, nil, now, 80, palette{}); strings.Contains(got, "TCP 0") || strings.Contains(got, "Address") {
+		t.Errorf("closed port without a known endpoint:\n%s", got)
 	}
 
 	stale := online_

@@ -106,7 +106,7 @@ func main() {
 	if flags.statusFile == "" {
 		close(statusStopped)
 	} else {
-		writer := newStatusWriter(flags.statusFile, reportedRelayVersion(), cfg.AccessHost, eng)
+		writer := newStatusWriter(flags.statusFile, reportedRelayVersion(), cfg, eng)
 		refresh := writer.refresh
 		refreshStatus.Store(&refresh)
 		go func() {

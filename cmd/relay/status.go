@@ -82,24 +82,41 @@ type statusWriter struct {
 	path       string
 	version    string
 	accessHost string
+	// publicHost and publicPort are the configured direct endpoint, shown
+	// until a registration confirms one: the engine reports none before
+	// that, which is exactly when a closed port keeps the relay waiting.
+	publicHost string
+	publicPort int
 	startedAt  time.Time
 	status     func() engine.Status
 	usage      func() *relay.UsageReport
 	kick       chan struct{}
 
-	// The reading the next speed sample is measured from.
+	// The reading the next speed sample is measured from, and whether it
+	// came from xray's counters or the engine's.
 	haveReading      bool
+	lastFromUsage    bool
 	lastReadAt       time.Time
 	lastUp, lastDown int64
 	rates            []rateSample
 	failing          bool
 }
 
-func newStatusWriter(path, version, accessHost string, eng *engine.Engine) *statusWriter {
+func newStatusWriter(path, version string, cfg engine.Config, eng *engine.Engine) *statusWriter {
+	var publicHost string
+	var publicPort int
+	if cfg.EffectiveMode() == engine.ModeDirect {
+		publicHost, publicPort = cfg.PublicHost, cfg.PublicPort
+		if publicPort <= 0 {
+			publicPort = cfg.ListenPort
+		}
+	}
 	return &statusWriter{
 		path:       path,
 		version:    version,
-		accessHost: accessHost,
+		accessHost: cfg.AccessHost,
+		publicHost: publicHost,
+		publicPort: publicPort,
 		startedAt:  time.Now(),
 		status:     eng.Status,
 		usage:      eng.Usage,
@@ -160,23 +177,30 @@ func (w *statusWriter) snapshot(now time.Time) relayStatus {
 		BytesFromClients:  st.BytesFromClients,
 		BytesToClients:    st.BytesToClients,
 	}
+	if s.PublicHost == "" && s.PublicPort == 0 {
+		s.PublicHost, s.PublicPort = w.publicHost, w.publicPort
+	}
 	// xray's counters are as old as their last read; the engine's are live.
 	readAt := now
 	if s.Usage != nil {
 		readAt = now.Add(-time.Duration(s.Usage.ReadAgeSeconds) * time.Second)
 	}
 	up, down := s.traffic()
-	w.sample(readAt, up, down)
+	w.sample(readAt, up, down, s.Usage != nil)
 	s.Rates = append([]rateSample(nil), w.rates...)
 	return s
 }
 
 // sample turns a counter reading into a speed sample once it is at least
-// rateSampleMinGap newer than the last one used. A total that went backwards
-// (the counters' source changed) only moves the baseline.
-func (w *statusWriter) sample(readAt time.Time, up, down int64) {
-	if !w.haveReading {
-		w.haveReading, w.lastReadAt, w.lastUp, w.lastDown = true, readAt, up, down
+// rateSampleMinGap newer than the last one used. Three readings only move
+// the baseline, because a speed measured across them would be invented: one
+// from the other set of counters than the last (xray's first reading arrives
+// about a minute after the engine's zeros), one where nothing has been
+// counted yet, and a total that went backwards.
+func (w *statusWriter) sample(readAt time.Time, up, down int64, fromUsage bool) {
+	if !w.haveReading || fromUsage != w.lastFromUsage || up+down == 0 {
+		w.haveReading, w.lastFromUsage = true, fromUsage
+		w.lastReadAt, w.lastUp, w.lastDown = readAt, up, down
 		return
 	}
 	elapsed := readAt.Sub(w.lastReadAt)
