@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+
+package sdkcore
+
+import (
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// takenListener stands in for a listening socket the system has taken from
+// the process. The real socket is closed underneath it, so the port refuses
+// connections, while the proxy still holds this value and accepts on it.
+type takenListener struct {
+	net.Listener
+	// accept is what an Accept on the dead socket does. A nil accept waits
+	// until the proxy closes the listener, like a socket that reports
+	// nothing.
+	accept func() (net.Conn, error)
+
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (l *takenListener) Accept() (net.Conn, error) {
+	if l.accept != nil {
+		select {
+		case <-l.closed:
+			return nil, net.ErrClosed
+		default:
+			return l.accept()
+		}
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *takenListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+// take replaces the proxy's listener with one the system has taken away.
+// It must run before the proxy serves.
+func take(t *testing.T, p *proxy, accept func() (net.Conn, error)) *takenListener {
+	t.Helper()
+	taken := &takenListener{Listener: p.listener, accept: accept, closed: make(chan struct{})}
+	if err := p.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p.listener = taken
+	return taken
+}
+
+func acceptError(errno syscall.Errno) error {
+	return &net.OpError{Op: "accept", Net: "tcp4", Err: os.NewSyscallError("accept", errno)}
+}
+
+// carriesAConnection checks that the proxy on its original port carries a
+// connection to a backend.
+func carriesAConnection(t *testing.T, h *harness, port int) {
+	t.Helper()
+	if got := h.sdk.Proxy().Port; got != port {
+		t.Fatalf("the proxy's port changed from %d to %d", port, got)
+	}
+	conn, status := h.connect(undeclaredHost)
+	if status != http.StatusOK {
+		t.Fatalf("status %d through the proxy", status)
+	}
+	send(t, conn, []byte("hello"))
+	expect(t, conn, "ok")
+}
+
+// A socket that stops listening without failing an accept leaves the accept
+// loop waiting for ever. The proxy notices that its port refuses connections
+// and binds it again.
+func TestProxyBindsItsPortAgainWhenTheSocketSilentlyStopsListening(t *testing.T) {
+	var taken *takenListener
+	h := newHarnessWith(t, func(s *SDK) {
+		s.proxy.checkInterval = 10 * time.Millisecond
+		taken = take(t, s.proxy, nil)
+	})
+	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
+	port := h.sdk.Proxy().Port
+
+	eventually(t, "the proxy binds its port again", func() bool {
+		return h.sdk.proxy.currentListener() != net.Listener(taken)
+	})
+	carriesAConnection(t, h, port)
+}
+
+// A socket on which accepting fails for good is replaced by the accept loop
+// itself, without waiting for the check.
+func TestProxyBindsItsPortAgainWhenAcceptingFailsForGood(t *testing.T) {
+	var taken *takenListener
+	h := newHarnessWith(t, func(s *SDK) {
+		s.proxy.checkInterval = time.Hour
+		taken = take(t, s.proxy, func() (net.Conn, error) { return nil, acceptError(syscall.EBADF) })
+	})
+	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
+	port := h.sdk.Proxy().Port
+
+	eventually(t, "the proxy binds its port again", func() bool {
+		return h.sdk.proxy.currentListener() != net.Listener(taken)
+	})
+	carriesAConnection(t, h, port)
+}
+
+// A shortage fails an accept and passes; the socket is as good as before, so
+// the proxy keeps it.
+func TestProxyKeepsItsSocketThroughAShortage(t *testing.T) {
+	var mu sync.Mutex
+	failures := 0
+	var real net.Listener
+	h := newHarnessWith(t, func(s *SDK) {
+		s.proxy.checkInterval = 10 * time.Millisecond
+		real = s.proxy.listener
+		s.proxy.listener = &shortListener{Listener: real, fail: func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			failures++
+			return failures <= 3
+		}}
+	})
+	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
+	held := h.sdk.proxy.currentListener()
+
+	carriesAConnection(t, h, h.sdk.Proxy().Port)
+	mu.Lock()
+	seen := failures
+	mu.Unlock()
+	if seen <= 3 {
+		t.Fatalf("the shortage was not met: %d accepts", seen)
+	}
+	if h.sdk.proxy.currentListener() != held {
+		t.Error("the proxy replaced a socket that was still listening")
+	}
+}
+
+// shortListener fails accepts with descriptor exhaustion while fail says so.
+type shortListener struct {
+	net.Listener
+	fail func() bool
+}
+
+func (l *shortListener) Accept() (net.Conn, error) {
+	if l.fail() {
+		return nil, acceptError(syscall.EMFILE)
+	}
+	return l.Listener.Accept()
+}
+
+// While something else holds the port the bind fails. The proxy keeps trying
+// and has its port back once it is free.
+func TestProxyKeepsTryingWhileItsPortIsHeld(t *testing.T) {
+	var taken *takenListener
+	var holder net.Listener
+	h := newHarnessWith(t, func(s *SDK) {
+		s.proxy.checkInterval = time.Hour
+		taken = take(t, s.proxy, func() (net.Conn, error) { return nil, acceptError(syscall.EBADF) })
+		var err error
+		if holder, err = net.Listen("tcp4", s.proxy.address()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
+	port := h.sdk.Proxy().Port
+
+	select {
+	case <-taken.closed:
+	case <-time.After(testWait):
+		t.Fatal("the proxy never gave up the dead socket")
+	}
+	never(t, "the proxy has a listener while its port is held", func() bool {
+		return h.sdk.proxy.currentListener() != net.Listener(taken)
+	})
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the proxy binds its port again", func() bool {
+		return h.sdk.proxy.currentListener() != net.Listener(taken)
+	})
+	carriesAConnection(t, h, port)
+}

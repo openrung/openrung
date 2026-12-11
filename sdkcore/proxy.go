@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,17 +29,42 @@ const (
 	// proxyHandshakeLimit bounds what a client may send before it has
 	// authenticated and named a destination.
 	proxyHandshakeLimit = 16 << 10
+	// listenerRetryInterval is the pause after an accept that failed and
+	// after a bind that failed.
+	listenerRetryInterval = 50 * time.Millisecond
+	// listenerCheckInterval is how often the proxy checks that its port
+	// still takes connections.
+	listenerCheckInterval = 5 * time.Second
 )
 
 // proxy is the SDK's application-facing listener: one loopback port that
 // speaks HTTP CONNECT and SOCKS5 and refuses anything that does not present
-// the credentials generated for this process. It is created once and never
-// closed. With no session it carries everything direct, so the application's
-// networking does not depend on the rest of the SDK.
+// the credentials generated for this process. It is created once and lives
+// for the whole process. With no session it carries everything direct, so the
+// application's networking does not depend on the rest of the SDK.
+//
+// The port is the proxy's identity: an application hands it to clients that
+// keep it for as long as they live. A system may take a listening socket away
+// from a process that it has suspended, and the socket does not come back
+// when the process runs again. So the proxy binds the same port again
+// whenever its socket has stopped listening: when accepting fails for a
+// reason other than a shortage that passes, and when a connection to the port
+// is refused.
 type proxy struct {
-	listener net.Listener
+	// port is chosen by the first bind and kept by every later one.
+	port     int
 	username string
 	password string
+
+	// mu guards listener, which a bind replaces.
+	mu       sync.Mutex
+	listener net.Listener
+
+	// checkInterval is listenerCheckInterval outside tests.
+	checkInterval time.Duration
+	// closed ends the proxy. Only tests set it: outside them the proxy
+	// lives as long as the process.
+	closed atomic.Bool
 
 	// session is the routing policy and relay connection in force, nil while
 	// the SDK is stopped.
@@ -94,9 +120,11 @@ func newProxy() (*proxy, error) {
 		return nil, fmt.Errorf("generate the proxy credentials: %w", err)
 	}
 	return &proxy{
-		listener: listener,
-		username: hex.EncodeToString(secret[:16]),
-		password: hex.EncodeToString(secret[16:]),
+		port:          listener.Addr().(*net.TCPAddr).Port,
+		listener:      listener,
+		checkInterval: listenerCheckInterval,
+		username:      hex.EncodeToString(secret[:16]),
+		password:      hex.EncodeToString(secret[16:]),
 		dialDirect: func(network, address string, timeout time.Duration) (net.Conn, error) {
 			return net.DialTimeout(network, address, timeout)
 		},
@@ -107,25 +135,107 @@ func newProxy() (*proxy, error) {
 func (p *proxy) endpoint() Endpoint {
 	return Endpoint{
 		Host:     "127.0.0.1",
-		Port:     p.listener.Addr().(*net.TCPAddr).Port,
+		Port:     p.port,
 		Username: p.username,
 		Password: p.password,
 	}
 }
 
+func (p *proxy) address() string {
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(p.port))
+}
+
+func (p *proxy) currentListener() net.Listener {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.listener
+}
+
+// serve accepts connections for as long as the process lives.
 func (p *proxy) serve() {
+	go p.watch()
 	for {
-		conn, err := p.listener.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			// A transient accept failure (descriptor exhaustion, for one)
-			// must not end the proxy for the rest of the process.
-			time.Sleep(50 * time.Millisecond)
+		listener := p.currentListener()
+		conn, err := listener.Accept()
+		if err == nil {
+			go p.handle(conn)
 			continue
 		}
-		go p.handle(conn)
+		if p.closed.Load() {
+			return
+		}
+		if passingAcceptError(err) {
+			// A shortage (descriptor exhaustion, for one) must not end the
+			// proxy for the rest of the process, and the socket is still
+			// good when it has passed.
+			time.Sleep(listenerRetryInterval)
+			continue
+		}
+		// The socket no longer accepts: it was taken from the process, or
+		// rebind closed it after a refused connection.
+		if !p.rebind(listener) {
+			time.Sleep(listenerRetryInterval)
+		}
+	}
+}
+
+// passingAcceptError reports whether a failed accept says nothing about the
+// listening socket itself.
+func passingAcceptError(err error) bool {
+	if isTimeout(err) {
+		return true
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM,
+		syscall.ECONNABORTED, syscall.EINTR, syscall.EAGAIN,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
+// rebind replaces a listener that has stopped listening with a new one on the
+// same port. It reports whether the proxy has a listener other than stale
+// afterwards; when the bind fails the caller tries again.
+func (p *proxy) rebind(stale net.Listener) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.listener != stale || p.closed.Load() {
+		return true
+	}
+	// The port cannot be bound while the old socket still holds it.
+	_ = stale.Close()
+	listener, err := net.Listen("tcp4", p.address())
+	if err != nil {
+		return false
+	}
+	p.listener = listener
+	return true
+}
+
+// watch notices a socket that has stopped listening without failing an
+// accept: nothing would ever reach the accept loop again. A connection to the
+// port is the test. Only a refusal counts, so that a shortage of descriptors,
+// which also fails a connection, never costs the proxy a good socket.
+func (p *proxy) watch() {
+	for {
+		time.Sleep(p.checkInterval)
+		if p.closed.Load() {
+			return
+		}
+		listener := p.currentListener()
+		conn, err := net.DialTimeout("tcp4", p.address(), time.Second)
+		if err == nil {
+			_ = conn.Close()
+			continue
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			// Closing the socket wakes the accept loop, which binds again
+			// if this bind fails.
+			p.rebind(listener)
+		}
 	}
 }
 

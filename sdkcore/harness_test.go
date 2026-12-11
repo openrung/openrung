@@ -332,7 +332,7 @@ func newHarnessWith(t *testing.T, adjust func(*SDK)) *harness {
 	h.sdk = sdk
 	t.Cleanup(func() {
 		sdk.Stop()
-		_ = sdk.proxy.listener.Close()
+		sdk.proxy.shutdown()
 	})
 	return h
 }
@@ -526,3 +526,10 @@ func never(t *testing.T, what string, check func() bool) {
 }
 
 func equalBytes(a, b []byte) bool { return bytes.Equal(a, b) }
+
+// shutdown ends a test's proxy, which otherwise binds its port again when
+// its listener is closed.
+func (p *proxy) shutdown() {
+	p.closed.Store(true)
+	_ = p.currentListener().Close()
+}
