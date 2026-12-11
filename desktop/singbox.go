@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/openrung/openrung/connectcore/client"
+	"openrung/desktop/vpnservice"
 	"openrung/internal/singboxruntime"
 )
 
@@ -29,6 +30,8 @@ func dispatchSubcommand(args []string) (bool, error) {
 	switch args[0] {
 	case singboxruntime.Subcommand:
 		return true, singboxruntime.RunSubcommand(args[1:])
+	case "tun-supervisor":
+		return true, vpnservice.RunLinuxTUNSupervisor()
 	case "version", "-version", "--version":
 		fmt.Printf("OpenRung/%s\n%s\n", client.AppVersion(), singboxruntime.VersionLine())
 		return true, nil
