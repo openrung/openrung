@@ -230,6 +230,13 @@ func TestRenderDashboard(t *testing.T) {
 		t.Errorf("colored frame differs from the plain one beyond its escape sequences:\n%q", colored)
 	}
 
+	// A pane shrunk to almost nothing still draws.
+	for width := 1; width <= 4; width++ {
+		if got := renderDashboard(online_, nil, now, width, palette{}); !strings.Contains(got, "Data carried") {
+			t.Errorf("width %d: dashboard lost its rows:\n%s", width, got)
+		}
+	}
+
 	// A terminal too narrow for the mark drops it rather than wrapping it.
 	if narrow := renderDashboard(online_, nil, now, 40, palette{}); strings.Contains(narrow, "___") {
 		t.Errorf("narrow dashboard kept the mark:\n%s", narrow)

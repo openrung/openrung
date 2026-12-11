@@ -97,7 +97,7 @@ func runDashboard(path string) int {
 		}
 	}()
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	ticker := time.NewTicker(dashboardRefresh)
 	defer ticker.Stop()
 	colors := palette{color: os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"}
@@ -156,7 +156,7 @@ func renderDashboard(s relayStatus, err error, now time.Time, width int, p palet
 		b.WriteString(wrapIndented(note, width, p.plain))
 		b.WriteString("\n")
 	}
-	b.WriteString("  " + p.dim(strings.Repeat("─", width-4)) + "\n")
+	b.WriteString("  " + p.dim(strings.Repeat("─", max(width-4, 0))) + "\n")
 
 	row := func(label, value string) {
 		b.WriteString("  " + p.green(fmt.Sprintf("%-*s", dashboardLabelCol, label)) + value + "\n")
