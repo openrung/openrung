@@ -30,7 +30,7 @@ func newLeaseHarness(t *testing.T) *leaseHarness {
 	t.Helper()
 	store := NewStore()
 	h := &leaseHarness{userTestHarness: newUserTestHarness(t, store, Config{APIToken: "api-token"}), store: store}
-	h.relay = registerLeaseRelay(t, store, 'P', "poll.example.com", h.now)
+	h.relay = registerLeaseRelay(t, store, 'P', "poll.example.com", h.now())
 	return h
 }
 
@@ -82,7 +82,7 @@ func TestLeasePollFirstPollReturnsImmediatelyEvenWhenEmpty(t *testing.T) {
 	if rec.Code != http.StatusOK || time.Since(started) > h.access.pollHold/2 {
 		t.Fatalf("first poll: %d after %s: %s", rec.Code, time.Since(started), rec.Body.String())
 	}
-	if resp.Revision != 0 || len(resp.Leases) != 0 || !resp.ServerTime.Equal(h.now) {
+	if resp.Revision != 0 || len(resp.Leases) != 0 || !resp.ServerTime.Equal(h.now()) {
 		t.Fatalf("first poll body = %+v", resp)
 	}
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
@@ -108,7 +108,7 @@ func TestLeasePollHoldsOnEmptySetAtRevisionZero(t *testing.T) {
 
 func TestLeasePollWakesOnIssueAndRevoke(t *testing.T) {
 	h := newLeaseHarness(t)
-	user := enrollLeaseUser(t, h.store, h.now)
+	user := enrollLeaseUser(t, h.store, h.now())
 
 	pending := h.pollAsync("?after=0")
 	time.Sleep(50 * time.Millisecond)
@@ -152,7 +152,7 @@ func TestLeasePollWakesOnIssueAndRevoke(t *testing.T) {
 
 func TestLeasePollAndAckRefuseWrongTokenAndLegacyRows(t *testing.T) {
 	h := newLeaseHarness(t)
-	legacy, err := h.store.Register(validRegisterRequest(), h.now, 3*time.Minute)
+	legacy, err := h.store.Register(validRegisterRequest(), h.now(), 3*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestLeasePollRetainsNoStateForRefusedOrAbandonedRequests(t *testing.T) {
 
 func TestLeaseAckRecordsAppliedRevision(t *testing.T) {
 	h := newLeaseHarness(t)
-	user := enrollLeaseUser(t, h.store, h.now)
+	user := enrollLeaseUser(t, h.store, h.now())
 	if _, err := h.access.issueLeases(context.Background(), user.ID, []string{h.relay.ID}); err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestLeaseAckRecordsAppliedRevision(t *testing.T) {
 
 func TestAdminLeaseLookupResolvesLabel(t *testing.T) {
 	h := newLeaseHarness(t)
-	user := enrollLeaseUser(t, h.store, h.now)
+	user := enrollLeaseUser(t, h.store, h.now())
 	leases, err := h.access.issueLeases(context.Background(), user.ID, []string{h.relay.ID})
 	if err != nil {
 		t.Fatal(err)

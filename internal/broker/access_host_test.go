@@ -249,7 +249,7 @@ func TestAccessAnswerSkipsAnUnreachableAccessHost(t *testing.T) {
 		r.AccessHost = testAccessHost
 	})
 	h.autoAck(desc)
-	if err := h.store.UpdateAccessReachability(desc.ID, desc.LeaseToken, false, h.now); err != nil {
+	if err := h.store.UpdateAccessReachability(desc.ID, desc.LeaseToken, false, h.now()); err != nil {
 		t.Fatal(err)
 	}
 	token, _ := h.token()
@@ -269,7 +269,7 @@ func TestAccessAnswerSkipsAnUnreachableAccessHost(t *testing.T) {
 	if got := host(); got != "203.0.113.7" {
 		t.Fatalf("access host after a failed access probe = %q, want the public host", got)
 	}
-	if err := h.store.UpdateAccessReachability(desc.ID, desc.LeaseToken, true, h.now); err != nil {
+	if err := h.store.UpdateAccessReachability(desc.ID, desc.LeaseToken, true, h.now()); err != nil {
 		t.Fatal(err)
 	}
 	if got := host(); got != testAccessHost {

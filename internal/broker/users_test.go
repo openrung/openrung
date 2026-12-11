@@ -38,8 +38,27 @@ type userTestHarness struct {
 	server http.Handler
 	users  *userAuthService
 	access *accessService
-	now    time.Time
 	source string
+
+	// clock is the test time. Relay goroutines (autoAck) and timers read it
+	// while the test advances it, so it is only touched under clockMu: read
+	// it with now and move it with advance.
+	clockMu sync.Mutex
+	clock   time.Time
+}
+
+// now reads the test clock; safe from any goroutine.
+func (h *userTestHarness) now() time.Time {
+	h.clockMu.Lock()
+	defer h.clockMu.Unlock()
+	return h.clock
+}
+
+// advance moves the test clock forward by d.
+func (h *userTestHarness) advance(d time.Duration) {
+	h.clockMu.Lock()
+	defer h.clockMu.Unlock()
+	h.clock = h.clock.Add(d)
 }
 
 func newUserTestHarness(t *testing.T, store RelayStore, cfg Config) *userTestHarness {
@@ -50,15 +69,15 @@ func newUserTestHarness(t *testing.T, store RelayStore, cfg Config) *userTestHar
 	if cfg.UserTokenKey == nil {
 		cfg.UserTokenKey = testUserTokenKey()
 	}
-	h := &userTestHarness{t: t, now: time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC), source: "203.0.113.10:4000"}
+	h := &userTestHarness{t: t, clock: time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC), source: "203.0.113.10:4000"}
 	// Build the service the server will build, with the test clock, by
 	// constructing the server and reaching into its service through a second
 	// construction sharing the same store: simpler is to build the server and
 	// then swap the clock on the service it holds, so expose it.
 	h.users = newUserAuthService(store, cfg, newClientIPResolver(nil))
-	h.users.now = func() time.Time { return h.now }
+	h.users.now = h.now
 	h.access = newAccessService(store, cfg)
-	h.access.now = func() time.Time { return h.now }
+	h.access.now = h.now
 	h.access.pollHold = 300 * time.Millisecond
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/users/challenge", h.users.challengeHandler())
@@ -103,7 +122,7 @@ func (h *userTestHarness) challenge() string {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &out); err != nil {
 		h.t.Fatal(err)
 	}
-	if !brokerapi.ValidUserChallenge(out.Challenge) || !out.ExpiresAt.Equal(h.now.Add(userChallengeTTL)) {
+	if !brokerapi.ValidUserChallenge(out.Challenge) || !out.ExpiresAt.Equal(h.now().Add(userChallengeTTL)) {
 		h.t.Fatalf("challenge response %+v", out)
 	}
 	return out.Challenge
@@ -146,14 +165,14 @@ func TestUserAuthEnrollsOnceAndReturnsStableID(t *testing.T) {
 	if !wellFormedUserID(first.UserID) || first.Status != brokerapi.UserStatusEnabled || first.AccessToken == "" {
 		t.Fatalf("first auth response %s", first)
 	}
-	if !first.TokenExpiresAt.Equal(h.now.Add(defaultAccessTokenTTL)) {
-		t.Fatalf("token expires %s, want %s", first.TokenExpiresAt, h.now.Add(defaultAccessTokenTTL))
+	if !first.TokenExpiresAt.Equal(h.now().Add(defaultAccessTokenTTL)) {
+		t.Fatalf("token expires %s, want %s", first.TokenExpiresAt, h.now().Add(defaultAccessTokenTTL))
 	}
-	if userID, ok := h.users.tokens.verify(first.AccessToken, h.now); !ok || userID != first.UserID {
+	if userID, ok := h.users.tokens.verify(first.AccessToken, h.now()); !ok || userID != first.UserID {
 		t.Fatalf("issued token does not verify to its user: %q %v", userID, ok)
 	}
 
-	h.now = h.now.Add(2 * time.Hour)
+	h.advance(2 * time.Hour)
 	code, second, recorder := h.auth(key)
 	if code != http.StatusOK {
 		t.Fatalf("second auth: %d %s", code, recorder.Body.String())
@@ -168,7 +187,7 @@ func TestUserAuthEnrollsOnceAndReturnsStableID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !user.LastAuthAt.Equal(h.now) || !user.CreatedAt.Equal(h.now.Add(-2*time.Hour)) {
+	if !user.LastAuthAt.Equal(h.now()) || !user.CreatedAt.Equal(h.now().Add(-2*time.Hour)) {
 		t.Fatalf("user timeline = created %s last %s", user.CreatedAt, user.LastAuthAt)
 	}
 
@@ -198,7 +217,7 @@ func TestUserAuthChallengeIsSingleUseAndExpires(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.now = h.now.Add(userChallengeTTL)
+	h.advance(userChallengeTTL)
 	if code, _, _ := h.authRequest(stale); code != http.StatusUnauthorized {
 		t.Fatalf("expired challenge: %d", code)
 	}
@@ -309,7 +328,7 @@ func TestUserEnrollmentBudgetPerSource(t *testing.T) {
 	// Back on the first source: the burst window resets after an hour but
 	// the daily window still holds one more, then refuses.
 	h.source = "203.0.113.10:4000"
-	h.now = h.now.Add(time.Hour)
+	h.advance(time.Hour)
 	if code, _, _ := h.auth(newUserKey(t)); code != http.StatusOK {
 		t.Fatalf("after burst reset: %d", code)
 	}
@@ -322,7 +341,7 @@ func TestUserEnrollmentBudgetPerSource(t *testing.T) {
 	}
 	// Refusals never changed the counters: still exactly one slot after the
 	// daily window ends.
-	h.now = h.now.Add(23 * time.Hour)
+	h.advance(23 * time.Hour)
 	if code, _, _ := h.auth(newUserKey(t)); code != http.StatusOK {
 		t.Fatalf("after daily reset: %d", code)
 	}
