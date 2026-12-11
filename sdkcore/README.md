@@ -111,6 +111,16 @@ The proxy is bound by `New` and lives for the whole process. It carries
 direct traffic before `Start`, after `Stop`, and while no relay can be
 reached: a failed SDK must not break the application's networking.
 
+The port and the credentials do not change while the process lives, because
+an application's clients keep them. A system may take a listening socket
+away from a process it has suspended, and the socket does not listen again
+when the process runs again. The proxy therefore binds the same port again
+whenever its socket has stopped listening: at once when accepting fails for
+a reason other than a passing shortage, and otherwise within a few seconds,
+when it finds that its own port refuses a connection. A connection the
+application opens in that interval fails; connections already open are not
+affected.
+
 Two things follow from "the proxy opens connections and nothing more":
 
 - Hand it **hostnames**. A declared host is recognised by its name; a
