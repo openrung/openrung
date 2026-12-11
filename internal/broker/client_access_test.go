@@ -60,8 +60,8 @@ func (h *accessHarness) addRelayTTL(name string, seed byte, country string, ttl 
 		if mutate != nil {
 			mutate(r)
 		}
-	}, h.now)
-	desc, err := h.store.Register(req, h.now, ttl)
+	}, h.now())
+	desc, err := h.store.Register(req, h.now(), ttl)
 	if err != nil {
 		h.t.Fatalf("register %s: %v", name, err)
 	}
@@ -85,9 +85,9 @@ func (h *accessHarness) autoAck(desc relay.Descriptor) {
 		defer wg.Done()
 		for {
 			sub := h.access.notifier.changedC(desc.ID)
-			set, err := h.store.RelayLeaseSet(context.Background(), desc.ID, desc.LeaseToken, h.now)
+			set, err := h.store.RelayLeaseSet(context.Background(), desc.ID, desc.LeaseToken, h.now())
 			if err == nil {
-				if err := h.store.AckLeaseRevision(context.Background(), desc.ID, desc.LeaseToken, set.Revision, h.now); err == nil {
+				if err := h.store.AckLeaseRevision(context.Background(), desc.ID, desc.LeaseToken, set.Revision, h.now()); err == nil {
 					h.access.notifier.notifyApplied(desc.ID)
 				}
 			}
@@ -171,7 +171,7 @@ func verifyAccessSignature(t *testing.T, rec *httptest.ResponseRecorder) {
 func (h *accessHarness) liveLeases(userID string) []Lease {
 	h.store.mu.Lock()
 	defer h.store.mu.Unlock()
-	return h.store.liveLeasesForUserLocked(userID, h.now)
+	return h.store.liveLeasesForUserLocked(userID, h.now())
 }
 
 func TestAccessIssuesSignedLeasesOnEligibleRelays(t *testing.T) {
@@ -187,7 +187,7 @@ func TestAccessIssuesSignedLeasesOnEligibleRelays(t *testing.T) {
 	legacy := validRegisterRequest()
 	legacy.PublicHost = "legacy.example.com"
 	legacy.AccessLeases = true
-	if _, err := h.store.Register(legacy, h.now, 24*time.Hour); err != nil {
+	if _, err := h.store.Register(legacy, h.now(), 24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 
@@ -212,7 +212,7 @@ func TestAccessIssuesSignedLeasesOnEligibleRelays(t *testing.T) {
 			t.Fatalf("relay %s client_id = %q, want its lease credential %q", desc.ID, desc.ClientID, credentials[desc.ID])
 		}
 	}
-	if !resp.LeaseExpiresAt.Equal(h.now.Add(defaultAccessLeaseTTL)) || !resp.ServerTime.Equal(h.now) {
+	if !resp.LeaseExpiresAt.Equal(h.now().Add(defaultAccessLeaseTTL)) || !resp.ServerTime.Equal(h.now()) {
 		t.Fatalf("lease_expires_at = %s, server_time = %s", resp.LeaseExpiresAt, resp.ServerTime)
 	}
 	if strings.Contains(rec.Body.String(), userID) {
@@ -226,7 +226,7 @@ func TestAccessWithholdsRelaysWhoseProbeFailed(t *testing.T) {
 	b := h.addRelay("b", 'b', "JP", nil)
 	h.autoAck(a)
 	h.autoAck(b)
-	if err := h.store.UpdateReachability(b.ID, b.LeaseToken, false, h.now); err != nil {
+	if err := h.store.UpdateReachability(b.ID, b.LeaseToken, false, h.now()); err != nil {
 		t.Fatal(err)
 	}
 	token, _ := h.token()
@@ -252,7 +252,7 @@ func TestAccessWithholdsRelaysWhoseProbeFailed(t *testing.T) {
 	}
 
 	// A later successful probe makes it eligible again.
-	if err := h.store.UpdateReachability(b.ID, b.LeaseToken, true, h.now); err != nil {
+	if err := h.store.UpdateReachability(b.ID, b.LeaseToken, true, h.now()); err != nil {
 		t.Fatal(err)
 	}
 	rec, resp = h.request(token, `{"relay_id":"`+b.ID+`"}`)
@@ -308,7 +308,7 @@ func TestAccessRenewalKeepsTheCredentialAndExtendsExpiry(t *testing.T) {
 		t.Fatalf("first access = %+v", first)
 	}
 	for i := 1; i <= 3; i++ {
-		h.now = h.now.Add(defaultAccessLeaseTTL / 2)
+		h.advance(defaultAccessLeaseTTL / 2)
 		rec, renewed := h.request(token, `{"limit":1,"relay_id":"`+a.ID+`"}`)
 		if rec.Code != http.StatusOK || len(renewed.Relays) != 1 {
 			t.Fatalf("renewal %d: %d %s", i, rec.Code, rec.Body.String())
@@ -316,8 +316,8 @@ func TestAccessRenewalKeepsTheCredentialAndExtendsExpiry(t *testing.T) {
 		if renewed.Relays[0].ClientID != first.Relays[0].ClientID {
 			t.Fatalf("renewal %d changed the credential", i)
 		}
-		if !renewed.LeaseExpiresAt.Equal(h.now.Add(defaultAccessLeaseTTL)) {
-			t.Fatalf("renewal %d expiry = %s, want %s", i, renewed.LeaseExpiresAt, h.now.Add(defaultAccessLeaseTTL))
+		if !renewed.LeaseExpiresAt.Equal(h.now().Add(defaultAccessLeaseTTL)) {
+			t.Fatalf("renewal %d expiry = %s, want %s", i, renewed.LeaseExpiresAt, h.now().Add(defaultAccessLeaseTTL))
 		}
 	}
 }
@@ -379,12 +379,12 @@ func (s *accessStats) snapshot() accessCounts {
 // ackOnce plays a relay that applies the current desired set exactly once,
 // now: the manual counterpart of autoAck for tests that time the ack.
 func (h *accessHarness) ackOnce(desc relay.Descriptor) {
-	set, err := h.store.RelayLeaseSet(context.Background(), desc.ID, desc.LeaseToken, h.now)
+	set, err := h.store.RelayLeaseSet(context.Background(), desc.ID, desc.LeaseToken, h.now())
 	if err != nil {
 		h.t.Error(err)
 		return
 	}
-	if err := h.store.AckLeaseRevision(context.Background(), desc.ID, desc.LeaseToken, set.Revision, h.now); err != nil {
+	if err := h.store.AckLeaseRevision(context.Background(), desc.ID, desc.LeaseToken, set.Revision, h.now()); err != nil {
 		h.t.Error(err)
 		return
 	}
@@ -446,7 +446,7 @@ func TestAccessRelayWithStaleHeartbeatIs503WithoutExtending(t *testing.T) {
 	token, _ := h.token()
 	// Still in the directory (a day-long registration), but it has missed a
 	// heartbeat: it is treated as gone, and nobody waits a second time for it.
-	h.now = h.now.Add(relayHeartbeatInterval + time.Second)
+	h.advance(relayHeartbeatInterval + time.Second)
 	started := time.Now()
 	rec, _ := h.request(token, `{}`)
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "2" {
@@ -508,7 +508,7 @@ func TestAccessRenewalForRelayGoneFromDirectoryIsEmpty(t *testing.T) {
 	issued := h.liveLeases(userID)
 
 	// The relay's registration expires; its lease is still live.
-	h.now = h.now.Add(3 * time.Minute)
+	h.advance(3 * time.Minute)
 	rec, renewal := h.request(token, `{"limit":1,"relay_id":"`+a.ID+`"}`)
 	if rec.Code != http.StatusOK || len(renewal.Relays) != 0 || renewal.Count != 0 || renewal.Channel != brokerapi.ChannelAccess {
 		t.Fatalf("renewal against a vanished relay: %d %s (want an empty signed 200)", rec.Code, rec.Body.String())
@@ -615,7 +615,7 @@ func TestAccessSummaryLogsCountsPerInterval(t *testing.T) {
 	if strings.Contains(logs.String(), "access requests") {
 		t.Fatalf("summary logged before the interval elapsed:\n%s", logs.String())
 	}
-	h.now = h.now.Add(2 * time.Minute)
+	h.advance(2 * time.Minute)
 	h.request(token, `{}`) // granted; also closes the window
 	line := ""
 	for _, candidate := range strings.Split(logs.String(), "\n") {
@@ -665,8 +665,8 @@ func TestAccessRefusals(t *testing.T) {
 	}
 
 	// A token for a user the store does not know (a wiped store) is 401.
-	h.now = h.now.Add(time.Minute)
-	ghost, _, err := h.users.tokens.issue("user_00000000000000000000000000000000", h.now)
+	h.advance(time.Minute)
+	ghost, _, err := h.users.tokens.issue("user_00000000000000000000000000000000", h.now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +674,7 @@ func TestAccessRefusals(t *testing.T) {
 		t.Fatalf("unknown user: %d", rec.Code)
 	}
 	// An expired token is 401.
-	h.now = h.now.Add(defaultAccessTokenTTL + time.Minute)
+	h.advance(defaultAccessTokenTTL + time.Minute)
 	if rec, _ := h.request(token, `{}`); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expired token: %d", rec.Code)
 	}

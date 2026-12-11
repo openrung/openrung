@@ -302,7 +302,7 @@ func TestUserAuthAnswers503WithoutClassificationData(t *testing.T) {
 
 	// Data older than MaxAge: a new identity gets a retryable 503 from any
 	// network, an existing one still authenticates.
-	files.touch(t, h.now.Add(-DefaultSourceDataMaxAge-time.Minute))
+	files.touch(t, h.now().Add(-DefaultSourceDataMaxAge-time.Minute))
 	classifier.Reload()
 	code, _, rec := h.auth(newUserKey(t))
 	if code != http.StatusServiceUnavailable {
