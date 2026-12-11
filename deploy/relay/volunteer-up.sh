@@ -59,11 +59,14 @@
 #                         open connections to (default 10; see the
 #                         new-destination limit below); 'off' removes the
 #                         limit. Read on every run.
+#   OPENRUNG_DASHBOARD    1 (default) ends a run on a terminal by opening the
+#                         relay's dashboard (see below); 0 only prints the
+#                         command that opens it. Read on every run.
 # Overrides configure the FIRST run; once /etc/openrung/relay.env exists it is
 # authoritative and overrides are ignored (edit the file instead). The
 # exceptions are the run-time knobs OPENRUNG_REACHABILITY_WAIT,
-# OPENRUNG_TCP_TUNING and OPENRUNG_NEW_DEST_RATE, which no file records, so
-# pass them on every run, and OPENRUNG_ACCESS_ADDRESS, read until relay.env
+# OPENRUNG_TCP_TUNING, OPENRUNG_NEW_DEST_RATE and OPENRUNG_DASHBOARD, which no
+# file records, so pass them on every run, and OPENRUNG_ACCESS_ADDRESS, read until relay.env
 # records an address or none.
 #
 # Addresses: the relay's public address (OPENRUNG_PUBLIC_HOST, listed in the
@@ -126,6 +129,15 @@
 # port. A provider firewall (security group, cloud firewall) lives outside the
 # VM: nothing inside it can open that, so the answer is reported, never
 # bypassed.
+#
+# Dashboard: the relay keeps its own status (state, address, time running,
+# people helped, data carried, speed) and shows it as a live terminal screen
+# with `relay -dashboard`. This script installs /usr/local/bin/openrung-relay,
+# a two-line wrapper that opens that screen in the running container, and on
+# a terminal ends the run inside it; q leaves the screen and the relay keeps
+# running. The numbers never leave the server through it, and they start over
+# when the relay restarts. A relay image without the dashboard (before 0.9.0)
+# gets neither the command nor the screen.
 #
 # POSIX sh on purpose: this must run on whatever /bin/sh the volunteer's
 # distro ships (dash, busybox ash, bash).
@@ -985,6 +997,48 @@ report_usage_page() { # container
     log "           your relay's private page: people helped and data carried since it last started (anyone with the link can open it)"
 }
 
+# Whether the running relay image has the dashboard: images before 0.9.0 do
+# not, and the image tag a host runs is the operator's choice.
+dashboard_supported() { # container
+    docker exec "$1" relay -help 2>&1 | grep -q -e '^  -dashboard'
+}
+
+# Installs the host command that opens the dashboard. The wrapper asks docker
+# for a terminal only when it has one, so `openrung-relay | cat` and cron
+# still get the numbers printed once. A failure only warns: the relay already
+# serves, and the docker command the wrapper runs works without it.
+install_dashboard_command() {
+    if { mkdir -p "${DASHBOARD_BIN%/*}" \
+        && printf '%s\n' '#!/bin/sh' \
+            "# $DASHBOARD_MARKER: shows the OpenRung relay's dashboard." \
+            "if [ -t 0 ] && [ -t 1 ]; then exec docker exec -it $CONTAINER relay -dashboard; fi" \
+            "exec docker exec $CONTAINER relay -dashboard" >"$DASHBOARD_BIN.new" \
+        && chmod 0755 "$DASHBOARD_BIN.new" \
+        && mv "$DASHBOARD_BIN.new" "$DASHBOARD_BIN"; }; then
+        return 0
+    fi
+    rm -f "$DASHBOARD_BIN.new"
+    log "warning: could not install $DASHBOARD_BIN; open the dashboard with: docker exec -it $CONTAINER relay -dashboard"
+    return 1
+}
+
+# Removes a wrapper this script installed earlier, when the relay now running
+# has no dashboard for it to open. A file that is not ours is left alone.
+remove_dashboard_command() {
+    if grep -qF "$DASHBOARD_MARKER" "$DASHBOARD_BIN" 2>/dev/null; then
+        rm -f "$DASHBOARD_BIN"
+    fi
+}
+
+# Ends the run inside the dashboard. Standard input is this script under
+# curl|sh, so the screen reads its keys from the terminal device. It replaces
+# this shell rather than running under it, for the reason ask_operator_contact
+# reads in the main shell: the terminal must be taken by the process sudo
+# started. Call it last, with nothing left to do and no trap pending.
+open_dashboard() { # container
+    exec docker exec -it "$1" relay -dashboard <"$TTY_DEVICE"
+}
+
 # Reports whether the broker accepted the relay and, while the port is closed,
 # prints the provider's fix and keeps re-reading the answer for up to
 # REACHABILITY_WAIT seconds: the relay re-registers on its own (rounds of
@@ -1102,6 +1156,8 @@ main() {
     EGRESS_LIMIT_BIN=/usr/local/sbin/openrung-egress-limit
     EGRESS_LIMIT_UNIT=/etc/systemd/system/openrung-egress-limit.service
     SYSTEMD_RUN_DIR=/run/systemd/system
+    DASHBOARD_BIN=/usr/local/bin/openrung-relay
+    DASHBOARD_MARKER='installed by OpenRung volunteer-up.sh'
     CONTACT_QUESTION="volunteer-up: contact email for this relay (Optional, we will only contact you if there is an issue with your relay)"
     # A terminal has someone to open the port while we wait; automation
     # (cloud-init, a non-interactive shell) gets the verdict once and moves on.
@@ -1118,6 +1174,8 @@ main() {
     esac
     ACCESS_ADDRESS="${OPENRUNG_ACCESS_ADDRESS:-1}"
     case "$ACCESS_ADDRESS" in 0 | 1) ;; *) die "OPENRUNG_ACCESS_ADDRESS must be 0 or 1" ;; esac
+    DASHBOARD="${OPENRUNG_DASHBOARD:-1}"
+    case "$DASHBOARD" in 0 | 1) ;; *) die "OPENRUNG_DASHBOARD must be 0 or 1" ;; esac
     SYSTEMD_UNIT_DIR=/etc/systemd/system
     CONTAINER=openrung-relay
     OLD_CONTAINER=openrung-relay-old
@@ -1411,6 +1469,15 @@ main() {
     log "installed: $CONTAINER is the live volunteer-class OpenRung relay on this host"
     apply_egress_limit
     report_reachability "$CONTAINER"
+    DASHBOARD_READY=0
+    if dashboard_supported "$CONTAINER"; then
+        DASHBOARD_READY=1
+        if install_dashboard_command; then
+            log "  status:  sudo ${DASHBOARD_BIN##*/}   # live dashboard: people helped, data carried, time running"
+        fi
+    else
+        remove_dashboard_command
+    fi
     log "  logs:    docker logs -f $CONTAINER"
     log "  update:  re-run the same one-line command (identity in $ENV_FILE is preserved)"
     log "  remove:  docker rm -f $CONTAINER   # and delete $ENV_FILE to forget the relay identity"
@@ -1441,6 +1508,11 @@ ART
     else
         printf '%sthank you for volunteering, together we will make the internet open again%s\n' \
             "$thanks_bold" "$thanks_reset"
+    fi
+    # Someone is watching: end on the live dashboard instead of a prompt. The
+    # lines above stay on the terminal behind it and are there again after q.
+    if [ "$DASHBOARD_READY" = 1 ] && [ "$DASHBOARD" = 1 ] && [ -t 1 ] && have_terminal; then
+        open_dashboard "$CONTAINER"
     fi
 }
 

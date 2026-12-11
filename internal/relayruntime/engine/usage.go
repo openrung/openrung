@@ -152,3 +152,10 @@ func (u *usageTracker) poll(ctx context.Context, reader relayruntime.XrayUsageRe
 		u.record(reading, time.Now())
 	}
 }
+
+// Usage returns what the relay has carried since the engine was created, as
+// the heartbeat reports it: nil until xray's counters have been read once,
+// and for a session that has none.
+func (e *Engine) Usage() *relay.UsageReport {
+	return e.usage.report(time.Now())
+}

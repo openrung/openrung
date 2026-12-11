@@ -54,6 +54,7 @@ SYSTEMD_RUN_DIR=$TEST_TMP/run-systemd
 EGRESS_LOG=$TEST_TMP/egress.log
 NFT_INSTALLED=$TEST_TMP/nft-installed
 SYSTEMD_UNIT_DIR=$TEST_TMP/systemd-units
+DASHBOARD_BIN=$TEST_TMP/dashboard/openrung-relay
 OPERATOR_HOME=$TEST_TMP/home/alice
 CONTACT_QUESTION='volunteer-up: contact email for this relay (Optional, we will only contact you if there is an issue with your relay)'
 
@@ -79,6 +80,7 @@ sed \
     -e "s|^    EGRESS_LIMIT_UNIT=/etc/systemd/system/openrung-egress-limit.service$|    EGRESS_LIMIT_UNIT='$EGRESS_LIMIT_UNIT'|" \
     -e "s|^    SYSTEMD_RUN_DIR=/run/systemd/system$|    SYSTEMD_RUN_DIR='$SYSTEMD_RUN_DIR'|" \
     -e "s|^    SYSTEMD_UNIT_DIR=/etc/systemd/system$|    SYSTEMD_UNIT_DIR='$SYSTEMD_UNIT_DIR'|" \
+    -e "s|^    DASHBOARD_BIN=/usr/local/bin/openrung-relay$|    DASHBOARD_BIN='$DASHBOARD_BIN'|" \
     -e "s|/etc/openrung/volunteer.env|$LEGACY_ENV_FILE|g" \
     "$SCRIPT" >"$RUN_SCRIPT" || exit 1
 grep -q "DMI_DIR='$DMI_DIR'" "$RUN_SCRIPT" || {
@@ -88,7 +90,7 @@ grep -q "DMI_DIR='$DMI_DIR'" "$RUN_SCRIPT" || {
 for expected in "TTY_DEVICE='$TTY_FILE'" "PASSWD_FILE='$PASSWD_FILE'" \
     "PROC_NET_IPV4='$PROC_NET_IPV4'" "SYSCTL_DIR='$SYSCTL_DIR'" "MODULES_LOAD_DIR='$MODULES_LOAD_DIR'" \
     "EGRESS_LIMIT_BIN='$EGRESS_LIMIT_BIN'" "EGRESS_LIMIT_UNIT='$EGRESS_LIMIT_UNIT'" "SYSTEMD_RUN_DIR='$SYSTEMD_RUN_DIR'" \
-    "SYSTEMD_UNIT_DIR='$SYSTEMD_UNIT_DIR'"; do
+    "SYSTEMD_UNIT_DIR='$SYSTEMD_UNIT_DIR'" "DASHBOARD_BIN='$DASHBOARD_BIN'"; do
     grep -qF "$expected" "$RUN_SCRIPT" || {
         echo "FAIL: volunteer-up.sh no longer assigns ${expected%%=*} where the suite expects" >&2
         exit 1
@@ -535,6 +537,26 @@ SCRIPT
         write_state "$name" true "$state_restarts" "$state_registered" "$state_generation" "$state_id"
         printf '%s\n' "$start_ref"
         ;;
+    exec)
+        # The relay binary inside the container: its flag help lists
+        # -dashboard from 0.9.0 on (SIM_DASHBOARD=missing models an older
+        # image), and opening the dashboard is only recorded.
+        case "$*" in
+            *' relay -help')
+                printf '  -connection-log\n    \tprint client events\n'
+                if [ "${SIM_DASHBOARD:-ok}" = ok ]; then
+                    printf '  -dashboard\n    \tshow the running relay\n'
+                fi
+                ;;
+            *' relay -dashboard')
+                printf 'exec %s\n' "$*" >>"$log"
+                ;;
+            *)
+                echo "unexpected docker exec: $*" >&2
+                exit 2
+                ;;
+        esac
+        ;;
     *)
         echo "unexpected docker operation: $op $*" >&2
         exit 2
@@ -668,6 +690,7 @@ reset_simulation() {
     rm -rf "$SYSTEMD_UNIT_DIR"
     mkdir -p "$SYSTEMD_UNIT_DIR"
     rm -f "$SIM_DIR/ip6" "$SIM_DIR/ip.log" "$SIM_DIR/curl.log"
+    rm -rf "${DASHBOARD_BIN%/*}"
 }
 
 write_env() {
@@ -1276,6 +1299,86 @@ test_usage_page_link_is_printed() {
     write_env
     run_volunteer_up ok "SIM_USAGE_PAGE=https://broker.example.org/relay/x.y; rm -rf /"
     assert_output_lacks "usage page with other content" 'usage:'
+}
+
+# A relay image with the dashboard gets the host command that opens it; the
+# wrapper names the canonical container and asks for a terminal only when it
+# has one.
+test_dashboard_command_installed() {
+    reset_simulation
+    write_env
+    run_volunteer_up ok
+    assert_output_has "dashboard command" '  status:  sudo openrung-relay '
+    if [ -x "$DASHBOARD_BIN" ] && [ "$(sed -n 1p "$DASHBOARD_BIN")" = '#!/bin/sh' ] \
+        && grep -qx 'if \[ -t 0 \] && \[ -t 1 \]; then exec docker exec -it openrung-relay relay -dashboard; fi' "$DASHBOARD_BIN" \
+        && [ "$(tail -n 1 "$DASHBOARD_BIN")" = 'exec docker exec openrung-relay relay -dashboard' ]; then
+        pass
+    else
+        fail "dashboard command: wrapper missing or wrong: $(cat "$DASHBOARD_BIN" 2>&1)"
+    fi
+    # Output is not a terminal here, so the run must not open the screen.
+    if grep -q '^exec ' "$DOCKER_LOG"; then fail "dashboard command: opened without a terminal"; else pass; fi
+    if "$TEST_SHELL" -n "$DASHBOARD_BIN"; then pass; else fail "dashboard command: wrapper does not parse"; fi
+}
+
+# An image from before the dashboard gets no command, a wrapper an earlier
+# run installed is removed with it, and somebody else's file is left alone.
+test_dashboard_absent_on_older_image() {
+    reset_simulation
+    write_env
+    run_volunteer_up ok
+    run_volunteer_up ok SIM_DASHBOARD=missing
+    assert_output_lacks "older image" 'status:'
+    if [ "$RUN_RC" -eq 0 ] && [ ! -e "$DASHBOARD_BIN" ]; then pass; else fail "older image: expected success and the wrapper removed"; fi
+
+    reset_simulation
+    write_env
+    mkdir -p "${DASHBOARD_BIN%/*}"
+    printf '#!/bin/sh\necho mine\n' >"$DASHBOARD_BIN"
+    run_volunteer_up ok SIM_DASHBOARD=missing
+    if [ "$(tail -n 1 "$DASHBOARD_BIN" 2>/dev/null)" = 'echo mine' ]; then pass; else fail "older image: removed a file it did not install"; fi
+}
+
+# A wrapper that cannot be written only warns, with the docker command.
+test_dashboard_command_failure_only_warns() {
+    reset_simulation
+    write_env
+    : >"${DASHBOARD_BIN%/*}"
+    run_volunteer_up ok
+    assert_output_has "dashboard install failure" 'warning: could not install .*docker exec -it openrung-relay relay -dashboard'
+    assert_output_lacks "dashboard install failure" 'status:'
+    if [ "$RUN_RC" -eq 0 ]; then pass; else fail "dashboard install failure: run failed"; fi
+}
+
+# The screen reads its keys from the terminal device, not from the script's
+# own standard input (the curl pipe).
+test_dashboard_opens_on_the_terminal_device() {
+    reset_simulation
+    printf 'q' >"$TTY_FILE"
+    PATH="$FAKE_BIN:$PATH" SIM_DIR="$SIM_DIR" DOCKER_LOG="$DOCKER_LOG" SIM_SCENARIO=ok "$TEST_SHELL" -c \
+        '. "$1"; TTY_DEVICE=$2; open_dashboard openrung-relay' sh "$LIB_SCRIPT" "$TTY_FILE" </dev/null >/dev/null 2>&1
+    if grep -qx 'exec -it openrung-relay relay -dashboard' "$DOCKER_LOG"; then pass; else fail "dashboard open: docker.log has: $(cat "$DOCKER_LOG")"; fi
+    rm -f "$TTY_FILE"
+    # The screen must take over the script's own process, as its last act.
+    if grep -qx '    exec docker exec -it "\$1" relay -dashboard <"\$TTY_DEVICE"' "$SCRIPT" \
+        && [ "$(grep -v '^[[:space:]]*$' "$SCRIPT" | tail -n 5 | grep -c 'open_dashboard "\$CONTAINER"')" = 1 ]; then
+        pass
+    else
+        fail "dashboard open: the screen is not exec'd as the last step of main"
+    fi
+    if grep -q '\[ "\$DASHBOARD_READY" = 1 \] && \[ "\$DASHBOARD" = 1 \] && \[ -t 1 \] && have_terminal' "$SCRIPT"; then
+        pass
+    else
+        fail "dashboard open: main no longer gates the screen on the image, the opt-out and a terminal"
+    fi
+}
+
+test_bad_dashboard_value_is_refused_before_mutation() {
+    reset_simulation
+    write_env
+    run_volunteer_up ok OPENRUNG_DASHBOARD=yes
+    assert_nonzero "$RUN_RC" "bad dashboard value"
+    assert_no_mutating_docker_calls "bad dashboard value"
 }
 
 # The host firewall is opened before the relay registers, only through a
@@ -1974,6 +2077,11 @@ test_invalid_contact_is_refused_before_mutation
 test_contact_with_embedded_newline_cannot_inject_settings
 test_special_ipv4_ranges
 test_usage_page_link_is_printed
+test_dashboard_command_installed
+test_dashboard_absent_on_older_image
+test_dashboard_command_failure_only_warns
+test_dashboard_opens_on_the_terminal_device
+test_bad_dashboard_value_is_refused_before_mutation
 test_host_firewall_opened_only_when_active
 test_accepted_registration_is_reported_as_serving
 test_unreachable_prints_provider_fix_and_promotes

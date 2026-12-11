@@ -160,6 +160,10 @@ explains them and how to opt out.
 
 Afterwards:
 
+- **See what your relay is doing** with `sudo openrung-relay`: a live
+  dashboard of the people it has helped, the data it has carried, its speed,
+  how long it has been running and its address. The command above ends inside
+  it on a terminal; `q` leaves it and the relay keeps running.
 - **Check later** with `docker logs openrung-relay 2>&1 | grep -E 'registered
   relay|public endpoint'`: the relay retries registration about every minute
   until the broker can reach it.

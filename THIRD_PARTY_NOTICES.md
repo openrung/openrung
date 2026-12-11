@@ -215,6 +215,7 @@ across the binaries; versions per the root `go.mod`):
 - `golang.org/x/net` v0.57.0 — Copyright (c) The Go Authors
 - `golang.org/x/sync` v0.22.0 — Copyright (c) The Go Authors
 - `golang.org/x/sys` v0.47.0 — Copyright (c) The Go Authors
+- `golang.org/x/term` v0.45.0 — Copyright (c) The Go Authors
 - `golang.org/x/text` v0.40.0 — Copyright (c) The Go Authors
 - Go standard library / runtime — Copyright (c) The Go Authors
   (source: https://github.com/golang/go)
