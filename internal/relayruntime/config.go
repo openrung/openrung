@@ -26,7 +26,7 @@ const (
 	// relay does not enforce them directly; the broker uses them when ranking
 	// candidates. Keep every relay surface on these shared defaults so the CLI
 	// and embeddable volunteer engine cannot drift apart.
-	DefaultMaxSessions = 75
+	DefaultMaxSessions = 200
 	DefaultMaxMbps     = 100
 )
 

@@ -23,7 +23,7 @@ function randomLabel(): string {
 function defaultSettings(): VolunteerSettings {
   return {
     label: randomLabel(),
-    maxSessions: 75,
+    maxSessions: 200,
     maxMbps: 100,
     listenPort: 8443,
     brokerUrl: 'https://broker.openrung.org/',
