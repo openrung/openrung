@@ -189,14 +189,22 @@ func (p *proxy) serve() {
 }
 
 // passingAcceptError reports whether a failed accept says nothing about the
-// listening socket itself.
+// listening socket itself: a shortage that passes, or an error that belongs
+// to one incoming connection (a system may hand an error already pending on
+// that connection to accept). A dead socket that kept failing with one of
+// these would still be found by the check, which is refused on its port.
 func passingAcceptError(err error) bool {
 	if isTimeout(err) {
 		return true
 	}
 	for _, errno := range []syscall.Errno{
+		// Shortages and interruptions.
 		syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM,
-		syscall.ECONNABORTED, syscall.EINTR, syscall.EAGAIN,
+		syscall.EINTR, syscall.EAGAIN,
+		// One connection that was gone, or broken, before it was accepted.
+		syscall.ECONNABORTED, syscall.ECONNRESET, syscall.EPROTO,
+		syscall.ENETDOWN, syscall.ENETUNREACH, syscall.EHOSTDOWN,
+		syscall.EHOSTUNREACH, syscall.ENOPROTOOPT, syscall.EOPNOTSUPP,
 	} {
 		if errors.Is(err, errno) {
 			return true

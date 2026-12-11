@@ -115,46 +115,55 @@ func TestProxyBindsItsPortAgainWhenAcceptingFailsForGood(t *testing.T) {
 	carriesAConnection(t, h, port)
 }
 
-// A shortage fails an accept and passes; the socket is as good as before, so
-// the proxy keeps it.
-func TestProxyKeepsItsSocketThroughAShortage(t *testing.T) {
-	var mu sync.Mutex
-	failures := 0
-	var real net.Listener
-	h := newHarnessWith(t, func(s *SDK) {
-		s.proxy.checkInterval = 10 * time.Millisecond
-		real = s.proxy.listener
-		s.proxy.listener = &shortListener{Listener: real, fail: func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			failures++
-			return failures <= 3
-		}}
-	})
-	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
-	held := h.sdk.proxy.currentListener()
+// A shortage fails an accept and passes, and so does an error that belongs
+// to one incoming connection; the socket is as good as before, so the proxy
+// keeps it.
+func TestProxyKeepsItsSocketThroughAPassingError(t *testing.T) {
+	for name, errno := range map[string]syscall.Errno{
+		"no descriptors":         syscall.EMFILE,
+		"a reset connection":     syscall.ECONNRESET,
+		"a protocol error":       syscall.EPROTO,
+		"an unreachable network": syscall.ENETUNREACH,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			failures := 0
+			h := newHarnessWith(t, func(s *SDK) {
+				s.proxy.checkInterval = 10 * time.Millisecond
+				s.proxy.listener = &shortListener{Listener: s.proxy.listener, errno: errno, fail: func() bool {
+					mu.Lock()
+					defer mu.Unlock()
+					failures++
+					return failures <= 3
+				}}
+			})
+			h.direct[undeclaredHost] = newBackend(t, answering("ok"))
+			held := h.sdk.proxy.currentListener()
 
-	carriesAConnection(t, h, h.sdk.Proxy().Port)
-	mu.Lock()
-	seen := failures
-	mu.Unlock()
-	if seen <= 3 {
-		t.Fatalf("the shortage was not met: %d accepts", seen)
-	}
-	if h.sdk.proxy.currentListener() != held {
-		t.Error("the proxy replaced a socket that was still listening")
+			carriesAConnection(t, h, h.sdk.Proxy().Port)
+			mu.Lock()
+			seen := failures
+			mu.Unlock()
+			if seen <= 3 {
+				t.Fatalf("the error was not met: %d accepts", seen)
+			}
+			if h.sdk.proxy.currentListener() != held {
+				t.Error("the proxy replaced a socket that was still listening")
+			}
+		})
 	}
 }
 
-// shortListener fails accepts with descriptor exhaustion while fail says so.
+// shortListener fails accepts with errno while fail says so.
 type shortListener struct {
 	net.Listener
-	fail func() bool
+	errno syscall.Errno
+	fail  func() bool
 }
 
 func (l *shortListener) Accept() (net.Conn, error) {
 	if l.fail() {
-		return nil, acceptError(syscall.EMFILE)
+		return nil, acceptError(l.errno)
 	}
 	return l.Listener.Accept()
 }
@@ -174,6 +183,7 @@ func TestProxyKeepsTryingWhileItsPortIsHeld(t *testing.T) {
 		if holder, err = net.Listen("tcp4", s.proxy.address()); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = holder.Close() })
 	})
 	h.direct[undeclaredHost] = newBackend(t, answering("ok"))
 	port := h.sdk.Proxy().Port
