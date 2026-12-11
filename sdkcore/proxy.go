@@ -30,7 +30,8 @@ const (
 	// authenticated and named a destination.
 	proxyHandshakeLimit = 16 << 10
 	// listenerRetryInterval is the pause after an accept that failed and
-	// after a bind that failed.
+	// after the first bind that failed. Each further failed bind doubles
+	// the pause, up to the interval of the check.
 	listenerRetryInterval = 50 * time.Millisecond
 	// listenerCheckInterval is how often the proxy checks that its port
 	// still takes connections.
@@ -154,10 +155,12 @@ func (p *proxy) currentListener() net.Listener {
 // serve accepts connections for as long as the process lives.
 func (p *proxy) serve() {
 	go p.watch()
+	pause := listenerRetryInterval
 	for {
 		listener := p.currentListener()
 		conn, err := listener.Accept()
 		if err == nil {
+			pause = listenerRetryInterval
 			go p.handle(conn)
 			continue
 		}
@@ -173,9 +176,15 @@ func (p *proxy) serve() {
 		}
 		// The socket no longer accepts: it was taken from the process, or
 		// rebind closed it after a refused connection.
-		if !p.rebind(listener) {
-			time.Sleep(listenerRetryInterval)
+		if p.rebind(listener) {
+			pause = listenerRetryInterval
+			continue
 		}
+		// The port may stay held by something else for as long as the
+		// process lives. Trying at a constant short interval would keep
+		// the device awake for nothing.
+		time.Sleep(pause)
+		pause = min(pause*2, max(p.checkInterval, listenerRetryInterval))
 	}
 }
 

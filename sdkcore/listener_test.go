@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -24,9 +25,13 @@ type takenListener struct {
 
 	once   sync.Once
 	closed chan struct{}
+	// accepts counts the calls to Accept: one for each time the proxy
+	// comes back to the dead socket.
+	accepts atomic.Int64
 }
 
 func (l *takenListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
 	if l.accept != nil {
 		select {
 		case <-l.closed:
@@ -154,13 +159,16 @@ func (l *shortListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
-// While something else holds the port the bind fails. The proxy keeps trying
-// and has its port back once it is free.
+// While something else holds the port the bind fails. The proxy keeps
+// trying, less and less often up to the interval of its check, and has its
+// port back once it is free.
 func TestProxyKeepsTryingWhileItsPortIsHeld(t *testing.T) {
 	var taken *takenListener
 	var holder net.Listener
 	h := newHarnessWith(t, func(s *SDK) {
-		s.proxy.checkInterval = time.Hour
+		// The check finds the port answering (the holder accepts), so it
+		// does nothing here; its interval is the slowest the retries get.
+		s.proxy.checkInterval = 400 * time.Millisecond
 		taken = take(t, s.proxy, func() (net.Conn, error) { return nil, acceptError(syscall.EBADF) })
 		var err error
 		if holder, err = net.Listen("tcp4", s.proxy.address()); err != nil {
@@ -178,6 +186,13 @@ func TestProxyKeepsTryingWhileItsPortIsHeld(t *testing.T) {
 	never(t, "the proxy has a listener while its port is held", func() bool {
 		return h.sdk.proxy.currentListener() != net.Listener(taken)
 	})
+	// Pauses of 50, 100, 200, 400, 400... ms: about five tries in the first
+	// second and a half, where a constant 50 ms would make thirty.
+	before := taken.accepts.Load()
+	time.Sleep(1500 * time.Millisecond)
+	if tries := taken.accepts.Load() - before; tries < 2 || tries > 10 {
+		t.Errorf("%d tries in 1.5 s while the port was held, want a few", tries)
+	}
 	if err := holder.Close(); err != nil {
 		t.Fatal(err)
 	}
