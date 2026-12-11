@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"openrung/internal/relay"
 	"openrung/internal/relayruntime/engine"
@@ -253,5 +256,24 @@ func readStatusFile(path string) (relayStatus, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return s, fmt.Errorf("read %s: %w", path, err)
 	}
+	// Every text field goes to a terminal, and some of it was written by
+	// someone else: the last error quotes the broker's answer.
+	for _, field := range []*string{&s.Version, &s.Transport, &s.RelayID, &s.Label, &s.PublicHost, &s.AccessHost, &s.LastError} {
+		*field = printable(*field)
+	}
+	s.Phase = engine.Phase(printable(string(s.Phase)))
 	return s, nil
+}
+
+// printable drops what a terminal would act on rather than show: control
+// characters (escape sequences start with one) and the format characters
+// that reorder or hide text. What is left of an escape sequence is its
+// harmless printable tail.
+func printable(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			return -1
+		}
+		return r
+	}, text)
 }

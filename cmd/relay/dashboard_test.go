@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"openrung/internal/relay"
 	"openrung/internal/relayruntime/engine"
@@ -111,6 +112,40 @@ func TestStatusFileRoundTrip(t *testing.T) {
 	}
 	if leftovers, _ := filepath.Glob(path + ".*"); len(leftovers) != 0 {
 		t.Fatalf("temporary files left behind: %v", leftovers)
+	}
+}
+
+// The status file's text reaches a terminal in raw mode, and the last error
+// quotes the broker: nothing in it may act on the terminal.
+func TestStatusTextCannotDriveTheTerminal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	payload := "\x1b]0;owned\x07\x1b[2J\x1b[H\u009b31m\r\n\u202egnp.exe\x00"
+	now := time.Now()
+	in := relayStatus{
+		Version: "relay/1" + payload, WrittenAt: now, StartedAt: now,
+		Phase: engine.Phase("retrying" + payload), Transport: payload, RelayID: "relay_1" + payload,
+		Label: "calm-otter" + payload, PublicHost: "203.0.113.7" + payload, PublicPort: 443,
+		AccessHost: "2001:db8::5" + payload, LastError: "broker said: " + payload,
+	}
+	if err := writeStatusFile(path, in); err != nil {
+		t.Fatal(err)
+	}
+	out, err := readStatusFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []palette{{}, {color: true}} {
+		frame := renderDashboard(out, nil, now, 80, p)
+		// The frame's own color sequences are the only escapes allowed.
+		frame = regexp.MustCompile(`\x1b\[[0-9]*m`).ReplaceAllString(frame, "")
+		for _, r := range frame {
+			if r != '\n' && (unicode.IsControl(r) || unicode.Is(unicode.Cf, r)) {
+				t.Fatalf("frame carries %U:\n%q", r, frame)
+			}
+		}
+		if !strings.Contains(frame, "calm-otter") || !strings.Contains(frame, "Last error: broker said: ") {
+			t.Fatalf("the readable text was lost:\n%s", frame)
+		}
 	}
 }
 
