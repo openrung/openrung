@@ -17,8 +17,12 @@ import (
 
 // DefaultGeoIPEndpoint matches the provider the Android client and CLI already
 // use for their own public-IP geo (see connectcore/clienttelemetry). The looked-up
-// host is appended to the endpoint path.
+// host is appended to the endpoint path, or replaces geoIPHostPlaceholder when
+// the endpoint has one (for APIs that take the address as a query parameter,
+// e.g. "https://api.ip2location.io/?ip={ip}").
 const DefaultGeoIPEndpoint = "https://ipwho.is/"
+
+const geoIPHostPlaceholder = "{ip}"
 
 const (
 	geoIPLookupTimeout    = 4 * time.Second
@@ -56,6 +60,7 @@ type GeoIPResolver interface {
 // provider's rate limits.
 type HTTPGeoIPResolver struct {
 	endpoint string
+	token    string
 	client   *http.Client
 	now      func() time.Time
 
@@ -74,7 +79,7 @@ func NewHTTPGeoIPResolver(endpoint string) *HTTPGeoIPResolver {
 	if endpoint == "" {
 		endpoint = DefaultGeoIPEndpoint
 	}
-	if !strings.HasSuffix(endpoint, "/") {
+	if !strings.Contains(endpoint, geoIPHostPlaceholder) && !strings.HasSuffix(endpoint, "/") {
 		endpoint += "/"
 	}
 	return &HTTPGeoIPResolver{
@@ -83,6 +88,22 @@ func NewHTTPGeoIPResolver(endpoint string) *HTTPGeoIPResolver {
 		now:      time.Now,
 		cache:    make(map[string]geoCacheEntry),
 	}
+}
+
+// WithToken sends token as an "Authorization: Bearer" header on every lookup,
+// for endpoints that take an API key that way (IP2Location.io). An
+// empty token sends no header. The token never goes into the lookup URL, so it
+// stays out of URL-bearing errors and logs.
+func (r *HTTPGeoIPResolver) WithToken(token string) *HTTPGeoIPResolver {
+	r.token = strings.TrimSpace(token)
+	return r
+}
+
+func (r *HTTPGeoIPResolver) lookupURL(host string) string {
+	if strings.Contains(r.endpoint, geoIPHostPlaceholder) {
+		return strings.ReplaceAll(r.endpoint, geoIPHostPlaceholder, url.QueryEscape(host))
+	}
+	return r.endpoint + url.PathEscape(host)
 }
 
 func (r *HTTPGeoIPResolver) Lookup(ctx context.Context, host string) (RelayGeo, error) {
@@ -137,11 +158,14 @@ func (r *HTTPGeoIPResolver) store(host string, geo RelayGeo, err error) {
 }
 
 func (r *HTTPGeoIPResolver) fetch(ctx context.Context, host string) (RelayGeo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.endpoint+url.PathEscape(host), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.lookupURL(host), nil)
 	if err != nil {
 		return RelayGeo{}, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if r.token != "" {
+		req.Header.Set("Authorization", "Bearer "+r.token)
+	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
@@ -159,15 +183,17 @@ func (r *HTTPGeoIPResolver) fetch(ctx context.Context, host string) (RelayGeo, e
 	return decodeGeoLocation(body)
 }
 
-// geoIPLookupResponse covers both ipwho.is ("success"/"country_code"/
-// "latitude"/"connection") and ip-api.com ("status"/"countryCode"/"lat"/"as")
-// response shapes.
+// geoIPLookupResponse covers the ipwho.is ("success"/"country_code"/
+// "latitude"/"connection"), ip-api.com ("status"/"countryCode"/"lat"/"as") and
+// IP2Location.io ("city_name"/"country_name"/"asn"/"as") response shapes.
 type geoIPLookupResponse struct {
 	Success          *bool   `json:"success"`
 	Status           string  `json:"status"`
 	Message          string  `json:"message"`
 	City             string  `json:"city"`
+	CityName         string  `json:"city_name"`
 	Country          string  `json:"country"`
+	CountryName      string  `json:"country_name"`
 	CountryCode      string  `json:"country_code"`
 	CountryCodeCamel string  `json:"countryCode"`
 	Latitude         float64 `json:"latitude"`
@@ -175,9 +201,13 @@ type geoIPLookupResponse struct {
 	Lat              float64 `json:"lat"`
 	Lon              float64 `json:"lon"`
 	AS               string  `json:"as"`
-	ISP              string  `json:"isp"`
-	Org              string  `json:"org"`
-	Connection       struct {
+	// ASN is IP2Location.io's AS number, a string such as "15169". Other
+	// endpoints use the same key for an object or a number, so it is decoded
+	// leniently (see asNumber).
+	ASN        json.RawMessage `json:"asn"`
+	ISP        string          `json:"isp"`
+	Org        string          `json:"org"`
+	Connection struct {
 		ASN int64  `json:"asn"`
 		ISP string `json:"isp"`
 		Org string `json:"org"`
@@ -185,9 +215,12 @@ type geoIPLookupResponse struct {
 }
 
 // network names the announcing network as "AS<number> <name>". ip-api.com
-// reports that string whole; ipwho.is reports its parts.
+// reports that string whole; ipwho.is and IP2Location.io report its parts.
 func (p geoIPLookupResponse) network() string {
-	if as := strings.TrimSpace(p.AS); as != "" {
+	if as := knownValue(p.AS); as != "" {
+		if number := p.asNumber(); number != "" && !strings.HasPrefix(as, "AS") {
+			return "AS" + number + " " + as
+		}
 		return as
 	}
 	name := strings.TrimSpace(firstNonEmpty(p.Connection.ISP, p.Connection.Org, p.ISP, p.Org))
@@ -195,6 +228,26 @@ func (p geoIPLookupResponse) network() string {
 		return strings.TrimSpace(fmt.Sprintf("AS%d %s", p.Connection.ASN, name))
 	}
 	return name
+}
+
+// asNumber returns the top-level "asn" when it is a plain AS number, written
+// as a string or a JSON number, and "" otherwise.
+func (p geoIPLookupResponse) asNumber() string {
+	raw := strings.Trim(strings.TrimSpace(string(p.ASN)), `"`)
+	if raw == "" || strings.Trim(raw, "0123456789") != "" {
+		return ""
+	}
+	return raw
+}
+
+// knownValue trims s and drops the "-" that IP2Location.io returns for fields
+// it has no value for.
+func knownValue(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "-" {
+		return ""
+	}
+	return s
 }
 
 func decodeGeoLocation(body []byte) (RelayGeo, error) {
@@ -214,9 +267,9 @@ func decodeGeoLocation(body []byte) (RelayGeo, error) {
 
 	geo := RelayGeo{
 		GeoLocation: relay.GeoLocation{
-			City:        strings.TrimSpace(parsed.City),
-			Country:     strings.TrimSpace(parsed.Country),
-			CountryCode: strings.TrimSpace(firstNonEmpty(parsed.CountryCode, parsed.CountryCodeCamel)),
+			City:        knownValue(firstNonEmpty(parsed.City, parsed.CityName)),
+			Country:     knownValue(firstNonEmpty(parsed.Country, parsed.CountryName)),
+			CountryCode: knownValue(firstNonEmpty(parsed.CountryCode, parsed.CountryCodeCamel)),
 			Latitude:    parsed.Latitude,
 			Longitude:   parsed.Longitude,
 		},
