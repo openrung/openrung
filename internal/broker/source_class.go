@@ -101,29 +101,46 @@ type sourceData struct {
 
 type addrRange struct{ start, end netip.Addr }
 
-// NewSourceClassifier validates the configuration and loads the files once.
-// A load failure is logged, not returned: the broker still starts and
-// answers enrollment with 503 until a later reload succeeds.
-func NewSourceClassifier(cfg SourceClassifierConfig) (*SourceClassifier, error) {
+// Validate reports whether the configuration is one NewSourceClassifier
+// accepts. It reads no file.
+func (cfg SourceClassifierConfig) Validate() error {
+	_, _, err := cfg.normalized()
+	return err
+}
+
+// normalized applies the defaults and parses the exempt prefixes.
+func (cfg SourceClassifierConfig) normalized() (SourceClassifierConfig, []netip.Prefix, error) {
 	cfg.ASNDBPath = strings.TrimSpace(cfg.ASNDBPath)
 	cfg.DatacenterASNListPath = strings.TrimSpace(cfg.DatacenterASNListPath)
 	if cfg.ASNDBPath == "" || cfg.DatacenterASNListPath == "" {
-		return nil, errors.New("datacenter source classification needs both OPENRUNG_SOURCE_ASN_DB and OPENRUNG_DATACENTER_ASN_LIST")
+		return cfg, nil, errors.New("datacenter source classification needs both OPENRUNG_SOURCE_ASN_DB and OPENRUNG_DATACENTER_ASN_LIST")
 	}
 	if cfg.MaxAge < 0 {
-		return nil, errors.New("OPENRUNG_SOURCE_ASN_MAX_AGE must be a positive duration like 168h")
+		return cfg, nil, errors.New("OPENRUNG_SOURCE_ASN_MAX_AGE must be a positive duration like 168h")
 	}
 	if cfg.MaxAge == 0 {
 		cfg.MaxAge = DefaultSourceDataMaxAge
 	}
-	c := &SourceClassifier{cfg: cfg}
+	var exempt []netip.Prefix
 	for _, raw := range cfg.ExemptCIDRs {
 		prefix, err := netip.ParsePrefix(strings.TrimSpace(raw))
 		if err != nil {
-			return nil, fmt.Errorf("OPENRUNG_ENROLLMENT_EXEMPT_CIDRS: %w", err)
+			return cfg, nil, fmt.Errorf("OPENRUNG_ENROLLMENT_EXEMPT_CIDRS: %w", err)
 		}
-		c.exempt = append(c.exempt, prefix.Masked())
+		exempt = append(exempt, prefix.Masked())
 	}
+	return cfg, exempt, nil
+}
+
+// NewSourceClassifier validates the configuration and loads the files once.
+// A load failure is logged, not returned: the broker still starts and
+// answers enrollment with 503 until a later reload succeeds.
+func NewSourceClassifier(cfg SourceClassifierConfig) (*SourceClassifier, error) {
+	cfg, exempt, err := cfg.normalized()
+	if err != nil {
+		return nil, err
+	}
+	c := &SourceClassifier{cfg: cfg, exempt: exempt}
 	c.Reload()
 	return c, nil
 }

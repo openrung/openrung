@@ -590,6 +590,29 @@ docker inspect openrung-broker \
 \* The broker refuses to start unless either `OPENRUNG_VOLUNTEER_TOKEN` or
 `OPENRUNG_ALLOW_ANONYMOUS_REGISTRATION=true` is set.
 
+### Checking a configuration
+
+`-check-config` reads the configuration exactly as a start does, runs every
+check that can stop a start, and exits. It prints `config ok` and exits 0, or
+prints one line per problem on stderr, each naming its variable, and exits 1.
+It listens on no port, opens no store and no file, and needs no network, so it
+can run next to a live broker or against a candidate environment file before
+that file replaces the one in use:
+
+```sh
+docker run --rm --network none --env-file candidate.env \
+  ghcr.io/openrung/openrung-broker:<version> -check-config
+```
+
+Add `-allow-missing-secrets` to check a file that holds only some of the
+variables, for example the limits without the credentials. The required tokens,
+keys and database URLs may then be absent; one that is set is still validated,
+and so is every other variable.
+
+The check covers values, not the host: it does not test that the telemetry
+directory is writable, that the database answers, or that the source
+classification data files exist.
+
 ## Build the image directly
 
 ```sh

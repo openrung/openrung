@@ -33,6 +33,40 @@ type accessService struct {
 	now      func() time.Time
 }
 
+// ValidateAccessLeaseTTL reports whether ttl is an acceptable access lease
+// lifetime; zero means the default.
+func ValidateAccessLeaseTTL(ttl time.Duration) error {
+	_, err := resolveAccessLeaseTTL(ttl)
+	return err
+}
+
+// ValidateLeaseCap reports whether limit is an acceptable live-lease cap (per
+// user or per relay); zero means the default.
+func ValidateLeaseCap(limit int) error {
+	_, err := resolveLeaseCap(limit, 1)
+	return err
+}
+
+func resolveAccessLeaseTTL(ttl time.Duration) (time.Duration, error) {
+	if ttl == 0 {
+		ttl = defaultAccessLeaseTTL
+	}
+	if ttl < minAccessLeaseTTL || ttl > maxAccessLeaseTTL {
+		return 0, fmt.Errorf("access lease TTL must be within [%s, %s]", minAccessLeaseTTL, maxAccessLeaseTTL)
+	}
+	return ttl, nil
+}
+
+func resolveLeaseCap(limit, fallback int) (int, error) {
+	if limit == 0 {
+		limit = fallback
+	}
+	if limit < 1 {
+		return 0, errors.New("lease cap must be positive")
+	}
+	return limit, nil
+}
+
 // newAccessService returns nil when the store has no access support, in
 // which case no lease route is registered (an old-style relay-only store
 // answers 404 on them, like every other optional surface).
@@ -41,22 +75,17 @@ func newAccessService(store RelayStore, cfg Config) *accessService {
 	if !ok {
 		return nil
 	}
-	ttl := cfg.AccessLeaseTTL
-	if ttl == 0 {
-		ttl = defaultAccessLeaseTTL
+	ttl, err := resolveAccessLeaseTTL(cfg.AccessLeaseTTL)
+	if err != nil {
+		panic("broker: " + err.Error())
 	}
-	if ttl < minAccessLeaseTTL || ttl > maxAccessLeaseTTL {
-		panic(fmt.Sprintf("broker: access lease TTL must be within [%s, %s]", minAccessLeaseTTL, maxAccessLeaseTTL))
+	perUser, err := resolveLeaseCap(cfg.MaxLeasesPerUser, defaultMaxLeasesPerUser)
+	if err != nil {
+		panic("broker: " + err.Error())
 	}
-	perUser, perRelay := cfg.MaxLeasesPerUser, cfg.MaxLeasesPerRelay
-	if perUser == 0 {
-		perUser = defaultMaxLeasesPerUser
-	}
-	if perRelay == 0 {
-		perRelay = defaultMaxLeasesPerRelay
-	}
-	if perUser < 1 || perRelay < 1 {
-		panic("broker: lease caps must be positive")
+	perRelay, err := resolveLeaseCap(cfg.MaxLeasesPerRelay, defaultMaxLeasesPerRelay)
+	if err != nil {
+		panic("broker: " + err.Error())
 	}
 	return &accessService{
 		store:             access,

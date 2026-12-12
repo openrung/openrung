@@ -271,15 +271,30 @@ type accessTokenCodec struct {
 	ttl time.Duration
 }
 
-func newAccessTokenCodec(key []byte, ttl time.Duration) (accessTokenCodec, error) {
-	if len(key) != accessTokenKeyBytes {
-		return accessTokenCodec{}, fmt.Errorf("access token key must be %d bytes", accessTokenKeyBytes)
-	}
+// ValidateAccessTokenTTL reports whether ttl is an acceptable access token
+// lifetime; zero means the default.
+func ValidateAccessTokenTTL(ttl time.Duration) error {
+	_, err := resolveAccessTokenTTL(ttl)
+	return err
+}
+
+func resolveAccessTokenTTL(ttl time.Duration) (time.Duration, error) {
 	if ttl == 0 {
 		ttl = defaultAccessTokenTTL
 	}
 	if ttl < minAccessTokenTTL || ttl > maxAccessTokenTTL {
-		return accessTokenCodec{}, fmt.Errorf("access token TTL must be within [%s, %s]", minAccessTokenTTL, maxAccessTokenTTL)
+		return 0, fmt.Errorf("access token TTL must be within [%s, %s]", minAccessTokenTTL, maxAccessTokenTTL)
+	}
+	return ttl, nil
+}
+
+func newAccessTokenCodec(key []byte, ttl time.Duration) (accessTokenCodec, error) {
+	if len(key) != accessTokenKeyBytes {
+		return accessTokenCodec{}, fmt.Errorf("access token key must be %d bytes", accessTokenKeyBytes)
+	}
+	ttl, err := resolveAccessTokenTTL(ttl)
+	if err != nil {
+		return accessTokenCodec{}, err
 	}
 	return accessTokenCodec{key: append([]byte(nil), key...), ttl: ttl}, nil
 }
