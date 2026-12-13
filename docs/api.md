@@ -1767,9 +1767,10 @@ request:
   (at most five seconds each). Any other `503` is retried once after a short
   wait. Neither moves to another front.
 - **No retry.** `403` (disabled, or enrollment refused), `404` (no such
-  endpoint) and `429` end the exchange where they were received. So does a
-  `401` on the access request that follows a new authentication (a first `401`
-  is answered by authenticating again, once); the refused token is not kept.
+  endpoint) and `429` end the exchange where they were received. A `401` on
+  the access request drops the refused token at once, so it is never presented
+  again, and is answered by authenticating again, once per relay fetch; a
+  second `401` ends the exchange.
 - **One budget.** The requests and waits above fit in 30 seconds per relay
   fetch, and one try on one front in 12 seconds. When the budget is spent the
   connect goes on without per-user access. Reading the installation key and

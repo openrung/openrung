@@ -172,14 +172,32 @@ func accessFailoverFronts(first accessFront) []accessFront {
 }
 
 // accessExchange is the access path of one relay fetch: what is left of its
-// time budget, the fronts it asked, its first failure (for telemetry) and
-// whether a front gave an answer no other front would change.
+// time budget, the fronts it asked and its first failure (for telemetry).
+// Two facts belong to the broker being asked (scope, an accessTokenScopeFor
+// value) and start afresh when discovery moves the fetch to another broker:
+// whether a front gave an answer no other front of that broker would change,
+// and whether the one re-authentication after a refused token was used.
 type accessExchange struct {
-	remaining time.Duration
-	fronts    []accessFront
-	stage     string
-	kind      string
-	settled   bool
+	remaining       time.Duration
+	fronts          []accessFront
+	stage           string
+	kind            string
+	scope           string
+	settled         bool
+	reauthenticated bool
+}
+
+// enter starts (or continues) the exchange with the broker behind front.
+func (x *accessExchange) enter(front accessFront) {
+	if scope := accessTokenScopeFor(front.url); x.scope != scope {
+		x.scope, x.settled, x.reauthenticated = scope, false, false
+	}
+}
+
+// settledFor reports whether the broker behind front has already given this
+// fetch an answer that asking it again would not change.
+func (x *accessExchange) settledFor(front accessFront) bool {
+	return x.settled && x.scope == accessTokenScopeFor(front.url)
 }
 
 func (x *accessExchange) asked(front accessFront) bool {
@@ -292,6 +310,7 @@ func (s *Engine) fetchAccess(ctx context.Context, conn *connection, first access
 	}
 
 	exchange := &conn.exchange
+	exchange.enter(first)
 	askedBefore := slices.Clone(exchange.fronts)
 	var (
 		resp     brokerapi.AccessResponse
@@ -316,7 +335,7 @@ func (s *Engine) fetchAccess(ctx context.Context, conn *connection, first access
 		tryCtx, cancel := context.WithTimeout(ctx, exchange.remaining)
 		started := time.Now()
 		exchange.ask(candidate)
-		resp, received, err = s.requestAccess(tryCtx, candidate.url, candidate.azureSNI, request, s.accessTryLimit(), exchange.noteFailure)
+		resp, received, err = s.requestAccess(tryCtx, candidate.url, candidate.azureSNI, request, s.accessTryLimit(), exchange)
 		cancel()
 		exchange.remaining -= time.Since(started)
 		front, tried = candidate, true
@@ -421,8 +440,8 @@ func accessHTTPStatus(err error) (status int, retryAfter time.Duration, ok bool)
 // It could not after an answer the broker itself gave about this
 // installation or its own state (disabled, enrollment refused, no such
 // endpoint, rate limited, 503, or a 401 on the access request, which
-// requestAccess only returns after the broker also refused a newly issued
-// token), nor after a failure on this device (the installation key).
+// requestAccess only returns after the broker refused a token issued during
+// this exchange), nor after a failure on this device (the installation key).
 func accessFailsOver(err error) bool {
 	stage := accessFailureStage(err)
 	switch {
@@ -562,30 +581,35 @@ func (s *Engine) reportClockSkew() {
 const clockSkewReason = "this device's date or time looks wrong; check that the date, time and time zone are set correctly, then try again"
 
 // requestAccess runs the access exchange on one front: it authenticates
-// when no valid token is cached, re-authenticates once on 401 (a second 401
-// is returned, and the refused token forgotten), waits out a
-// bounded number of 503 "issued but not installed yet" answers (the leases
-// persist, so the retry returns the same credentials), and retries any other
-// 503 once after a short wait. tryTimeout bounds each try (0 leaves
-// brokerapi's request timeouts alone), and failed (when not nil) is told
-// every failed try, including those a retry here then recovers from.
+// when no valid token is cached, waits out a bounded number of 503 "issued
+// but not installed yet" answers (the leases persist, so the retry returns
+// the same credentials), and retries any other 503 once after a short wait.
+// A token the broker refuses (401 on the access request) is forgotten at
+// once, so it is never presented again, and answered by authenticating
+// again, once; a second refusal is returned. tryTimeout bounds each try (0
+// leaves brokerapi's request timeouts alone). exchange is the fetch this
+// call is part of, or nil for a call on its own (a renewal): it is told
+// every failed try, including those a retry here then recovers from, and it
+// carries the one re-authentication across the fronts of the fetch.
 // received is the local time the answer arrived, the anchor for its lease
 // expiry. When ctx ends during a wait the 503 that caused the wait is
 // returned; callers that can be cancelled check their own context first.
-func (s *Engine) requestAccess(ctx context.Context, front string, azureSNI bool, request brokerapi.AccessRequest, tryTimeout time.Duration, failed func(error)) (brokerapi.AccessResponse, time.Time, error) {
+func (s *Engine) requestAccess(ctx context.Context, front string, azureSNI bool, request brokerapi.AccessRequest, tryTimeout time.Duration, exchange *accessExchange) (brokerapi.AccessResponse, time.Time, error) {
 	ctx = brokerapi.WithAzureSNI(ctx, azureSNI)
 	client := s.accessClient()
-	stale := ""
+	if exchange == nil {
+		exchange = &accessExchange{}
+	}
 	unapplied := 0
 	brokerRetried := false
 	for {
-		resp, token, err := s.tryAccess(ctx, client, front, request, stale, tryTimeout)
+		resp, token, err := s.tryAccess(ctx, client, front, request, tryTimeout)
 		if err == nil {
 			s.diagnostics.learnRelays(resp.Relays)
 			return resp, s.leaseNow(), nil
 		}
-		if failed != nil && ctx.Err() == nil {
-			failed(err)
+		if ctx.Err() == nil {
+			exchange.noteFailure(err)
 		}
 		status, retryAfter, ok := accessHTTPStatus(err)
 		if !ok {
@@ -595,13 +619,13 @@ func (s *Engine) requestAccess(ctx context.Context, front string, azureSNI bool,
 		var wait time.Duration
 		switch {
 		case status == http.StatusUnauthorized && onAccess:
-			if stale != "" {
-				// The broker refused a token it had just issued. It is not
-				// kept, and no other front is asked (accessFailsOver).
-				s.forgetAccessToken(token)
+			s.forgetAccessToken(token)
+			if exchange.reauthenticated {
+				// The broker refused a token issued during this exchange:
+				// no other front is asked (accessFailsOver).
 				return brokerapi.AccessResponse{}, time.Time{}, err
 			}
-			stale = token
+			exchange.reauthenticated = true
 			continue
 		case status == http.StatusForbidden && onAccess:
 			return brokerapi.AccessResponse{}, time.Time{}, accessStep(accessStageAccess, ErrAccessDisabled)
@@ -634,15 +658,15 @@ func (s *Engine) requestAccess(ctx context.Context, front string, azureSNI bool,
 
 // tryAccess is one try on one front: a token (cached, or a new
 // authentication) and one access request, inside tryTimeout. It returns the
-// token it presented so a 401 can name it as stale. Its errors carry the step
-// they came from.
-func (s *Engine) tryAccess(ctx context.Context, client *brokerapi.Client, front string, request brokerapi.AccessRequest, stale string, tryTimeout time.Duration) (brokerapi.AccessResponse, string, error) {
+// token it presented so a refused one can be forgotten. Its errors carry the
+// step they came from.
+func (s *Engine) tryAccess(ctx context.Context, client *brokerapi.Client, front string, request brokerapi.AccessRequest, tryTimeout time.Duration) (brokerapi.AccessResponse, string, error) {
 	if tryTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, tryTimeout)
 		defer cancel()
 	}
-	token, err := s.userAccessToken(ctx, client, front, stale)
+	token, err := s.userAccessToken(ctx, client, front)
 	if err != nil {
 		return brokerapi.AccessResponse{}, "", err
 	}
@@ -655,7 +679,8 @@ func (s *Engine) tryAccess(ctx context.Context, client *brokerapi.Client, front 
 }
 
 // forgetAccessToken drops the cached token when it is the one given, so a
-// token the broker refused is not presented again.
+// token the broker refused is not presented again: not after a failed
+// re-authentication, not on another front and not by the next fetch.
 func (s *Engine) forgetAccessToken(token string) {
 	s.accessMu.Lock()
 	defer s.accessMu.Unlock()
@@ -681,15 +706,15 @@ func accessTokenScopeFor(front string) string {
 
 // userAccessToken returns the cached access token when it was issued by the
 // broker behind front, or authenticates the installation key for a new one
-// when none is cached for that broker, it is about to expire, or the cached
-// one equals stale (the broker just refused it). Its errors carry the step
-// they came from.
-func (s *Engine) userAccessToken(ctx context.Context, client *brokerapi.Client, front, stale string) (string, error) {
+// when none is cached for that broker or it is about to expire (a token the
+// broker refused is no longer cached, see forgetAccessToken). Its errors
+// carry the step they came from.
+func (s *Engine) userAccessToken(ctx context.Context, client *brokerapi.Client, front string) (string, error) {
 	scope := accessTokenScopeFor(front)
 	s.accessMu.Lock()
 	token, expiry, tokenScope := s.accessToken, s.accessTokenExpiry, s.accessTokenScope
 	s.accessMu.Unlock()
-	if token != "" && tokenScope == scope && token != stale && s.leaseNow().Add(accessTokenRefreshMargin).Before(expiry) {
+	if token != "" && tokenScope == scope && s.leaseNow().Add(accessTokenRefreshMargin).Before(expiry) {
 		return token, nil
 	}
 

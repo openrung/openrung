@@ -1219,10 +1219,11 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 	// recovery fetches. In-flight uploads retain their captured endpoint.
 	_ = conn.mgr.SetBrokerFront(fetch.BrokerURL, fetch.AzureSNI)
 	// After a recovery's pinned exchange failed, the winner is asked only if
-	// that could change anything: no front has settled the answer, and the
-	// winner (or its broker's other fronts) has not been asked yet.
+	// that could change anything: its broker has not settled the answer (a
+	// different broker than the pinned one always gets its own exchange), and
+	// the winner has not been asked yet.
 	winner := accessFront{url: fetch.BrokerURL, azureSNI: fetch.AzureSNI}
-	if wantAccess && !conn.accessUnsupported && !conn.exchange.settled && !conn.exchange.asked(winner) {
+	if wantAccess && !conn.accessUnsupported && !conn.exchange.settledFor(winner) && !conn.exchange.asked(winner) {
 		access, ok, err := s.fetchAccess(ctx, conn, winner, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err
