@@ -582,7 +582,8 @@ docker inspect openrung-broker \
 | `OPENRUNG_RELAY_USAGE_PAGE_URL`      | no       | —                                   | Public `https` base URL of the [relay usage page](../../docs/api.md#relay-usage-page); set it to hand relays their private link and serve `/relay/…` |
 | `OPENRUNG_RELAY_STORE`               | no       | `memory`                            | Relay state backend: `memory` or `postgres`                    |
 | `OPENRUNG_RELAY_DATABASE_URL`        | if pg    | —                                   | PostgreSQL URL when `OPENRUNG_RELAY_STORE=postgres`            |
-| `OPENRUNG_GEOIP_ENDPOINT`            | no       | ipwho.is                            | IP-geolocation endpoint for relay city/country and network; `off` disables |
+| `OPENRUNG_GEOIP_ENDPOINT`            | no       | ipwho.is                            | IP-geolocation endpoint for relay city/country and network; the IP is appended, or replaces `{ip}` (e.g. `https://api.ip2location.io/?ip={ip}`); `off` disables |
+| `OPENRUNG_GEOIP_TOKEN`               | no       | none                                | API key for the geolocation endpoint, sent as `Authorization: Bearer` (IP2Location.io) |
 | `OPENRUNG_TELEMETRY_STORE`           | no       | `jsonl`                             | Telemetry backend: `jsonl` or `postgres`                       |
 | `OPENRUNG_TELEMETRY_DATABASE_URL`    | no       | relay database URL                  | PostgreSQL URL when `OPENRUNG_TELEMETRY_STORE=postgres`        |
 | `OPENRUNG_TELEMETRY_FILE`            | no       | `/var/lib/openrung/telemetry.jsonl` | Telemetry JSONL path in `jsonl` mode (its dir must be writable) |

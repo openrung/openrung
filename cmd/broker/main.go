@@ -43,7 +43,7 @@ func run() error {
 	statusInterval := flag.Duration("status-interval", time.Minute, "interval for broker network status logs; 0 disables")
 	relayStore := flag.String("relay-store", envDefault("OPENRUNG_RELAY_STORE", "memory"), "relay state backend: memory or postgres")
 	relayDatabaseURL := flag.String("relay-database-url", os.Getenv("OPENRUNG_RELAY_DATABASE_URL"), "PostgreSQL database URL for relay state")
-	geoIPEndpoint := flag.String("geoip-endpoint", envDefault("OPENRUNG_GEOIP_ENDPOINT", broker.DefaultGeoIPEndpoint), "IP geolocation HTTP endpoint for relay city/country lookups (relay host is appended); 'off' disables")
+	geoIPEndpoint := flag.String("geoip-endpoint", envDefault("OPENRUNG_GEOIP_ENDPOINT", broker.DefaultGeoIPEndpoint), "IP geolocation HTTP endpoint for relay city/country lookups (relay host is appended, or replaces {ip}); 'off' disables")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(versionInfo())
@@ -148,7 +148,9 @@ func run() error {
 	}); err != nil {
 		return err
 	}
-	geoResolver := newGeoIPResolver(*geoIPEndpoint)
+	// Optional API key for the geolocation endpoint, sent as a bearer token.
+	// Read from the environment only, like the broker's other secrets.
+	geoResolver := newGeoIPResolver(*geoIPEndpoint, os.Getenv("OPENRUNG_GEOIP_TOKEN"))
 	// Inbound reachability probe of direct relays' advertised endpoints: on
 	// by default; empty durations apply broker.Config's built-in defaults.
 	relayProbeTimeout, err := parseOptionalDuration("OPENRUNG_RELAY_PROBE_TIMEOUT")
@@ -334,12 +336,12 @@ func newRelayStore(storeMode, databaseURL string) (broker.RelayStore, error) {
 
 // newGeoIPResolver returns nil (geo lookups disabled) for "off"-style values
 // so operators can opt out without leaving the flag empty.
-func newGeoIPResolver(endpoint string) broker.GeoIPResolver {
+func newGeoIPResolver(endpoint, token string) broker.GeoIPResolver {
 	switch strings.ToLower(strings.TrimSpace(endpoint)) {
 	case "", "off", "disabled", "none":
 		return nil
 	default:
-		return broker.NewHTTPGeoIPResolver(endpoint)
+		return broker.NewHTTPGeoIPResolver(endpoint).WithToken(token)
 	}
 }
 
