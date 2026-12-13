@@ -115,7 +115,7 @@ puts a user or a relay in.
 | Network refuses a host that was not declared: it is never relayed | `TestSDKUndeclaredHostRefused` |
 | Another process uses the SDK's proxy without its credentials | `TestSDKProxyRequiresCredentials` |
 | Network refuses a declared backend and every relay's address, but not a relay's front: WSS fallback | `TestSDKWSSFallbackThroughFront` |
-| Relay dies mid-session *(slow)* | `TestSDKRelayDiesMidSession` |
+| Relay dies mid-session, noticed from the failing connections | `TestSDKRelayDiesMidSession` |
 | Moves to an access network that does not refuse the backend: direct again | `TestSDKUserChangesNetwork` |
 | Mode `always`: declared hosts are relayed, others never | `TestSDKModeAlways` |
 | Plain HTTP to port 80 of a declared backend: always direct, never relayed, and its failure opens no relay session | `TestSDKPlainHTTPPortIsNeverRelayed` |

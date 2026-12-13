@@ -218,7 +218,7 @@ func TestMobileBlockedProbesCannotHoldHealthOrRecoveryForever(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				s.healthLoopWithProbe(ctx, 0, nil, failed, nil,
+				s.healthLoopWithProbe(ctx, 0, nil, failed, nil, nil,
 					func(context.Context, int) error { return errors.New("remote path lost") }, nil)
 			}()
 			select {
@@ -438,7 +438,7 @@ func TestMobileResumeRenewsBothOutageBudgets(t *testing.T) {
 			go func() {
 				if health {
 					failed := make(chan error, 1)
-					s.healthLoopWithProbe(ctx, 0, nil, failed, nil, func(context.Context, int) error { return errors.New("tunnel still dead") }, nil)
+					s.healthLoopWithProbe(ctx, 0, nil, failed, nil, nil, func(context.Context, int) error { return errors.New("tunnel still dead") }, nil)
 					select {
 					case <-failed:
 						done <- true

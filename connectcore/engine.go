@@ -167,6 +167,10 @@ type connection struct {
 	// the platform network tracker crosses an epoch boundary; capacity one,
 	// coalesced — the epoch counter carries what the wake cannot.
 	netNotify chan struct{}
+	// suspect carries the host's report that connections through the
+	// promoted run are failing (see SuspectTunnel) to that run's health
+	// loop; capacity one, coalesced.
+	suspect chan struct{}
 	// discoveryPrimary is the configured primary, retained even if a fallback
 	// wins. Written in connectFlow and read in reladder; touched only by the
 	// runConnect goroutine, not protected by mu.
@@ -622,6 +626,7 @@ type Engine struct {
 	checkNetworkAlive    func(ctx context.Context, fronts []string) bool
 	lookupGeo            func(ctx context.Context, httpClient *http.Client) map[string]string
 	healthTick           time.Duration      // 0 means HealthProbeInterval
+	suspectTick          time.Duration      // 0 means SuspectProbeInterval
 	heartbeatTick        time.Duration      // 0 means the randomized heartbeat cadence
 	wssTicketBudget      time.Duration      // 0 means wssTicketTotalDeadline
 	punchBreakerConfig   punchBreakerConfig // zero means the mobile constants
@@ -844,7 +849,7 @@ func (s *Engine) ConnectTarget(brokerURL string, target RelayTarget) error {
 	s.teardownExisting()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	conn := &connection{cancel: cancel, done: make(chan struct{}), netNotify: make(chan struct{}, 1)}
+	conn := &connection{cancel: cancel, done: make(chan struct{}), netNotify: make(chan struct{}, 1), suspect: make(chan struct{}, 1)}
 	conn.punchBreaker.config = s.punchBreakerConfig
 	s.mu.Lock()
 	s.conn = conn
@@ -1718,6 +1723,13 @@ func (s *Engine) promote(ctx context.Context, conn *connection, res *candidateRe
 	// pending and retires or health-checks the fresh session — its sockets
 	// may be bound to the network that just died.
 	conn.handledNetEpoch = res.netEpoch
+	// A suspicion is about the run that was promoted when the host raised
+	// it. One the last run's health loop never took says nothing about this
+	// run.
+	select {
+	case <-conn.suspect:
+	default:
+	}
 	s.markConnectedLocked(label, recent)
 	s.mu.Unlock()
 

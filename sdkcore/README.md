@@ -184,6 +184,26 @@ A dial through the tunnel returns before the relay has been contacted (see
 long a connection waits for the engine to have a relay, and how long it waits
 for the first byte through one.
 
+The engine learns that a relay has stopped answering from its periodic health
+check: three failed sweeps, 30 seconds apart. Until then the proxy would keep
+handing connections to that relay, so the proxy reports what its connections
+see. A connection through the relay counts against it when it fails before a
+byte comes back: the relay reports an error or resets it, or nothing arrives
+within the first-byte deadline. A connection that the application gave up on
+does not count, and neither does one the destination ended in an orderly way.
+A byte back on any connection through the relay clears the count.
+
+Two such failures to different destinations, or three in all, make the proxy
+call `Engine.SuspectTunnel`. One destination that is down looks the same from
+the proxy as a relay that is, which is why one destination needs more. The
+report is not a verdict. The engine runs a health sweep at once and, while
+sweeps fail, the next ones at least 2 seconds apart; three failures with the local
+network alive move it to another relay, as on the regular interval. A sweep
+that passes ends the matter, and a local network that looks down leaves the
+relay in place. The proxy reports at most once in 30 seconds for one relay, so
+a burst of failing connections is one report. A change of relay or of network
+starts the count again.
+
 ## Packages
 
 - `sdkcore` — the SDK surface, the proxy, the routing policy and the relay

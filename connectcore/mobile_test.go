@@ -509,7 +509,7 @@ func TestMobileIdentityTelemetryOwnershipAndRestart(t *testing.T) {
 			}
 			continue
 		}
-		if e.Attributes["engine"] != "connectcore" || e.Attributes["engine_version"] != "0.19.0" || e.Attributes["platform"] != "android" || e.Attributes["app_version"] != "0.3.9" || e.Attributes["device_model"] != "test" {
+		if e.Attributes["engine"] != "connectcore" || e.Attributes["engine_version"] != "0.20.0" || e.Attributes["platform"] != "android" || e.Attributes["app_version"] != "0.3.9" || e.Attributes["device_model"] != "test" {
 			t.Fatalf("release metadata %+v", e.Attributes)
 		}
 		if e.Event == "connection_ended" {
@@ -1079,7 +1079,7 @@ func TestMobileHealthClassificationMatchesShippingThreshold(t *testing.T) {
 				return TunnelPathEvidence{}, tc.err
 			}
 			failures := make(chan error, 1)
-			s.healthLoopWithProbe(ctx, 0, nil, failures, nil, func(ctx context.Context, _ int) error {
+			s.healthLoopWithProbe(ctx, 0, nil, failures, nil, nil, func(ctx context.Context, _ int) error {
 				_, err := s.verifyMobilePath(ctx, &candidateResult{mobileRun: run}, VerificationHealth)
 				return err
 			}, nil)
