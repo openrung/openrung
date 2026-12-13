@@ -13,7 +13,7 @@ import (
 // contract/vectors/access_outcome.json this suite expects; the file's version
 // moves with every edit, and this constant with it (contract.LoadVersioned
 // enforces the pin, like every other vector suite).
-const accessOutcomeVectorsVersion = 2
+const accessOutcomeVectorsVersion = 3
 
 type accessOutcomeVectors struct {
 	Suites     []string `json:"suites"`
@@ -40,8 +40,11 @@ func TestAccessOutcomeVectors(t *testing.T) {
 		tokens []string
 		events []string
 	}{
-		"access_outcome": {accessOutcomes, []string{"connection_succeeded", "connection_failed"}},
-		"relay_source":   {relaySources, []string{"connection_succeeded"}},
+		"access_outcome":       {accessOutcomes, []string{"connection_succeeded", "connection_failed"}},
+		"relay_source":         {relaySources, []string{"connection_succeeded"}},
+		"access_fronts_tried":  {accessFrontsTriedTokens, []string{"connection_succeeded", "connection_failed"}},
+		"access_failure_stage": {accessFailureStages, []string{"connection_succeeded", "connection_failed"}},
+		"access_failure_kind":  {accessFailureKinds, []string{"connection_succeeded", "connection_failed"}},
 	} {
 		attr, ok := vectors.Attributes[name]
 		if !ok {
@@ -64,7 +67,7 @@ func TestAccessOutcomeVectors(t *testing.T) {
 			}
 		}
 	}
-	if len(vectors.Attributes) != 2 {
-		t.Errorf("vectors describe %d attributes, the engine emits 2", len(vectors.Attributes))
+	if len(vectors.Attributes) != 5 {
+		t.Errorf("vectors describe %d attributes, the engine emits 5", len(vectors.Attributes))
 	}
 }

@@ -10,7 +10,7 @@ of all of them:
 | `relay_decode.json` | Decoding a signed relay directory, and the usability filter over it | go, kotlin, swift, ts | `brokerapi`'s wire validation and exported relay schema, `connectcore/client`'s selector, `src/model/relay.ts` |
 | `broker_fronts.json` | The advertised broker fronts and the order discovery races them in | go, kotlin, swift, ts | `brokerapi.DefaultBrokerURLs`, `BrokerCandidates`, `EndpointUnboundBrokerFront`, and each client's hardcoded front list |
 | `event_sequence.json` | The engine state machine's observable behavior: scripted connect scenarios and the ordered status/notice/telemetry streams they must produce | go, kotlin, swift | `connectcore`'s connect ladder, supervisor, and lifecycle, via `connectcore/sequence_vectors_test.go` |
-| `access_outcome.json` | The closed `access_outcome` and `relay_source` token sets the engine stamps on its terminal connect events (per-user access, ADR-006) | go | `connectcore/access_outcome.go`, via `connectcore/access_outcome_vectors_test.go` |
+| `access_outcome.json` | The closed token sets of the attributes the engine stamps on its terminal connect events about per-user access (ADR-006): `access_outcome`, `relay_source`, `access_fronts_tried`, `access_failure_stage` and `access_failure_kind` | go | `connectcore/access_outcome.go`, via `connectcore/access_outcome_vectors_test.go` |
 
 Each file carries its own doc header naming its consumers and describing the
 shape of its rows. Read that header before editing one.
