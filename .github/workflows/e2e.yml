@@ -11,6 +11,8 @@ name: e2e
 # including new ones, runs exactly once. Keep its skip list in step with the
 # other shards' run lists, and keep the shards about even in both the full and
 # the short set.
+# The patterns go through make, which would eat a `$`, so they have no end
+# anchor: keep each name from being the start of another scenario's.
 #
 # A pull request that touches what the lab runs gets the same shards with
 # -test.short, which skips the scenarios that wait minutes, and a new commit
@@ -57,16 +59,16 @@ jobs:
         include:
           - shard: outages
             args: >-
-              -test.run '^(TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestConnectOverDegradedUserLink|TestVolunteerRouterChangesMappings)$'
+              -test.run '^(TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestConnectOverDegradedUserLink|TestVolunteerRouterChangesMappings)'
           - shard: failover
             args: >-
-              -test.run '^(TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestPunchFailsBehindSymmetricNAT)$'
+              -test.run '^(TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestPunchFailsBehindSymmetricNAT)'
           - shard: sdk
             args: >-
               -test.run '^TestSDK'
           - shard: rest
             args: >-
-              -test.skip '^(TestSDK.*|TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestConnectOverDegradedUserLink|TestVolunteerRouterChangesMappings|TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestPunchFailsBehindSymmetricNAT)$'
+              -test.skip '^(TestSDK|TestUserLinkOutageIsNotARelayFailure|TestVolunteerLinkOutage|TestRelayLosesBroker|TestRelayCrashAndRestart|TestConnectOverDegradedUserLink|TestVolunteerRouterChangesMappings|TestRelayDiesMidSession|TestWSSFallbackThroughFront|TestWSSUnusedWhenDirectWorks|TestPunchDirectPathThroughCarrierGradeNAT|TestPunchFailsBehindSymmetricNAT)'
     steps:
       - uses: actions/checkout@v4
 
