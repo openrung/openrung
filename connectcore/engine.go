@@ -1337,6 +1337,15 @@ func (s *Engine) attemptCandidate(ctx context.Context, conn *connection, cand br
 			return nil, ctx.Err()
 		}
 		if _, local := localCandidateErrorStage(err); local {
+			if s.wssDialControl() != nil && isSocketProtectionFailure(err) {
+				// Desktop has no protector, so the refusal is the TUN's
+				// interface pin (wsspin.go): a limit of this system that every
+				// front would meet, not a fault of the front. Keep the direct
+				// failure and let the ladder go on, as where pinning is not
+				// supported; only a refused protector stops it.
+				s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but the front connection could not be bound to its network interface: %v", cand.ID, err))
+				return nil, markRelayFailureRecorded(directErr)
+			}
 			return nil, err
 		}
 		lastErr = err

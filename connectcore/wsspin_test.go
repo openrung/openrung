@@ -7,6 +7,8 @@ import (
 	"net"
 	"syscall"
 	"testing"
+
+	"github.com/openrung/openrung/wsscore"
 )
 
 // The pin finds the interface that routes to the address, binds the socket to
@@ -31,9 +33,13 @@ func TestWSSInterfacePinBindsTheSocketBeforeConnect(t *testing.T) {
 		}
 	}()
 
-	want, ipv6, err := routeInterface("tcp4", listener.Addr().String())
+	source, ipv6, err := routeSource("tcp4", listener.Addr().String())
 	if err != nil {
-		t.Fatalf("routeInterface: %v", err)
+		t.Fatalf("routeSource: %v", err)
+	}
+	want, err := interfaceHolding(source)
+	if err != nil {
+		t.Fatalf("interfaceHolding: %v", err)
 	}
 	if ipv6 || want.Flags&net.FlagLoopback == 0 {
 		t.Fatalf("route to %s = %+v (ipv6 %v), want the IPv4 loopback interface", listener.Addr(), want, ipv6)
@@ -64,7 +70,28 @@ func TestWSSInterfacePinBindsTheSocketBeforeConnect(t *testing.T) {
 }
 
 func TestWSSInterfacePinRefusesAHostName(t *testing.T) {
-	if _, _, err := routeInterface("tcp", "edge.example:443"); err == nil {
-		t.Fatal("routeInterface accepted a host name; the dial control only ever sees resolved addresses")
+	if _, _, err := routeSource("tcp", "edge.example:443"); err == nil {
+		t.Fatal("routeSource accepted a host name; the dial control only ever sees resolved addresses")
 	}
 }
+
+// A socket the system refuses to bind is this system's limit, reported as a
+// protection refusal so it is never counted against the front. Finding no
+// route stays the dial's own failure.
+func TestWSSInterfacePinRefusalIsAProtectionFailure(t *testing.T) {
+	err := pinToRouteInterface("tcp4", "127.0.0.1:443", invalidRawConn{})
+	if !errors.Is(err, wsscore.ErrSocketProtectionFailed) {
+		t.Fatalf("a refused binding returned %v, want ErrSocketProtectionFailed", err)
+	}
+	err = pinToRouteInterface("tcp4", "edge.example:443", invalidRawConn{})
+	if err == nil || errors.Is(err, wsscore.ErrSocketProtectionFailed) {
+		t.Fatalf("a failed route lookup returned %v, want a dial failure", err)
+	}
+}
+
+// invalidRawConn hands the control a descriptor no system accepts.
+type invalidRawConn struct{}
+
+func (invalidRawConn) Control(fn func(uintptr)) error { fn(^uintptr(0)); return nil }
+func (invalidRawConn) Read(func(uintptr) bool) error  { return syscall.EINVAL }
+func (invalidRawConn) Write(func(uintptr) bool) error { return syscall.EINVAL }

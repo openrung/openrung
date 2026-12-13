@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/openrung/openrung/brokerapi"
+	"github.com/openrung/openrung/wsscore"
+
 	"github.com/openrung/openrung/connectcore/client"
 	"github.com/openrung/openrung/connectcore/discovery"
 )
@@ -246,6 +249,78 @@ func TestTUNModeFallsBackToWSS(t *testing.T) {
 	}
 	waitIdle(t, s)
 	waitWSSSignal(t, bridge.exited, "WSS exit")
+}
+
+// A system that refuses to pin the front connection is not the front's fault,
+// and only the WSS path needs the pin: the TUN keeps the direct failure, burns
+// no ticket on the relay's other fronts, records no front damage, and goes on
+// to the next relay.
+func TestTUNModePinRefusalKeepsTheLadderGoing(t *testing.T) {
+	if !wssPinSupported {
+		t.Skip("this system cannot pin the front connection; TestTUNModeSkipsWSSFallback covers it")
+	}
+	sink := newTelemetrySink(t)
+	frontA := testWSSFront("front-a", testWSSFrontAURL)
+	frontB := testWSSFront("front-b", testWSSFrontBURL)
+	fronted := relayWithWSS("a", "JP", "Tokyo", "Japan", "127.0.0.10", frontA, frontB)
+	plain := relayAt("b", "JP", "Tokyo", "Japan", "127.0.0.11")
+	s, logs := newLadderService(t, func() []brokerapi.RelayDescriptor { return []brokerapi.RelayDescriptor{fronted, plain} })
+	s.Elevation = permitElevation{}
+	s.FakeIPCachePath = filepath.Join(t.TempDir(), "fakeip.db")
+	if err := s.SetMode(ModeTUN); err != nil {
+		t.Fatal(err)
+	}
+	// The fronted relay ranks first and fails only when it is attempted.
+	var frontedDials atomic.Int32
+	s.dialRelay = func(_ context.Context, host string, _ int) (int64, error) {
+		if host != fronted.PublicHost {
+			return 50, nil
+		}
+		if frontedDials.Add(1) == 1 {
+			return 1, nil
+		}
+		return 0, errors.New("connection refused")
+	}
+	var tickets atomic.Int32
+	s.requestWSSTicket = func(_ context.Context, _ string, request brokerapi.WSSTicketRequest, _, _ string) (brokerapi.WSSTicketResponse, error) {
+		tickets.Add(1)
+		if request.FrontID == frontA.ID {
+			return successfulWSSTicket(frontA, "single-use"), nil
+		}
+		return successfulWSSTicket(frontB, "single-use"), nil
+	}
+	s.dialWSS = func(context.Context, string, string) (wssBridge, error) {
+		return nil, fmt.Errorf("connect WSS front: %w", wsscore.ErrSocketProtectionFailed)
+	}
+	s.TunnelRuntime = runFuncRuntime(func(ctx context.Context, _ []byte) error {
+		<-ctx.Done()
+		return nil
+	})
+
+	if err := s.Connect(sink.srv.URL, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, s, StatusConnected)
+	if info, ok := s.ActiveConnectionInfo(); !ok || info.Relay.ID != plain.ID || info.Transport != brokerapi.TransportDirect {
+		t.Fatalf("connected via %+v (ok %v), want relay %s directly", info, ok, plain.ID)
+	}
+	if tickets.Load() != 1 {
+		t.Fatalf("tickets = %d; the relay's other front was tried after the system refused the pin", tickets.Load())
+	}
+	if !strings.Contains(logs.logLines(), "could not be bound to its network interface") {
+		t.Fatalf("no log line explained the refused pin:\n%s", logs.logLines())
+	}
+	if err := s.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, s)
+	if failures := sink.named("transport_failed"); len(failures) != 0 {
+		t.Fatalf("a refused pin was recorded as front damage: %+v", failures)
+	}
+	attempts := sink.named("relay_attempt_failed")
+	if len(attempts) != 1 || attempts[0].RelayID != fronted.ID {
+		t.Fatalf("relay_attempt_failed = %+v; want the fronted relay's direct failure, once", attempts)
+	}
 }
 
 // Where the socket cannot be pinned, a TUN must stay on the direct failure

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/openrung/openrung/wsscore"
 )
 
 // The WSS bridge in a desktop TUN.
@@ -26,29 +28,34 @@ import (
 // serves many other sites, and their traffic would leave the tunnel with it.
 
 // pinToRouteInterface is a dial control: it binds the socket to the interface
-// the system routes address through now.
+// the system routes address through now. Finding no route is the dial's own
+// failure and is classified like one. Anything that stops the binding after
+// that is a refusal of this system, not of the front, and is reported as
+// wsscore.ErrSocketProtectionFailed (see attemptCandidate).
 func pinToRouteInterface(network, address string, raw syscall.RawConn) error {
-	iface, ipv6, err := routeInterface(network, address)
+	source, ipv6, err := routeSource(network, address)
 	if err != nil {
-		return fmt.Errorf("find the interface that reaches the WSS front: %w", err)
+		return fmt.Errorf("find the route to the WSS front: %w", err)
 	}
-	var bindErr error
-	if err := raw.Control(func(fd uintptr) {
-		bindErr = bindToInterface(fd, ipv6, iface)
-	}); err != nil {
-		return err
+	iface, err := interfaceHolding(source)
+	if err == nil {
+		var bindErr error
+		if err = raw.Control(func(fd uintptr) {
+			bindErr = bindToInterface(fd, ipv6, iface)
+		}); err == nil {
+			err = bindErr
+		}
 	}
-	if bindErr != nil {
-		return fmt.Errorf("bind the WSS front connection to its interface: %w", bindErr)
+	if err != nil {
+		return fmt.Errorf("%w: bind the WSS front connection to its interface: %w", wsscore.ErrSocketProtectionFailed, err)
 	}
 	return nil
 }
 
-// routeInterface returns the interface the system routes address through, and
+// routeSource returns the source address the system picks for address, and
 // whether the address is IPv6. A connected UDP socket makes the system choose
-// the route and the source address without sending anything; the interface is
-// the one that holds that source address.
-func routeInterface(network, address string) (*net.Interface, bool, error) {
+// the route and the source address without sending anything.
+func routeSource(network, address string) (net.IP, bool, error) {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, false, err
@@ -70,12 +77,15 @@ func routeInterface(network, address string) (*net.Interface, bool, error) {
 	if err != nil {
 		return nil, ipv6, err
 	}
-	source := probe.LocalAddr().(*net.UDPAddr).IP
-	_ = probe.Close()
+	defer probe.Close()
+	return probe.LocalAddr().(*net.UDPAddr).IP, ipv6, nil
+}
 
+// interfaceHolding returns the interface that holds the address.
+func interfaceHolding(source net.IP) (*net.Interface, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
-		return nil, ipv6, err
+		return nil, err
 	}
 	for i := range interfaces {
 		addrs, err := interfaces[i].Addrs()
@@ -84,9 +94,9 @@ func routeInterface(network, address string) (*net.Interface, bool, error) {
 		}
 		for _, addr := range addrs {
 			if prefix, ok := addr.(*net.IPNet); ok && prefix.IP.Equal(source) {
-				return &interfaces[i], ipv6, nil
+				return &interfaces[i], nil
 			}
 		}
 	}
-	return nil, ipv6, fmt.Errorf("no interface holds the source address %s", source)
+	return nil, fmt.Errorf("no interface holds the source address %s", source)
 }
