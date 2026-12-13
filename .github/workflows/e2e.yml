@@ -39,10 +39,11 @@ on:
       - '.github/workflows/e2e.yml'
   workflow_dispatch:
 
-# A pull request's runs share a group, so a new commit cancels the run in
-# progress. Other runs each get their own group and always finish.
+# A pull request's runs share a group, keyed by its number (a branch name can
+# repeat across forks), so a new commit cancels the run in progress. Other
+# runs each get their own group and always finish.
 concurrency:
-  group: e2e-${{ github.head_ref || github.run_id }}
+  group: e2e-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 permissions:
