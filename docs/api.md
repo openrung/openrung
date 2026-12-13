@@ -1755,18 +1755,26 @@ request:
   unexpected status), the engine asks the next front of the same broker, one
   at a time. The built-in fronts are aliases of one broker: the others follow
   in discovery order, each only in the mode that authenticates the exact
-  endpoint. A custom broker is asked a second time instead and the exchange
-  never moves from it to a built-in front. The access token is kept between
-  tries, so a later try usually needs the access request alone.
+  endpoint. A custom broker is asked a second time instead, and a failed
+  exchange there does not move to a built-in front. (When discovery itself
+  falls back from a custom broker to the built-in fronts, because the custom
+  broker did not serve the relay list, the relays come from that broker and
+  the exchange runs there, on a first connect and in a recovery alike.) The
+  access token is kept between tries, so a later try usually needs the access
+  request alone.
 - **The same front.** A `503` is the broker's answer, whatever front carried
   it. With `Retry-After` on the access request it is waited out up to twice
   (at most five seconds each). Any other `503` is retried once after a short
   wait. Neither moves to another front.
 - **No retry.** `403` (disabled, or enrollment refused), `404` (no such
-  endpoint) and `429` end the exchange where they were received.
-- **One budget.** Everything above fits in 30 seconds per relay fetch, and one
-  try on one front in 12 seconds. When the budget is spent the connect goes on
-  without per-user access.
+  endpoint) and `429` end the exchange where they were received. So does a
+  `401` on the access request that follows a new authentication (a first `401`
+  is answered by authenticating again, once); the refused token is not kept.
+- **One budget.** The requests and waits above fit in 30 seconds per relay
+  fetch, and one try on one front in 12 seconds. When the budget is spent the
+  connect goes on without per-user access. Reading the installation key and
+  signing with it are local calls on the device; they are not interrupted, and
+  their time counts against the budget.
 
 The front that answered is the one renewals go to. A renewal is a single
 request to that front, retried with backoff until the lease expires.

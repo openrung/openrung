@@ -674,6 +674,7 @@ func TestAccessFailureClassification(t *testing.T) {
 		"challenge malformed":    {accessStep(accessStageChallenge, errors.New("decode user challenge response")), accessStageChallenge, accessKindInvalid, true},
 		"auth 401":               {accessStep(accessStageAuth, &brokerapi.UserAuthStatusError{StatusCode: 401}), accessStageAuth, accessKindStatus4xx, true},
 		"auth 429":               {accessStep(accessStageAuth, &brokerapi.UserAuthStatusError{StatusCode: 429}), accessStageAuth, accessKindRateLimited, false},
+		"access 401":             {accessStep(accessStageAccess, &brokerapi.AccessStatusError{StatusCode: 401}), accessStageAccess, accessKindStatus4xx, false},
 		"auth 503":               {accessStep(accessStageAuth, &brokerapi.UserAuthStatusError{StatusCode: 503}), accessStageAuth, accessKindStatus5xx, false},
 		"auth disabled":          {accessStep(accessStageAuth, ErrAccessDisabled), accessStageAuth, accessKindStatus4xx, false},
 		"auth refused":           {accessStep(accessStageAuth, ErrEnrollmentRefused), accessStageAuth, accessKindStatus4xx, false},
@@ -721,5 +722,132 @@ func TestAccessFailureClassification(t *testing.T) {
 		if got := accessFrontsTriedToken(count); got != want || !slices.Contains(accessFrontsTriedTokens, got) {
 			t.Errorf("fronts tried token for %d = %q, want %q", count, got, want)
 		}
+	}
+}
+
+// A broker that refuses the token it has just issued is not asked again: the
+// exchange ends on that front, no other front is asked, and the refused
+// token is not kept for the next fetch.
+func TestAccessRefusedTokenEndsTheExchange(t *testing.T) {
+	relays := []brokerapi.RelayDescriptor{publicRelay("relay-a", "JP")}
+	first := newFakeAccessBroker(t, time.Now, relays...)
+	second := newFakeAccessBroker(t, time.Now, relays...)
+	first.rejectTokens = 100
+	e := newAccessEngine(t, first, relays...)
+	e.useFronts(first, second)
+
+	if err := e.Connect("https://configured.example", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, e.Engine, StatusConnected)
+	event := awaitEvent(t, first, "connection_succeeded", accessOutcomeError, relaySourcePublic)
+	wantAccessDetail(t, event, "1", accessStageAccess, accessKindStatus4xx)
+	first.mu.Lock()
+	bearers := slices.Clone(first.bearers)
+	first.mu.Unlock()
+	if first.auths.Load() != 2 || len(bearers) != 2 || bearers[0] == bearers[1] {
+		t.Fatalf("auths=%d, tokens presented=%v; want one re-authentication and each token presented once", first.auths.Load(), bearers)
+	}
+	if got := second.hits.Load(); got != 0 {
+		t.Fatalf("the second front was asked %d times after the broker refused a new token", got)
+	}
+	e.accessMu.Lock()
+	kept := e.accessToken
+	e.accessMu.Unlock()
+	if kept != "" {
+		t.Fatalf("the refused token %q is still cached", kept)
+	}
+	_ = e.Disconnect()
+	waitIdle(t, e.Engine)
+}
+
+// recoveryFetch runs the relay fetch of a recovery whose connection has
+// pinned the given front, and returns the connection for inspection.
+func recoveryFetch(t *testing.T, s *Engine, pinned string) *connection {
+	t.Helper()
+	conn := &connection{accessFront: pinned}
+	if _, _, err := s.fetchCandidates(t.Context(), conn, "https://configured.example", RelayTarget{}); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// When a recovery's exchange failed on the pinned front and rediscovery then
+// only succeeds in the unbound mode, the outcome of the exchange that ran
+// stands: front_unbound is reserved for a fetch that asked no front.
+func TestAccessOutcomeSurvivesAnUnboundWinner(t *testing.T) {
+	relays := []brokerapi.RelayDescriptor{publicRelay("relay-a", "JP")}
+	broker := newFakeAccessBroker(t, time.Now, relays...)
+	broker.intercept = resetRoute("access")
+	e := newAccessEngine(t, broker, relays...)
+	e.fetchRelays = func(ctx context.Context, brokerURL string, limit int, clientID, sessionID string) (discovery.Fetch, error) {
+		return discovery.Fetch{BrokerURL: brokerapi.AzureBrokerURL, AzureSNI: false, Response: listOf(relays...)}, nil
+	}
+
+	conn := recoveryFetch(t, e.Engine, broker.srv.URL)
+	attrs := map[string]string{}
+	conn.accessAttributes(attrs, false)
+	for key, want := range map[string]string{
+		"access_outcome":       accessOutcomeError,
+		"access_fronts_tried":  "1",
+		"access_failure_stage": accessStageAccess,
+		"access_failure_kind":  accessKindTransport,
+	} {
+		if attrs[key] != want {
+			t.Errorf("%s = %q, want %q (attributes %v)", key, attrs[key], want, attrs)
+		}
+	}
+}
+
+// A custom broker's failed exchange does not move to a built-in front, but
+// discovery can: when a recovery's rediscovery falls back from the custom
+// broker to a built-in front, the relays come from that broker and a new
+// exchange starts there, on its fronts, as it would on a first connect.
+func TestAccessFollowsDiscoveryFromACustomBrokerToTheBuiltInFronts(t *testing.T) {
+	relays := []brokerapi.RelayDescriptor{publicRelay("relay-a", "JP")}
+	custom := newFakeAccessBroker(t, time.Now, relays...)
+	custom.intercept = resetRoute("access")
+	e := newAccessEngine(t, custom, relays...)
+	winner := brokerapi.DefaultBrokerURL
+	e.fetchRelays = func(ctx context.Context, brokerURL string, limit int, clientID, sessionID string) (discovery.Fetch, error) {
+		return discovery.Fetch{BrokerURL: winner, Response: listOf(relays...)}, nil
+	}
+	loopback := &http.Transport{}
+	t.Cleanup(loopback.CloseIdleConnections)
+	rec := &brokerHTTPRecorder{answer: func(r *http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
+	}}
+	stubBrokerHTTP(t, e.Engine, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == hostOf(t, custom.srv.URL) {
+			return loopback.RoundTrip(r)
+		}
+		return rec.roundTrip(r)
+	})
+
+	// Discovery falls back to a built-in front: the exchange follows it.
+	conn := recoveryFetch(t, e.Engine, custom.srv.URL)
+	want := []string{
+		"/api/v1/users/challenge " + hostOf(t, brokerapi.DefaultBrokerURL),
+		"/api/v1/users/challenge " + hostOf(t, brokerapi.CloudFrontBrokerURL),
+		"/api/v1/users/challenge " + hostOf(t, brokerapi.AzureBrokerURL) + " (SNI)",
+	}
+	if got := rec.requests(); !slices.Equal(got, want) {
+		t.Fatalf("requests to built-in fronts = %v, want %v", got, want)
+	}
+	if conn.accessOutcome != accessOutcomeError || len(conn.exchange.fronts) != 4 {
+		t.Fatalf("outcome %q after %d fronts, want an error after the custom broker and three built-in fronts", conn.accessOutcome, len(conn.exchange.fronts))
+	}
+
+	// Discovery stays on the custom broker: no built-in front is asked.
+	winner = custom.srv.URL
+	rec.mu.Lock()
+	rec.calls = nil
+	rec.mu.Unlock()
+	conn = recoveryFetch(t, e.Engine, custom.srv.URL)
+	if got := rec.requests(); len(got) != 0 {
+		t.Fatalf("requests to built-in fronts = %v, want none while discovery stays on the custom broker", got)
+	}
+	if conn.accessOutcome != accessOutcomeError || len(conn.exchange.fronts) != 1 {
+		t.Fatalf("outcome %q after %d fronts, want an error on the custom broker alone", conn.accessOutcome, len(conn.exchange.fronts))
 	}
 }

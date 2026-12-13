@@ -47,7 +47,14 @@ import (
 // front ends the exchange: a disabled installation, a refused enrollment, a
 // broker without the endpoints, a rate limit, and a 503 (which the broker,
 // not the front, produced; it is retried on the same front after a wait).
-// Everything the access path does in one relay fetch fits in accessBudget.
+// The requests and waits of the access path in one relay fetch fit in
+// accessBudget.
+//
+// The exchange belongs to the broker discovery chose. A custom broker whose
+// exchange failed is not left for a built-in front; but when a recovery's
+// rediscovery itself falls back from the custom broker to a built-in front
+// (the custom broker did not serve the relay list either), the relays come
+// from that broker and a new exchange starts there, as on a first connect.
 
 var (
 	// ErrAccessDisabled reports that the broker refused this installation
@@ -87,9 +94,11 @@ const (
 	// cannot change. A Retry-After up to accessUnappliedMaxWait is honoured
 	// instead; a longer one ends the exchange.
 	accessBrokerRetryWait = time.Second
-	// accessBudget bounds everything the access path does in one relay
-	// fetch: every front, every retry and every wait. When it runs out the
-	// connect goes on without per-user access.
+	// accessBudget bounds the requests and waits of the access path in one
+	// relay fetch: every front, every retry and every wait. When it runs out
+	// the connect goes on without per-user access. The host's key and
+	// persistence hooks are local calls that take no context: they are not
+	// interrupted, and the time they take is counted against the budget.
 	accessBudget = 30 * time.Second
 	// accessTryTimeout bounds one try on one front: authentication when no
 	// token is cached, then one access request. It is shorter than the sum
@@ -137,8 +146,9 @@ func (f accessFront) unbound() bool {
 // (brokerapi.BrokerCandidates and the first phase of the race):
 //
 //   - A custom broker is the user's choice and its own broker: the exchange
-//     stays on it and gets one more try there. It never moves to a built-in
-//     front, which would be a different broker with a different token.
+//     stays on it and gets one more try there. This list never adds a
+//     built-in front, which would be a different broker with a different
+//     token; only discovery choosing another broker starts an exchange there.
 //   - The built-in fronts are aliases of one broker and share the token
 //     scope. The others follow first in discovery order, each in the mode
 //     that authenticates the exact endpoint. The mode that does not is left
@@ -265,8 +275,13 @@ func (s *Engine) accessWanted(conn *connection, target RelayTarget) bool {
 // and renewal; after a failure no front is, so the next fetch races again.
 func (s *Engine) fetchAccess(ctx context.Context, conn *connection, first accessFront, target RelayTarget) (discovery.Fetch, bool, error) {
 	if first.unbound() {
-		conn.accessOutcome = accessOutcomeFrontUnbound
-		s.appendLog("this broker front cannot carry per-user relay access; using the public relay list")
+		// After an exchange that already ran in this fetch (a recovery's
+		// pinned one), its outcome stands: front_unbound means no front was
+		// asked at all.
+		if len(conn.exchange.fronts) == 0 {
+			conn.accessOutcome = accessOutcomeFrontUnbound
+			s.appendLog("this broker front cannot carry per-user relay access; using the public relay list")
+		}
 		return discovery.Fetch{}, false, nil
 	}
 	request := brokerapi.AccessRequest{Limit: RelayLimit}
@@ -405,17 +420,24 @@ func accessHTTPStatus(err error) (status int, retryAfter time.Duration, ok bool)
 // accessFailsOver reports whether another front could answer differently.
 // It could not after an answer the broker itself gave about this
 // installation or its own state (disabled, enrollment refused, no such
-// endpoint, rate limited, 503), nor after a failure on this device (the
-// installation key).
+// endpoint, rate limited, 503, or a 401 on the access request, which
+// requestAccess only returns after the broker also refused a newly issued
+// token), nor after a failure on this device (the installation key).
 func accessFailsOver(err error) bool {
+	stage := accessFailureStage(err)
 	switch {
 	case errors.Is(err, ErrAccessDisabled), errors.Is(err, ErrEnrollmentRefused), errors.Is(err, errAccessUnsupported):
 		return false
-	case accessFailureStage(err) == accessStageKey:
+	case stage == accessStageKey:
 		return false
 	}
-	if status, _, ok := accessHTTPStatus(err); ok && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) {
-		return false
+	if status, _, ok := accessHTTPStatus(err); ok {
+		switch status {
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			return false
+		case http.StatusUnauthorized:
+			return stage != accessStageAccess
+		}
 	}
 	return true
 }
@@ -540,7 +562,8 @@ func (s *Engine) reportClockSkew() {
 const clockSkewReason = "this device's date or time looks wrong; check that the date, time and time zone are set correctly, then try again"
 
 // requestAccess runs the access exchange on one front: it authenticates
-// when no valid token is cached, re-authenticates once on 401, waits out a
+// when no valid token is cached, re-authenticates once on 401 (a second 401
+// is returned, and the refused token forgotten), waits out a
 // bounded number of 503 "issued but not installed yet" answers (the leases
 // persist, so the retry returns the same credentials), and retries any other
 // 503 once after a short wait. tryTimeout bounds each try (0 leaves
@@ -571,7 +594,13 @@ func (s *Engine) requestAccess(ctx context.Context, front string, azureSNI bool,
 		onAccess := accessFailureStage(err) == accessStageAccess
 		var wait time.Duration
 		switch {
-		case status == http.StatusUnauthorized && onAccess && stale == "":
+		case status == http.StatusUnauthorized && onAccess:
+			if stale != "" {
+				// The broker refused a token it had just issued. It is not
+				// kept, and no other front is asked (accessFailsOver).
+				s.forgetAccessToken(token)
+				return brokerapi.AccessResponse{}, time.Time{}, err
+			}
 			stale = token
 			continue
 		case status == http.StatusForbidden && onAccess:
@@ -623,6 +652,16 @@ func (s *Engine) tryAccess(ctx context.Context, client *brokerapi.Client, front 
 		return brokerapi.AccessResponse{}, token, accessStep(accessAnswerStage(err), err)
 	}
 	return resp, token, nil
+}
+
+// forgetAccessToken drops the cached token when it is the one given, so a
+// token the broker refused is not presented again.
+func (s *Engine) forgetAccessToken(token string) {
+	s.accessMu.Lock()
+	defer s.accessMu.Unlock()
+	if s.accessToken == token {
+		s.accessToken, s.accessTokenExpiry, s.accessTokenScope = "", time.Time{}, ""
+	}
 }
 
 // accessTokenScopeFor names the broker a front belongs to, for scoping the
