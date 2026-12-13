@@ -124,8 +124,9 @@ const (
 	// SuspectProbeInterval replaces HealthProbeInterval between sweeps once a
 	// host has reported the tunnel failing (Engine.SuspectTunnel), so the
 	// same HealthFailureThreshold and the same network-alive gate reach their
-	// verdict in a few seconds. The first sweep that passes ends the
-	// suspicion and restores HealthProbeInterval.
+	// verdict in a few seconds. It is the least time from the start of one
+	// such sweep to the start of the next. The first sweep that passes ends
+	// the suspicion and restores HealthProbeInterval.
 	SuspectProbeInterval = 2 * time.Second
 )
 

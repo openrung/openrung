@@ -32,7 +32,8 @@ type tunnelTiming struct {
 	retryAfter time.Duration
 	// suspectAgain is the least time between two reports to the engine that
 	// the relay path is failing, so a burst of failing connections does not
-	// become a burst of health checks. A change of relay lifts it.
+	// become a burst of health checks. A change of relay or of network
+	// lifts it.
 	suspectAgain time.Duration
 }
 
@@ -125,8 +126,10 @@ type tunnel struct {
 	stopped  bool
 
 	// What the connections handed out say about the relay path (see
-	// relayFailed). run advances on every status change: a connection handed
-	// out before a failover says nothing about the relay after it.
+	// relayFailed). run advances on every status change and every network
+	// change: a connection handed out before a failover says nothing about
+	// the relay after it, and one opened on a network that is gone says
+	// nothing about the path over the next.
 	run         uint64
 	unanswered  int    // failed before a byte came back, none answered since
 	failedHost  string // where the first of those was going
@@ -369,13 +372,16 @@ func (t *tunnel) forgetFailuresLocked() {
 }
 
 // networkChanged lifts the retry interval and forgets a failure: both were
-// verdicts on the previous network. So were the connections that failed
-// through the relay.
+// verdicts on the previous network. So is everything the connections of that
+// network say about the relay path: the ones that failed on it, the ones
+// opened on it that fail from now on, and the last report made from them.
 func (t *tunnel) networkChanged() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.failedAt = time.Time{}
+	t.run++
 	t.forgetFailuresLocked()
+	t.suspectedAt = time.Time{}
 	if !t.stopped && t.status == connectcore.StatusFailed {
 		t.setStatusLocked(connectcore.StatusDisconnected)
 	}

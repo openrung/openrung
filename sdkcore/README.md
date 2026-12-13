@@ -197,7 +197,7 @@ Two such failures to different destinations, or three in all, make the proxy
 call `Engine.SuspectTunnel`. One destination that is down looks the same from
 the proxy as a relay that is, which is why one destination needs more. The
 report is not a verdict. The engine runs a health sweep at once and, while
-sweeps fail, the next ones 2 seconds apart; three failures with the local
+sweeps fail, the next ones at least 2 seconds apart; three failures with the local
 network alive move it to another relay, as on the regular interval. A sweep
 that passes ends the matter, and a local network that looks down leaves the
 relay in place. The proxy reports at most once in 30 seconds for one relay, so

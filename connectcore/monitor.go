@@ -460,9 +460,18 @@ func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []str
 	suspected := false
 	nextDelay := func() time.Duration {
 		if suspected {
-			return jitter(suspectBase)
+			// The short interval is a floor, so the spread only adds to it.
+			return suspectBase + time.Duration(rand.Int63n(int64(suspectBase)/4+1))
 		}
 		return regularDelay()
+	}
+	// absorbReport drops a report the sweep that just finished has answered:
+	// one made while it ran must not start a suspicion of its own.
+	absorbReport := func() {
+		select {
+		case <-suspect:
+		default:
+		}
 	}
 	pass := nextDelay()
 	timer := time.NewTimer(pass)
@@ -533,6 +542,7 @@ func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []str
 			}
 			failures = 0
 			recovery = nil
+			absorbReport()
 			if suspected {
 				suspected = false
 				reschedule(nextDelay())
@@ -580,6 +590,7 @@ func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []str
 			if suspected {
 				// A local outage is not the tunnel's failure, and sweeping
 				// faster would not end it.
+				absorbReport()
 				suspected = false
 				reschedule(nextDelay())
 			}

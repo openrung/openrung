@@ -23,6 +23,10 @@ type suspectFixture struct {
 
 	mu     sync.Mutex
 	sweeps []time.Time
+	// entered and release, when set, announce a sweep and hold it until
+	// release is closed.
+	entered chan struct{}
+	release chan struct{}
 }
 
 func newSuspectFixture(t *testing.T, suspectTick time.Duration) *suspectFixture {
@@ -40,7 +44,12 @@ func newSuspectFixture(t *testing.T, suspectTick time.Duration) *suspectFixture 
 	s.healthProbe = func(context.Context, int) error {
 		f.mu.Lock()
 		f.sweeps = append(f.sweeps, time.Now())
+		entered, release := f.entered, f.release
 		f.mu.Unlock()
+		if entered != nil {
+			entered <- struct{}{}
+			<-release
+		}
 		if f.tunnelDead.Load() {
 			return errors.New("probe timeout")
 		}
@@ -96,14 +105,22 @@ func (f *suspectFixture) waitForFailover(t *testing.T) {
 // without waiting out the regular interval: the sweeps run a short interval
 // apart, and the usual threshold with a live network starts the failover.
 func TestSuspectTunnelBringsTheVerdictForward(t *testing.T) {
-	f := newSuspectFixture(t, 5*time.Millisecond)
+	const suspectTick = 40 * time.Millisecond
+	f := newSuspectFixture(t, suspectTick)
 	f.tunnelDead.Store(true)
 
 	f.SuspectTunnel()
 	f.waitForFailover(t)
 
-	if got := len(f.sweepTimes()); got != HealthFailureThreshold {
-		t.Fatalf("%d health sweeps before the failover, want the threshold of %d", got, HealthFailureThreshold)
+	sweeps := f.sweepTimes()
+	if len(sweeps) != HealthFailureThreshold {
+		t.Fatalf("%d health sweeps before the failover, want the threshold of %d", len(sweeps), HealthFailureThreshold)
+	}
+	// The short interval is a floor: the spread on it only ever adds.
+	for i := 1; i < len(sweeps); i++ {
+		if gap := sweeps[i].Sub(sweeps[i-1]); gap < suspectTick {
+			t.Fatalf("sweeps %d and %d began %s apart, want at least %s", i, i+1, gap, suspectTick)
+		}
 	}
 	started := f.events.noticesOf(NoticeFailoverStarted)
 	if len(started) != 1 || started[0].FromRelayID != "a" || !strings.Contains(started[0].Reason, "health check failed") {
@@ -205,9 +222,36 @@ func TestSuspectTunnelBurstIsNotABurstOfSweeps(t *testing.T) {
 		t.Fatalf("%d health sweeps for one burst of reports, want at most 2", len(sweeps))
 	}
 	if len(sweeps) == 2 {
-		if gap := sweeps[1].Sub(sweeps[0]); gap < tick/2 {
-			t.Fatalf("two sweeps %s apart, want about %s", gap, tick)
+		if gap := sweeps[1].Sub(sweeps[0]); gap < tick {
+			t.Fatalf("two sweeps %s apart, want at least %s", gap, tick)
 		}
+	}
+}
+
+// A report made while a sweep is running is answered by that sweep. When it
+// passes, the report does not start another.
+func TestSuspectTunnelReportDuringASweepIsAnsweredByIt(t *testing.T) {
+	f := newSuspectFixture(t, 5*time.Millisecond)
+	f.mu.Lock()
+	f.entered, f.release = make(chan struct{}, 8), make(chan struct{})
+	entered, release := f.entered, f.release
+	f.mu.Unlock()
+
+	f.SuspectTunnel()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the report never started a sweep")
+	}
+	f.SuspectTunnel() // the sweep that will answer it is already running
+	close(release)
+
+	f.settle()
+	if got := len(f.sweepTimes()); got != 1 {
+		t.Fatalf("%d health sweeps, want the one that was running when the second report came", got)
+	}
+	if got := f.events.noticesOf(NoticeFailoverStarted); len(got) != 0 {
+		t.Fatalf("a healthy tunnel was retired: %+v", got)
 	}
 }
 

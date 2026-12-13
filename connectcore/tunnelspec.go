@@ -152,11 +152,12 @@ func (s *Engine) DialTunnel(ctx context.Context, network, address string) (net.C
 // a local network that looks down does not, and the first sweep that passes
 // ends the suspicion. The host's report alone never retires a relay.
 //
-// It returns at once and is safe to call from any goroutine. Calls made
-// while a suspicion is already being checked are absorbed, and a call with
-// no tunnel promoted does nothing. Sweeps a suspicion starts are never closer
-// together than SuspectProbeInterval, but each call that follows a passed
-// sweep starts another: a host limits how often it reports.
+// It returns at once and is safe to call from any goroutine. A call made
+// while a suspicion is being checked, or while a sweep is running that then
+// passes, is absorbed, and a call with no tunnel promoted does nothing.
+// Sweeps a suspicion starts begin at least SuspectProbeInterval apart, but
+// each call that follows a passed sweep starts another: a host limits how
+// often it reports.
 func (s *Engine) SuspectTunnel() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

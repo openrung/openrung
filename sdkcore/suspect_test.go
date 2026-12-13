@@ -217,17 +217,30 @@ func TestAChangeOfRelayForgetsRelayFailures(t *testing.T) {
 }
 
 // A change of network is a new start as well: the connections that failed
-// were on the network that is gone.
+// were on the network that is gone, and so are the ones that were opened on
+// it and fail afterwards.
 func TestANetworkChangeForgetsRelayFailures(t *testing.T) {
 	h := relayedHarness(t, nil, map[string]func(net.Conn, func([]byte)){
-		hostOne: resetting(""),
-		hostTwo: resetting(""),
+		hostOne:   silent,
+		hostTwo:   silent,
+		hostThree: resetting(""),
 	})
 	h.sdk.UpdateNetworkState(NetworkState{Up: true, Fingerprint: "wifi"})
 
-	h.failThroughRelay(hostOne)
+	h.failThroughRelay(hostThree)
+	// Opened on the network that is about to go; they fail on the next.
+	early := []net.Conn{h.mustConnect(hostOne), h.mustConnect(hostTwo)}
+
 	h.sdk.UpdateNetworkState(NetworkState{Up: true, Fingerprint: "cellular"})
-	h.failThroughRelay(hostTwo)
+
+	for _, conn := range early {
+		send(t, conn, []byte("hello"))
+		expectFailure(t, conn)
+	}
+	h.wantSuspicions(0)
+
+	// The relay is judged on the connections of the new network.
+	h.failThroughRelay(hostThree)
 	h.wantSuspicions(0)
 	h.failThroughRelay(hostOne)
 	h.wantSuspicions(1)
