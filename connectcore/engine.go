@@ -177,18 +177,22 @@ type connection struct {
 	discoveryPrimary string
 	// accessFront is the broker front per-user access requests go to (the
 	// discovery race winner, pinned for recovery and renewal), with its Azure
-	// TLS mode; accessUnsupported records a broker without the access
-	// endpoints for the rest of the session; lease describes the credentials
-	// of the last fetch (zero when it came from the public list). All are
-	// touched only by the runConnect goroutine (see access.go).
+	// TLS mode; accessUnsupported lists the brokers (accessTokenScopeFor
+	// values) that answered they have no access endpoints, which are not
+	// asked again for the rest of the session; lease describes the
+	// credentials of the last fetch (zero when it came from the public
+	// list). All are touched only by the runConnect goroutine (see access.go).
 	accessFront       string
 	accessAzureSNI    bool
-	accessUnsupported bool
+	accessUnsupported []string
 	lease             accessLease
 	// accessOutcome is how the access path went for the latest fetch (an
 	// access_outcome token, see access_outcome.go); empty until the fetch
-	// decided it. Touched only by the runConnect goroutine.
+	// decided it. exchange is that fetch's access exchange: its time budget,
+	// the fronts it asked and its first failure. Both are touched only by
+	// the runConnect goroutine.
 	accessOutcome string
+	exchange      accessExchange
 	// publicFallback is the public list the discovery race returned when
 	// per-user access then succeeded: the candidates tried after the leased
 	// ones fail (see runPublicFallback). Nil when no race ran.
@@ -636,6 +640,9 @@ type Engine struct {
 	tunnelReadyLimit     time.Duration      // 0 means TunnelReadyTimeout
 	leaseClock           func() time.Time   // nil means the wall clock (lease renewal and token expiry)
 	leaseTimer           func(time.Duration) <-chan time.Time
+	accessBudget         time.Duration                         // 0 means accessBudget (the constant)
+	accessTryTimeout     time.Duration                         // 0 means accessTryTimeout (the constant)
+	accessFrontsFor      func(first accessFront) []accessFront // nil means accessFailoverFronts
 }
 
 func (s *Engine) tunnelReadyProbe() func(context.Context, int) error {
@@ -1168,28 +1175,27 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 		limit = DirectoryRelayLimit
 	}
 	started := time.Now()
-	// Per-user access (access.go) goes to the front a discovery race already
-	// proved reachable: a recovery reuses the pinned front without racing,
-	// while a first connect races the public list as before and then asks the
-	// winner. The public answer stays the fallback either way.
+	// Per-user access (access.go) starts at the front a discovery race
+	// already proved reachable: a recovery starts at the pinned front without
+	// racing, while a first connect races the public list as before and then
+	// starts at the winner. From there the exchange fails over to the other
+	// fronts of the same broker, inside one time budget for the whole fetch.
+	// The public answer stays the fallback either way.
 	conn.lease = accessLease{}
 	conn.publicFallback = nil
 	conn.accessOutcome = ""
-	wantAccess := s.accessWanted(conn, target)
+	conn.exchange = accessExchange{remaining: s.accessBudgetLimit()}
+	wantAccess := s.accessWanted(target)
 	if !wantAccess {
-		switch {
-		case s.installationKey() == nil:
+		if s.installationKey() == nil {
 			conn.accessOutcome = accessOutcomeNoKey
-		case conn.accessUnsupported:
-			conn.accessOutcome = accessOutcomeUnsupported
-		default:
+		} else {
 			conn.accessOutcome = accessOutcomeNotRequested
 		}
 	}
-	triedFront := ""
-	if wantAccess && conn.accessFront != "" {
-		triedFront = conn.accessFront
-		fetch, ok, err := s.fetchAccess(ctx, conn, conn.accessFront, conn.accessAzureSNI, target)
+	pinned := accessFront{url: conn.accessFront, azureSNI: conn.accessAzureSNI}
+	if wantAccess && pinned.url != "" && !conn.accessUnsupportedAt(pinned) {
+		fetch, ok, err := s.fetchAccess(ctx, conn, pinned, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err
 		}
@@ -1211,9 +1217,20 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 	// All hosts follow the verified winner, including queued events and
 	// recovery fetches. In-flight uploads retain their captured endpoint.
 	_ = conn.mgr.SetBrokerFront(fetch.BrokerURL, fetch.AzureSNI)
-	if wantAccess && !conn.accessUnsupported && fetch.BrokerURL != triedFront {
-		conn.accessFront, conn.accessAzureSNI = fetch.BrokerURL, fetch.AzureSNI
-		access, ok, err := s.fetchAccess(ctx, conn, fetch.BrokerURL, fetch.AzureSNI, target)
+	// After a recovery's pinned exchange failed, the winner is asked only if
+	// that could change anything: its broker has not settled the answer (a
+	// different broker than the pinned one always gets its own exchange), and
+	// the winner has not been asked yet. A broker known to lack the access
+	// endpoints is not asked at all.
+	winner := accessFront{url: fetch.BrokerURL, azureSNI: fetch.AzureSNI}
+	switch {
+	case !wantAccess:
+	case conn.accessUnsupportedAt(winner):
+		if conn.accessOutcome == "" {
+			conn.accessOutcome = accessOutcomeUnsupported
+		}
+	case !conn.exchange.settledFor(winner) && !conn.exchange.asked(winner):
+		access, ok, err := s.fetchAccess(ctx, conn, winner, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err
 		}

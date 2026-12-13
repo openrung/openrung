@@ -1,9 +1,10 @@
 {
-  "version": 2,
+  "version": 3,
   "contract": "openrung-access-outcome-v1",
   "suites": ["go"],
-  "comment": "Golden cross-repo vectors for the per-user access telemetry contract (ADR-006): the closed token sets of the access_outcome and relay_source attributes the engine stamps on its terminal connect events, which the broker dashboard groups by. Consumed by the Go suite (connectcore/access_outcome_vectors_test.go, against connectcore/access_outcome.go). The engine is the only emitter — the mobile apps bind connectcore rather than reimplementing the access path, so there is no Kotlin, Swift or TypeScript producer to run these rows against (see no_mobile_suites_note). The file still lives here, versioned like its siblings, because the broker and the dashboard sit downstream of every client build: a token that changes meaning re-labels history, so an existing token may change only together with a bump of 'version' here and in the Go suite's pinned constant, and the mobile repo vendors the file so a pin bump carries the change to the one place the bound engine is tested.",
-  "no_mobile_suites_note": "There is deliberately no kotlin, swift or ts suite. The access path runs inside connectcore on every platform: Android and iOS drive the bound engine, and the React Native layer renders its state. Nothing outside this module produces an access_outcome or relay_source value, so a mobile suite would have nothing to assert. If a native client ever reimplements the access path, it must claim this file like classification.json's consumers do.",
+  "comment": "Golden cross-repo vectors for the per-user access telemetry contract (ADR-006): the closed token sets of the attributes the engine stamps on its terminal connect events to describe the access path, which the broker dashboard groups by: access_outcome and relay_source, and from version 3 access_fronts_tried, access_failure_stage and access_failure_kind. Consumed by the Go suite (connectcore/access_outcome_vectors_test.go, against connectcore/access_outcome.go). The engine is the only emitter — the mobile apps bind connectcore rather than reimplementing the access path, so there is no Kotlin, Swift or TypeScript producer to run these rows against (see no_mobile_suites_note). The file still lives here, versioned like its siblings, because the broker and the dashboard sit downstream of every client build: a token that changes meaning re-labels history, so an existing token may change only together with a bump of 'version' here and in the Go suite's pinned constant, and the mobile repo vendors the file so a pin bump carries the change to the one place the bound engine is tested.",
+  "no_mobile_suites_note": "There is deliberately no kotlin, swift or ts suite. The access path runs inside connectcore on every platform: Android and iOS drive the bound engine, and the React Native layer renders its state. Nothing outside this module produces a value of any of these attributes, so a mobile suite would have nothing to assert. If a native client ever reimplements the access path, it must claim this file like classification.json's consumers do.",
+  "unapplied_classification_note": "No token changed meaning in version 3. Clients that predate it reported every 503 answer of the access request as 'unapplied'. Clients from it on report 'unapplied' only for the 503 the broker marks with Retry-After (leases issued, not yet installed), which is what the token always meant, and report a 503 without Retry-After (the broker could not serve the request) as 'error'.",
   "attributes": {
     "access_outcome": {
       "events": ["connection_succeeded", "connection_failed"],
@@ -29,7 +30,7 @@
         "unsupported": "The broker has no user/access endpoints (an older broker); the public list was used.",
         "front_unbound": "The reachable front cannot carry an authenticated request (the endpoint-unbound no-SNI mode); the public list was used.",
         "denied": "The broker refused the installation (403); the connect ended there with failure_stage access_denied.",
-        "unapplied": "Leases were issued but no relay installed them within the bounded retries (503); the public list was used.",
+        "unapplied": "Leases were issued but no relay installed them within the bounded retries (503 with Retry-After); the public list was used.",
         "rate_limited": "The access request was rate limited (429); the public list was used.",
         "empty": "The answer named no relay the ladder could use for the target; the public list was used.",
         "error": "Any other failure of the access request (transport, another status, authentication); the public list was used.",
@@ -43,6 +44,46 @@
       "meaning": {
         "access": "The connected relay's descriptor and credential came from the access answer (a per-user lease).",
         "public": "The connected relay's descriptor and credential came from the public relay list (the shared credential)."
+      }
+    },
+    "access_fronts_tried": {
+      "events": ["connection_succeeded", "connection_failed"],
+      "absent_when": "The access exchange was not tried on any front: access_outcome is absent, no_key, not_requested or front_unbound, or a broker already known to lack the endpoints was not asked again.",
+      "tokens": ["1", "2", "3", "4"],
+      "meaning": {
+        "1": "The access exchange was tried on one broker front.",
+        "2": "The access exchange was tried on two distinct broker fronts.",
+        "3": "The access exchange was tried on three distinct broker fronts.",
+        "4": "The access exchange was tried on four or more distinct broker fronts."
+      }
+    },
+    "access_failure_stage": {
+      "events": ["connection_succeeded", "connection_failed"],
+      "absent_when": "No step of the access exchange failed. Present together with access_failure_kind. It names the first step that failed, also when a later try (a retry, or another front) succeeded and access_outcome is granted.",
+      "tokens": ["key", "challenge", "auth", "access", "verify"],
+      "meaning": {
+        "key": "Reading the installation key, or signing the challenge with it.",
+        "challenge": "The challenge request.",
+        "auth": "The authentication request.",
+        "access": "The access request, up to and including its HTTP status.",
+        "verify": "The access answer arrived with a success status and was rejected."
+      }
+    },
+    "access_failure_kind": {
+      "events": ["connection_succeeded", "connection_failed"],
+      "absent_when": "No step of the access exchange failed. Present together with access_failure_stage, and describes the same first failure.",
+      "tokens": ["timeout", "transport", "status_4xx", "status_5xx", "rate_limited", "status_other", "clock", "signature", "invalid", "local"],
+      "meaning": {
+        "timeout": "No answer within the time allowed for the request or the try.",
+        "transport": "The connection could not be made or broke off (name resolution, connect, TLS, reset, truncated body).",
+        "status_4xx": "An HTTP 4xx status other than 429.",
+        "status_5xx": "An HTTP 5xx status.",
+        "rate_limited": "HTTP 429.",
+        "status_other": "Any other non-success HTTP status (a redirect, which is never followed).",
+        "clock": "Rejected in a way a wrong device clock produces: an expired signed answer or an expired certificate.",
+        "signature": "The access answer did not verify: its signature, channel or schema.",
+        "invalid": "An answer with a success status that could not be used: malformed, missing fields or oversized.",
+        "local": "A step on the device failed: the installation key could not be read or could not sign. Only with stage key."
       }
     }
   }

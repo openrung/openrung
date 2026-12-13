@@ -210,7 +210,8 @@ Clients that carry the access flow (connectcore 0.7.1 and later) stamp two
 attributes on their terminal connect events, so the broker can see how the
 per-user access path went without a dedicated event. Both are closed token
 sets, pinned by `connectcore/contract/vectors/access_outcome.json`; the
-dashboard's "Per-user access" panel groups by them.
+dashboard's "Per-user access" panel groups by them. Clients from connectcore
+0.21.0 add three more from the same file, described [below](#access-failure-attributes).
 
 `access_outcome` rides on `connection_succeeded` and `connection_failed` and
 names what the connect did about per-user access. It is absent when the
@@ -225,7 +226,7 @@ during discovery) and on clients that predate it.
 | `unsupported` | The broker has no user/access endpoints; the public list was used. |
 | `front_unbound` | The reachable front cannot carry an authenticated request (the no-SNI mode); the public list was used. |
 | `denied` | The broker refused the installation (`403`); the connect failed with `failure_stage` `access_denied`. |
-| `unapplied` | Leases were issued but no relay installed them within the bounded retries (`503`); the public list was used. |
+| `unapplied` | Leases were issued but no relay installed them within the bounded retries (`503` with `Retry-After`); the public list was used. Clients before connectcore 0.21.0 also report a `503` without `Retry-After` here; later clients report that one as `error`. |
 | `rate_limited` | The access request was rate limited (`429`); the public list was used. |
 | `empty` | The answer named no relay the ladder could use for the target; the public list was used. |
 | `error` | Any other failure of the access request; the public list was used. |
@@ -239,6 +240,47 @@ credential). The share of `access` among successes is the adoption measure
 enforcement waits on; every value other than `granted`/`fallback_public` in
 `access_outcome` is a connect the public list carried and enforcement would
 have failed.
+
+##### Access failure attributes
+
+Clients from connectcore 0.21.0 also say where the access exchange went wrong
+and how far it had to go. All three ride on `connection_succeeded` and
+`connection_failed`, are closed token sets, and carry no free text, hostname
+or status code.
+
+`access_fronts_tried` is the number of distinct broker fronts the exchange
+was tried on: `1`, `2`, `3`, or `4` for four or more. It is absent when the
+exchange was not tried at all (`access_outcome` absent, `no_key`,
+`not_requested` or `front_unbound`).
+
+`access_failure_stage` and `access_failure_kind` describe the **first** step
+of the exchange that failed, and are absent when none did. They are present
+even when a later try succeeded, so a `granted` connect that carries them is
+one a retry or another front rescued.
+
+| `access_failure_stage` | The step that failed |
+| --- | --- |
+| `key` | Reading the installation key, or signing the challenge with it. |
+| `challenge` | The challenge request. |
+| `auth` | The authentication request. |
+| `access` | The access request, up to and including its HTTP status. |
+| `verify` | The access answer arrived with a success status and was rejected. |
+
+| `access_failure_kind` | How it failed |
+| --- | --- |
+| `timeout` | No answer within the time allowed for the request or the try. |
+| `transport` | The connection could not be made or broke off (name resolution, connect, TLS, reset, truncated body). |
+| `status_4xx` | An HTTP `4xx` status other than `429`. |
+| `status_5xx` | An HTTP `5xx` status. |
+| `rate_limited` | HTTP `429`. |
+| `status_other` | Any other non-success status (a redirect, which is never followed). |
+| `clock` | Rejected in a way a wrong device clock produces: an expired signed answer or an expired certificate. |
+| `signature` | The access answer did not verify: its signature, channel or schema. |
+| `invalid` | An answer with a success status that could not be used: malformed, missing fields or oversized. |
+| `local` | A step on the device failed (only with stage `key`). |
+
+The broker stores these attributes like any other; the dashboard does not
+show them yet.
 
 #### Reading these rows
 
@@ -1700,6 +1742,45 @@ existing lease and returns the same `client_id` with a later
 | `403` | The user is disabled |
 | `429` | Rate limit (per client address and user) |
 | `503` + `Retry-After: 2` | Leases were issued but no relay acknowledged them in time (after one extended wait if a relay was still heartbeating); the retry returns the same credentials |
+| `503` without `Retry-After` | The broker could not serve the request (its store did not answer) |
+
+**Client retries.** The exchange is three requests: challenge, authenticate,
+access. The engine (`connectcore/access.go`) starts it on the front its
+discovery just verified, or on the front pinned by the previous answer when it
+recovers a session, and does not give up per-user access after one failed
+request:
+
+- **Another front.** After a failure another front could answer differently
+  (no answer in time, a broken connection, an answer that does not verify, an
+  unexpected status), the engine asks the next front of the same broker, one
+  at a time. The built-in fronts are aliases of one broker: the others follow
+  in discovery order, each only in the mode that authenticates the exact
+  endpoint. A custom broker is asked a second time instead, and a failed
+  exchange there does not move to a built-in front. (When discovery itself
+  falls back from a custom broker to the built-in fronts, because the custom
+  broker did not serve the relay list, the relays come from that broker and
+  the exchange runs there, on a first connect and in a recovery alike.) The
+  access token is kept between tries, so a later try usually needs the access
+  request alone.
+- **The same front.** A `503` is the broker's answer, whatever front carried
+  it. With `Retry-After` on the access request it is waited out up to twice
+  (at most five seconds each). Any other `503` is retried once after a short
+  wait. Neither moves to another front.
+- **No retry.** `403` (disabled, or enrollment refused), `404` (no such
+  endpoint) and `429` end the exchange where they were received. After a
+  `404` that broker is not asked again for the rest of the session; another
+  broker that discovery falls back to still is. A `401` on
+  the access request drops the refused token at once, so it is never presented
+  again, and is answered by authenticating again, once per relay fetch; a
+  second `401` ends the exchange.
+- **One budget.** The requests and waits above fit in 30 seconds per relay
+  fetch, and one try on one front in 12 seconds. When the budget is spent the
+  connect goes on without per-user access. Reading the installation key and
+  signing with it are local calls on the device; they are not interrupted, and
+  their time counts against the budget.
+
+The front that answered is the one renewals go to. A renewal is a single
+request to that front, retried with backoff until the lease expires.
 
 Access requests carry no telemetry identifiers, never follow redirects, and are
 refused by clients on endpoint-unbound fronts (the Azure no-SNI mode); the

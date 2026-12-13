@@ -111,6 +111,22 @@ type fakeAccessBroker struct {
 	tokenPrefix  string
 	bearers      []string                   // every Authorization header the access route saw
 	events       []brokerapi.TelemetryEvent // every telemetry event uploaded to this broker
+	// intercept, when set, sees every request to the challenge, auth and
+	// access routes first (route is "challenge", "auth" or "access") and
+	// returns true when it answered (or broke) the request itself. hits
+	// counts those requests, intercepted or not.
+	intercept func(route string, w http.ResponseWriter, r *http.Request) bool
+	hits      atomic.Int64
+}
+
+// intercepted counts a request to one of the user/access routes and lets the
+// test's intercept take it.
+func (b *fakeAccessBroker) intercepted(route string, w http.ResponseWriter, r *http.Request) bool {
+	b.hits.Add(1)
+	b.mu.Lock()
+	intercept := b.intercept
+	b.mu.Unlock()
+	return intercept != nil && intercept(route, w, r)
 }
 
 func newFakeAccessBroker(t *testing.T, clock func() time.Time, relays ...brokerapi.RelayDescriptor) *fakeAccessBroker {
@@ -118,6 +134,9 @@ func newFakeAccessBroker(t *testing.T, clock func() time.Time, relays ...brokera
 	b := &fakeAccessBroker{t: t, clock: clock, ttl: time.Hour, relays: relays, leases: map[string]fakeAccessLease{}, tokenPrefix: "token-"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/users/challenge", func(w http.ResponseWriter, r *http.Request) {
+		if b.intercepted("challenge", w, r) {
+			return
+		}
 		if b.noEndpoints {
 			http.NotFound(w, r)
 			return
@@ -128,6 +147,9 @@ func newFakeAccessBroker(t *testing.T, clock func() time.Time, relays ...brokera
 		_ = json.NewEncoder(w).Encode(brokerapi.UserChallenge{Challenge: fmt.Sprintf("challenge-%d", n), ExpiresAt: time.Now().Add(time.Minute)})
 	})
 	mux.HandleFunc("POST /api/v1/users/auth", func(w http.ResponseWriter, r *http.Request) {
+		if b.intercepted("auth", w, r) {
+			return
+		}
 		if b.noEndpoints {
 			http.NotFound(w, r)
 			return
@@ -182,6 +204,9 @@ func newFakeAccessBroker(t *testing.T, clock func() time.Time, relays ...brokera
 }
 
 func (b *fakeAccessBroker) access(w http.ResponseWriter, r *http.Request) {
+	if b.intercepted("access", w, r) {
+		return
+	}
 	if b.noEndpoints {
 		http.NotFound(w, r)
 		return
