@@ -338,13 +338,34 @@ func TestClientUserChallengeValidation(t *testing.T) {
 	for name, bad := range map[string]string{
 		"empty":      `{"challenge":"","expires_at":"2999-01-01T00:00:00Z"}`,
 		"whitespace": `{"challenge":"a b","expires_at":"2999-01-01T00:00:00Z"}`,
-		"expired":    `{"challenge":"abc","expires_at":"2000-01-01T00:00:00Z"}`,
 		"no expiry":  `{"challenge":"abc"}`,
 	} {
 		body = bad
 		if _, err := client.RequestUserChallenge(context.Background(), ts.URL); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// The broker enforces a challenge's lifetime when it is presented. A device
+// whose clock runs ahead sees a fresh challenge as already expired, and must
+// still be able to use it.
+func TestClientAcceptsUserChallengeExpiredByDeviceClock(t *testing.T) {
+	expiresAt := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/users/challenge", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(UserChallenge{Challenge: "abc", ExpiresAt: expiresAt})
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	challenge, err := NewClient(ts.Client(), Options{}).RequestUserChallenge(context.Background(), ts.URL)
+	if err != nil {
+		t.Fatalf("challenge expired by the device clock was refused: %v", err)
+	}
+	if challenge.Challenge != "abc" || !challenge.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("challenge = %+v", challenge)
 	}
 }
 

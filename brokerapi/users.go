@@ -313,6 +313,10 @@ func VerifyUserAuth(pub *ecdsa.PublicKey, challenge, signature string) bool {
 // authenticates a shared edge rather than the exact endpoint, is refused.
 // The telemetry client identity is deliberately never attached: the user ID
 // stays unlinked from the installation's telemetry ID on the wire.
+//
+// ExpiresAt must be present but is not compared with the device clock, which
+// may be wrong: the broker enforces a challenge's lifetime and single use when
+// the challenge is presented.
 func (c *Client) RequestUserChallenge(ctx context.Context, brokerURL string) (UserChallenge, error) {
 	endpoint, err := UserChallengeURL(brokerURL)
 	if err != nil {
@@ -332,8 +336,8 @@ func (c *Client) RequestUserChallenge(ctx context.Context, brokerURL string) (Us
 	if !ValidUserChallenge(challenge.Challenge) {
 		return UserChallenge{}, errors.New("user challenge response has a missing, oversized, or invalid challenge")
 	}
-	if challenge.ExpiresAt.IsZero() || !challenge.ExpiresAt.After(time.Now()) {
-		return UserChallenge{}, errors.New("user challenge response is missing expires_at or already expired")
+	if challenge.ExpiresAt.IsZero() {
+		return UserChallenge{}, errors.New("user challenge response is missing expires_at")
 	}
 	return challenge, nil
 }
