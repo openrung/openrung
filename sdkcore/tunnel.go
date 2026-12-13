@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openrung/openrung/connectcore"
@@ -29,13 +30,29 @@ type tunnelTiming struct {
 	// failed, so a burst of connections does not become a burst of broker
 	// requests. A network change lifts it.
 	retryAfter time.Duration
+	// suspectAgain is the least time between two reports to the engine that
+	// the relay path is failing, so a burst of failing connections does not
+	// become a burst of health checks. A change of relay lifts it.
+	suspectAgain time.Duration
 }
 
 var defaultTunnelTiming = tunnelTiming{
-	idleAfter:  10 * time.Minute,
-	waitLimit:  30 * time.Second,
-	retryAfter: 30 * time.Second,
+	idleAfter:    10 * time.Minute,
+	waitLimit:    30 * time.Second,
+	retryAfter:   30 * time.Second,
+	suspectAgain: 30 * time.Second,
 }
+
+// The relay path is reported to the engine as failing once this many
+// connections through it have failed before a byte came back, with none
+// answered in between. One destination that is down looks the same from here
+// as a relay that is, so it takes more failures when they all went to one
+// destination than when they went to two. Either way the report only makes
+// the engine check the relay now; the engine's own check decides.
+const (
+	suspectAcrossDestinations = 2
+	suspectOneDestination     = 3
+)
 
 var (
 	errRelayUnavailable = errors.New("no relay is available")
@@ -50,6 +67,7 @@ type relayEngine interface {
 	Disconnect() error
 	DialTunnel(ctx context.Context, network, address string) (net.Conn, error)
 	UpdateNetworkState(state connectcore.NetworkState)
+	SuspectTunnel()
 }
 
 // newConnectEngine wires the shared engine the way every SDK host does: proxy
@@ -105,6 +123,15 @@ type tunnel struct {
 	relayed  int // open connections handed out by dial
 	idle     *time.Timer
 	stopped  bool
+
+	// What the connections handed out say about the relay path (see
+	// relayFailed). run advances on every status change: a connection handed
+	// out before a failover says nothing about the relay after it.
+	run         uint64
+	unanswered  int    // failed before a byte came back, none answered since
+	failedHost  string // where the first of those was going
+	otherHost   bool   // whether a later one was going somewhere else
+	suspectedAt time.Time
 }
 
 func newTunnel(brokerURL string, timing tunnelTiming, publish func(State), log func(string)) *tunnel {
@@ -132,6 +159,9 @@ func (t *tunnel) StateChanged(state connectcore.State) {
 
 func (t *tunnel) setStatusLocked(status connectcore.Status) {
 	t.status = status
+	t.run++
+	t.forgetFailuresLocked()
+	t.suspectedAt = time.Time{}
 	close(t.changed)
 	t.changed = make(chan struct{})
 	if status == connectcore.StatusFailed {
@@ -224,7 +254,7 @@ func (t *tunnel) connect() error {
 // A connection comes back before the relay has been contacted (see
 // connectcore.TunnelDialer), so the caller bounds the wait for the first
 // byte itself.
-func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
+func (t *tunnel) dial(ctx context.Context, address string) (*relayedConn, error) {
 	ctx, cancel := context.WithTimeout(ctx, t.timing.waitLimit)
 	defer cancel()
 	for {
@@ -263,22 +293,23 @@ func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 // before the idle timer decides, and the timer finds it was re-armed, or the
 // disconnect has already reached the engine and the dial reports that no
 // tunnel is connected. The dial itself returns at once (see dial).
-func (t *tunnel) handOut(ctx context.Context, address string) (net.Conn, error) {
+func (t *tunnel) handOut(ctx context.Context, address string) (*relayedConn, error) {
 	t.connecting.Lock()
 	defer t.connecting.Unlock()
+	// Read before the dial: if the relay changes during it, the connection
+	// belongs to the one that is gone.
+	t.mu.Lock()
+	run := t.run
+	t.mu.Unlock()
 	conn, err := t.engine.DialTunnel(ctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}
-	return t.track(conn), nil
-}
-
-func (t *tunnel) track(conn net.Conn) net.Conn {
 	t.mu.Lock()
 	t.relayed++
 	t.armIdleLocked()
 	t.mu.Unlock()
-	return &relayedConn{Conn: conn, tunnel: t}
+	return &relayedConn{Conn: conn, tunnel: t, run: run}, nil
 }
 
 func (t *tunnel) release() {
@@ -288,12 +319,63 @@ func (t *tunnel) release() {
 	t.mu.Unlock()
 }
 
+// relayFailed records a connection through the relay that failed before a
+// byte came back: the relay reported an error or reset it, or nothing arrived
+// within the first-byte deadline. The engine learns that a relay has stopped
+// answering only from its periodic health check, and until then every
+// connection handed out goes into the same dead path. Enough of these in a
+// row is the evidence that lets the engine check now instead.
+//
+// It is a report, not a verdict. The engine checks the relay itself, moves to
+// another only if its own check fails, and keeps the relay if the local
+// network is what went away.
+func (t *tunnel) relayFailed(run uint64, host string) {
+	t.mu.Lock()
+	if t.stopped || run != t.run || t.status != connectcore.StatusConnected {
+		t.mu.Unlock()
+		return
+	}
+	t.unanswered++
+	if t.unanswered == 1 {
+		t.failedHost = host
+	} else if host != t.failedHost {
+		t.otherHost = true
+	}
+	enough := t.unanswered >= suspectOneDestination ||
+		(t.otherHost && t.unanswered >= suspectAcrossDestinations)
+	report := enough && (t.suspectedAt.IsZero() || time.Since(t.suspectedAt) >= t.timing.suspectAgain)
+	if report {
+		t.suspectedAt = time.Now()
+	}
+	t.mu.Unlock()
+	// Outside the lock: the engine calls StateChanged under its own.
+	if report {
+		t.engine.SuspectTunnel()
+	}
+}
+
+// relayAnswered records a connection through the relay on which a byte came
+// back. Whatever failed before it, the relay path works.
+func (t *tunnel) relayAnswered(run uint64) {
+	t.mu.Lock()
+	if run == t.run {
+		t.forgetFailuresLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *tunnel) forgetFailuresLocked() {
+	t.unanswered, t.failedHost, t.otherHost = 0, "", false
+}
+
 // networkChanged lifts the retry interval and forgets a failure: both were
-// verdicts on the previous network.
+// verdicts on the previous network. So were the connections that failed
+// through the relay.
 func (t *tunnel) networkChanged() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.failedAt = time.Time{}
+	t.forgetFailuresLocked()
 	if !t.stopped && t.status == connectcore.StatusFailed {
 		t.setStatusLocked(connectcore.StatusDisconnected)
 	}
@@ -322,11 +404,29 @@ func (t *tunnel) stop() {
 	t.engine.Stop()
 }
 
-// relayedConn releases its place in the tunnel's count when it is closed.
+// relayedConn releases its place in the tunnel's count when it is closed, and
+// tells the tunnel once how the relay path served it.
 type relayedConn struct {
 	net.Conn
 	tunnel *tunnel
+	run    uint64 // the tunnel's run when it was handed out
 	once   sync.Once
+	judged atomic.Bool
+}
+
+// answered reports the first byte through the relay.
+func (c *relayedConn) answered() {
+	if c.judged.CompareAndSwap(false, true) {
+		c.tunnel.relayAnswered(c.run)
+	}
+}
+
+// failed reports that the relay path failed before any byte came back from
+// host. A connection that has answered cannot fail this way.
+func (c *relayedConn) failed(host string) {
+	if c.judged.CompareAndSwap(false, true) {
+		c.tunnel.relayFailed(c.run, host)
+	}
 }
 
 func (c *relayedConn) Close() error {

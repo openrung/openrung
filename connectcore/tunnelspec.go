@@ -139,6 +139,36 @@ func (s *Engine) DialTunnel(ctx context.Context, network, address string) (net.C
 	return active.dialer.DialContext(ctx, network, address)
 }
 
+// SuspectTunnel tells the engine that connections the host carries through
+// the promoted tunnel are failing. A host that dials through DialTunnel sees
+// a relay stop answering on its own connections well before the periodic
+// health sweeps add up to a verdict; this brings that verdict forward without
+// changing who gives it.
+//
+// The engine runs a health sweep now and, while sweeps keep failing, the
+// next ones SuspectProbeInterval apart instead of HealthProbeInterval. The
+// rest is the health monitor as it always is: HealthFailureThreshold
+// consecutive failures and a local network that is alive start a failover,
+// a local network that looks down does not, and the first sweep that passes
+// ends the suspicion. The host's report alone never retires a relay.
+//
+// It returns at once and is safe to call from any goroutine. Calls made
+// while a suspicion is already being checked are absorbed, and a call with
+// no tunnel promoted does nothing. Sweeps a suspicion starts are never closer
+// together than SuspectProbeInterval, but each call that follows a passed
+// sweep starts another: a host limits how often it reports.
+func (s *Engine) SuspectTunnel() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil || s.conn.disconnecting || s.conn.active == nil {
+		return
+	}
+	select {
+	case s.conn.suspect <- struct{}{}:
+	default:
+	}
+}
+
 // specRuntime returns the host's runtime when it takes a TunnelSpec, else nil.
 // A mobile host owns the sole runtime through MobileHost (validateMobile).
 func (s *Engine) specRuntime() SpecRuntime {

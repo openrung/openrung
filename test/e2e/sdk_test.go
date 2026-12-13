@@ -396,17 +396,21 @@ func TestSDKWSSFallbackThroughFront(t *testing.T) {
 	}
 }
 
-// The relay that carries the application's traffic dies. Requests fail until
-// the engine's health checks notice; then it moves to another relay and later
-// requests succeed through that one.
+// The relay that carries the application's traffic dies. The application's
+// own connections are the first to see it: they fail through the relay, the
+// SDK reports that to the engine, and the engine checks the relay at once
+// instead of on its next regular health check. It then moves to another relay
+// and later requests succeed through that one.
+//
+// The limit is what makes this a test of that report. Left to the regular
+// interval, three failed health checks alone take longer than it allows.
 func TestSDKRelayDiesMidSession(t *testing.T) {
-	slow(t)
 	scenario(t)
 	sdk := startSDK(t, lab.SDKAlways)
 	first := exitsFromRelay(t, sdk, "https://"+appAPI)
 
 	must(t, lab.Kill(first))
-	err := lab.Eventually(5*time.Minute, func() error {
+	err := lab.Eventually(40*time.Second, func() error {
 		if _, err := sdk.ExitIP("https://"+appAPI, 20*time.Second); err != nil {
 			return err
 		}

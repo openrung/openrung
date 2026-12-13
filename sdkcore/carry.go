@@ -188,7 +188,7 @@ type carried struct {
 
 	phase  carryPhase
 	direct net.Conn
-	relay  net.Conn
+	relay  *relayedConn
 
 	// What the application has sent on the direct path while watching, and
 	// when it first sent anything.
@@ -288,6 +288,7 @@ func (c *carried) fromApp(chunk []byte) bool {
 		_, err := relay.Write(chunk)
 		c.upstream.Unlock()
 		if err != nil {
+			c.relayFailed()
 			c.end(true)
 			return false
 		}
@@ -570,6 +571,7 @@ func (c *carried) switchToRelay() {
 	}
 	c.upstream.Unlock()
 	if err != nil {
+		c.relayFailed()
 		c.end(true)
 		return
 	}
@@ -588,9 +590,24 @@ func (c *carried) watchRelayLocked() {
 		answered := c.relayAnswered
 		c.mu.Unlock()
 		if !answered {
+			c.relayFailed()
 			c.end(true)
 		}
 	})
+}
+
+// relayFailed tells the tunnel that the relay path failed this connection
+// before a byte came back through it. A connection that has already ended
+// tells it nothing: whatever its relay side then reports follows from the
+// close, not from the relay.
+func (c *carried) relayFailed() {
+	c.mu.Lock()
+	relay := c.relay
+	report := c.phase == phaseRelay && !c.relayAnswered
+	c.mu.Unlock()
+	if report {
+		relay.failed(c.req.host)
+	}
 }
 
 // readRelay copies the response from the relay to the application.
@@ -606,6 +623,7 @@ func (c *carried) readRelay() {
 				c.relayAnswered = true
 				c.stopTimerLocked(&c.relayWatch)
 				c.mu.Unlock()
+				c.relay.answered()
 			}
 			if _, werr := c.app.Write(buffer[:n]); werr != nil {
 				c.end(true)
@@ -615,7 +633,11 @@ func (c *carried) readRelay() {
 		if err != nil {
 			// A clean end of the response closes the application's side
 			// cleanly. Anything else must not look like one.
-			c.end(!errors.Is(err, io.EOF))
+			failed := !errors.Is(err, io.EOF)
+			if failed {
+				c.relayFailed()
+			}
+			c.end(failed)
 			return
 		}
 	}

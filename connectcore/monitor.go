@@ -53,10 +53,10 @@ func (s *Engine) supervise(ctx context.Context, conn *connection, cur *candidate
 			fronts := s.livenessFronts(conn)
 			go func() {
 				defer close(done)
-				s.healthLoopWithProbe(run.ctx, port, fronts, healthFail, healthKick, probe, run.reporter)
+				s.healthLoopWithProbe(run.ctx, port, fronts, healthFail, healthKick, conn.suspect, probe, run.reporter)
 			}()
 		} else {
-			go s.healthLoopWithProbe(cur.ctx, port, s.livenessFronts(conn), healthFail, healthKick, probe, nil)
+			go s.healthLoopWithProbe(cur.ctx, port, s.livenessFronts(conn), healthFail, healthKick, conn.suspect, probe, nil)
 		}
 
 		// A lease from per-user access is renewed while this candidate lives;
@@ -431,25 +431,57 @@ func (s *Engine) reladder(ctx context.Context, conn *connection, port int, targe
 // A kick runs the next sweep immediately (the supervisor sends one on a
 // network epoch a direct path may have survived), and each sweep holds while
 // the engine is paused — resuming runs the held sweep right away.
+//
+// A suspicion (the host reports connections failing through the tunnel, see
+// SuspectTunnel) also runs a sweep now, and then keeps the sweeps
+// SuspectProbeInterval apart until one passes or the failures reach the
+// threshold. Nothing else changes: the threshold and the network-alive gate
+// decide as they do on the regular interval, and a local outage puts the
+// sweeps back on it.
 func (s *Engine) healthLoop(ctx context.Context, port int, fronts []string, failCh chan<- error, kick <-chan struct{}) {
-	s.healthLoopWithProbe(ctx, port, fronts, failCh, kick, s.healthProber(), nil)
+	s.healthLoopWithProbe(ctx, port, fronts, failCh, kick, nil, s.healthProber(), nil)
 }
 
-func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []string, failCh chan<- error, kick <-chan struct{}, probe func(context.Context, int) error, reporter *RunTelemetry) {
+func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []string, failCh chan<- error, kick, suspect <-chan struct{}, probe func(context.Context, int) error, reporter *RunTelemetry) {
 	base := s.healthTick
 	if base <= 0 {
 		base = HealthProbeInterval
 	}
-	nextDelay := func() time.Duration { return jitter(base) }
+	suspectBase := s.suspectTick
+	if suspectBase <= 0 {
+		suspectBase = SuspectProbeInterval
+	}
+	regularDelay := func() time.Duration { return jitter(base) }
 	cadence := mobileProbeCadence{base: base, allowance: base}
 	if reporter != nil {
-		nextDelay = func() time.Duration { return base*5/6 + time.Duration(rand.Int63n(int64(base/3)+1)) }
+		regularDelay = func() time.Duration { return base*5/6 + time.Duration(rand.Int63n(int64(base/3)+1)) }
 		cadence.sent, cadence.received, cadence.sampled = reporter.traffic()
+	}
+	suspected := false
+	nextDelay := func() time.Duration {
+		if suspected {
+			return jitter(suspectBase)
+		}
+		return regularDelay()
 	}
 	pass := nextDelay()
 	timer := time.NewTimer(pass)
 	defer timer.Stop()
+	stopTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	reschedule := func(delay time.Duration) {
+		stopTimer()
+		pass = delay
+		timer.Reset(delay)
+	}
 	failures := 0
+	var lastSweep time.Time
 	var recovery *networkRecoveryBudget
 	for {
 		forced := false
@@ -459,13 +491,22 @@ func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []str
 		case <-timer.C:
 		case <-kick:
 			forced = true
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
+			stopTimer()
+		case <-suspect:
+			if suspected {
+				continue
 			}
+			suspected = true
+			s.appendLog("the host reports connections failing through the tunnel; checking tunnel health now")
+			// However often the host reports, the sweeps it starts stay a
+			// short interval apart.
+			if wait := suspectBase - time.Since(lastSweep); wait > 0 {
+				reschedule(wait)
+				continue
+			}
+			stopTimer()
 		}
+		forced = forced || suspected
 		if !s.awaitResumed(ctx) {
 			return
 		}
@@ -485,12 +526,17 @@ func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []str
 		}
 
 		err := probe(ctx, port)
+		lastSweep = time.Now()
 		if err == nil {
 			if reporter != nil {
 				cadence.healthy()
 			}
 			failures = 0
 			recovery = nil
+			if suspected {
+				suspected = false
+				reschedule(nextDelay())
+			}
 			s.notify(Notice{Kind: NoticeHealthProbe, Threshold: HealthFailureThreshold})
 			continue
 		}
@@ -531,6 +577,12 @@ func (s *Engine) healthLoopWithProbe(ctx context.Context, port int, fronts []str
 				Kind: NoticeHealthProbe, Failures: notified, Threshold: HealthFailureThreshold,
 				Reason: "network looks down; assuming a local outage, not failing over",
 			})
+			if suspected {
+				// A local outage is not the tunnel's failure, and sweeping
+				// faster would not end it.
+				suspected = false
+				reschedule(nextDelay())
+			}
 			continue
 		}
 		s.notify(Notice{Kind: NoticeHealthProbe, Failures: notified, Threshold: HealthFailureThreshold})

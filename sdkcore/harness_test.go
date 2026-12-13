@@ -40,9 +40,10 @@ var testTiming = timing{
 }
 
 var testTunnelTiming = tunnelTiming{
-	idleAfter:  time.Hour,
-	waitLimit:  2 * time.Second,
-	retryAfter: time.Hour,
+	idleAfter:    time.Hour,
+	waitLimit:    2 * time.Second,
+	retryAfter:   time.Hour,
+	suspectAgain: time.Hour,
 }
 
 // backend is a destination as one path reaches it.
@@ -174,6 +175,7 @@ type fakeEngine struct {
 	stops       int
 	dialed      []string
 	network     []connectcore.NetworkState
+	suspicions  int
 	// outcome is what a connect attempt ends in.
 	outcome connectcore.Status
 	// hold, when set, keeps a connect attempt at "connecting" until closed.
@@ -275,6 +277,18 @@ func (e *fakeEngine) UpdateNetworkState(state connectcore.NetworkState) {
 	e.mu.Lock()
 	e.network = append(e.network, state)
 	e.mu.Unlock()
+}
+
+func (e *fakeEngine) SuspectTunnel() {
+	e.mu.Lock()
+	e.suspicions++
+	e.mu.Unlock()
+}
+
+func (e *fakeEngine) suspected() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.suspicions
 }
 
 func (e *fakeEngine) count() (connects, disconnects int, dialed []string) {

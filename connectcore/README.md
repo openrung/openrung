@@ -70,6 +70,14 @@ under the probe's own deadlines, is what decides a candidate. A failed probe
 is staged like the loopback one, so WSS fallback and the ladder behave the
 same with either kind of runtime.
 
+A host that carries its own connections sees a relay stop answering before
+the health sweeps, `HealthProbeInterval` apart, add up to a verdict. It
+reports that with `Engine.SuspectTunnel`: the engine sweeps at once and then
+`SuspectProbeInterval` apart until a sweep passes or `HealthFailureThreshold`
+is reached. The threshold and the network-alive gate decide as they always
+do, so the report alone never retires a relay, and a local outage puts the
+sweeps back on the regular interval.
+
 A `SpecRuntime` is proxy mode only: a connect in TUN mode fails at the
 `tunnel_runtime` stage before anything is dialed, and split-tunnel rules do
 not reach it. Mobile hosts keep their own runtime through `MobileHost`.
