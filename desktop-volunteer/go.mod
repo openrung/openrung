@@ -10,7 +10,7 @@ require (
 
 require (
 	github.com/openrung/openrung/punchcore v0.2.0 // indirect
-	github.com/openrung/openrung/wsscore v0.8.0 // indirect
+	github.com/openrung/openrung/wsscore v0.9.0 // indirect
 )
 
 require (

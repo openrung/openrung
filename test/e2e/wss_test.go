@@ -52,6 +52,44 @@ func TestWSSFallbackThroughFront(t *testing.T) {
 	}
 }
 
+// The same blocked relay, from a client that routes the whole device through
+// its tunnel. The client connects to the CDN front before its tunnel
+// interface comes up, and that connection has to stay on the user's network
+// afterwards instead of being routed into the tunnel it carries.
+func TestWSSFallbackInWholeDeviceTunnel(t *testing.T) {
+	// The client gives its tunnel interface an IPv6 address, so the kernel
+	// must have IPv6 enabled.
+	if !lab.HasIPv6() {
+		t.Skip("IPv6 is disabled: the client cannot set up its tunnel interface")
+	}
+	scenario(t)
+	wssRelay(t)
+	_, err := lab.Block("gw-user", lab.Match{Dst: lab.RelayFAddr, Proto: "tcp"}, lab.Drop)
+	must(t, err)
+
+	client, via := connect(t, "--tun", "-relay-label", lab.FoundationRelay)
+	if via != lab.FoundationRelay {
+		t.Fatalf("connected via %q, want %s", via, lab.FoundationRelay)
+	}
+	must(t, client.WaitLog("connected through WSS front "+lab.WSSFrontID, 5*time.Second))
+	err = lab.Eventually(20*time.Second, func() error {
+		exit, err := lab.FetchDirect(client.Node, "http://exit.example/ip", 5*time.Second)
+		if err != nil {
+			return err
+		}
+		if exit != lab.RelayFAddr {
+			return errExit(exit)
+		}
+		return nil
+	})
+	must(t, err)
+	body, err := lab.FetchDirect(client.Node, "https://www.example.org/hello", 20*time.Second)
+	must(t, err)
+	if want := "lab internet: www.example.org/hello"; body != want {
+		t.Fatalf("HTTPS over the tunnel interface returned %q, want %q", body, want)
+	}
+}
+
 // The same relay is reachable directly. The client must use the direct path
 // and never touch the CDN front: no ticket, no WebSocket.
 func TestWSSUnusedWhenDirectWorks(t *testing.T) {

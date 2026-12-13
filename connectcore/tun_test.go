@@ -178,10 +178,82 @@ func TestTUNConnectSkipsProxyPortAndOSProxy(t *testing.T) {
 	}
 }
 
-// The WSS bridge dials its CDN front from this process, which a full-device
-// TUN would capture into the tunnel the bridge is carrying. TUN mode must stay
-// on the direct failure instead of building that loop.
+// The WSS bridge dials its CDN front from this process. In a desktop TUN the
+// socket is pinned to its interface (wsspin.go), so a fronted relay whose
+// direct path fails is reached through its front there too, and the TUN
+// excludes no address from its routes for it.
+func TestTUNModeFallsBackToWSS(t *testing.T) {
+	if !wssPinSupported {
+		t.Skip("this system cannot pin the front connection; TestTUNModeSkipsWSSFallback covers it")
+	}
+	fronted := relayWithWSS("a", "JP", "Tokyo", "Japan", "127.0.0.10")
+	s, sink := newLadderService(t, func() []brokerapi.RelayDescriptor { return []brokerapi.RelayDescriptor{fronted} })
+	s.Elevation = permitElevation{}
+	s.FakeIPCachePath = filepath.Join(t.TempDir(), "fakeip.db")
+	if err := s.SetMode(ModeTUN); err != nil {
+		t.Fatal(err)
+	}
+	if s.wssDialControl() == nil {
+		t.Fatal("a desktop TUN dials WSS fronts without pinning the socket")
+	}
+	s.dialRelay = func(context.Context, string, int) (int64, error) {
+		return 0, errors.New("connection refused")
+	}
+	s.requestWSSTicket = func(context.Context, string, brokerapi.WSSTicketRequest, string, string) (brokerapi.WSSTicketResponse, error) {
+		return successfulWSSTicket(fronted.WSSFronts[0], "opaque-ticket"), nil
+	}
+	bridge := newFakeWSSBridge()
+	s.dialWSS = func(context.Context, string, string) (wssBridge, error) { return bridge, nil }
+	configs := make(chan []byte, 1)
+	s.TunnelRuntime = runFuncRuntime(func(ctx context.Context, config []byte) error {
+		configs <- append([]byte(nil), config...)
+		<-ctx.Done()
+		return nil
+	})
+
+	if err := s.Connect("", "", ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	waitForStatus(t, s, StatusConnected)
+	waitWSSSignal(t, bridge.started, "WSS Serve")
+	if !strings.Contains(sink.logLines(), "connected through WSS front "+fronted.WSSFronts[0].ID) {
+		t.Fatalf("no log line for the WSS front:\n%s", sink.logLines())
+	}
+
+	var generated struct {
+		Inbounds  []map[string]any `json:"inbounds"`
+		Outbounds []struct {
+			Server     string `json:"server"`
+			ServerPort int    `json:"server_port"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(<-configs, &generated); err != nil {
+		t.Fatal(err)
+	}
+	inbound := generated.Inbounds[0]
+	if inbound["type"] != "tun" || inbound["auto_route"] != true || inbound["strict_route"] != true {
+		t.Fatalf("inbound is not the TUN shape: %+v", inbound)
+	}
+	if excluded, present := inbound["route_exclude_address"]; present {
+		t.Fatalf("the WSS run excluded %v from the TUN routes", excluded)
+	}
+	if outbound := generated.Outbounds[0]; outbound.Server != bridge.host || outbound.ServerPort != bridge.port {
+		t.Fatalf("the relay outbound dials %s:%d, not the WSS bridge", outbound.Server, outbound.ServerPort)
+	}
+
+	if err := s.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, s)
+	waitWSSSignal(t, bridge.exited, "WSS exit")
+}
+
+// Where the socket cannot be pinned, a TUN must stay on the direct failure
+// instead of routing the front connection back into the tunnel it carries.
 func TestTUNModeSkipsWSSFallback(t *testing.T) {
+	if wssPinSupported {
+		t.Skip("this system pins the front connection; TestTUNModeFallsBackToWSS covers it")
+	}
 	fronted := relayWithWSS("a", "JP", "Tokyo", "Japan", "127.0.0.10")
 	s, sink := newLadderService(t, func() []brokerapi.RelayDescriptor { return []brokerapi.RelayDescriptor{fronted} })
 	s.Elevation = permitElevation{}
@@ -203,6 +275,15 @@ func TestTUNModeSkipsWSSFallback(t *testing.T) {
 	waitIdle(t, s)
 	if !strings.Contains(sink.logLines(), "TUN mode cannot use them") {
 		t.Fatalf("no log line explained the skipped WSS fallback:\n%s", sink.logLines())
+	}
+}
+
+// Outside a desktop TUN nothing captures the front connection, so it is not
+// pinned.
+func TestWSSDialControlOnlyInDesktopTUN(t *testing.T) {
+	s, _ := newLadderService(t, func() []brokerapi.RelayDescriptor { return nil })
+	if s.wssDialControl() != nil {
+		t.Fatal("proxy mode pins the WSS front connection")
 	}
 }
 

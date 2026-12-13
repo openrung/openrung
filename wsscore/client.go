@@ -70,6 +70,15 @@ type ClientOptions struct {
 	Lifecycle        LifecycleOptions
 	SocketProtector  SocketProtector
 
+	// DialControl runs on the CDN socket before it connects, after the
+	// SocketProtector, with the resolved address the socket is about to
+	// dial. It is for a host that keeps the socket out of its own
+	// device-wide tunnel without an fd protector, by binding it to the
+	// interface that reaches that address (a desktop TUN). An error fails
+	// the dial. Like the protector, it cannot be combined with a custom
+	// network dial callback.
+	DialControl func(network, address string, conn syscall.RawConn) error
+
 	// DNSServers are the host-supplied nameservers for the protected
 	// resolver (see ProtectedResolver); ignored without a SocketProtector.
 	// Empty keeps the platform resolver.
@@ -118,6 +127,9 @@ func DialClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	if opts.SocketProtector != nil && opts.WebSocketDialer != nil && opts.WebSocketDialer.NetDialContext != nil {
 		return nil, errors.New("WSS socket protector cannot be combined with custom network dial callbacks")
 	}
+	if opts.DialControl != nil && opts.WebSocketDialer != nil && opts.WebSocketDialer.NetDialContext != nil {
+		return nil, errors.New("WSS dial control cannot be combined with custom network dial callbacks")
+	}
 	tlsConfig, err := normalizedTLSConfig(opts)
 	if err != nil {
 		return nil, err
@@ -159,7 +171,7 @@ func DialClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	dialer.TLSClientConfig = tlsConfig
 	phases := &dialPhases{}
 	if dialer.NetDialContext == nil {
-		networkDialer := newNetworkDialer(handshakeTimeout, opts.SocketProtector, phases, opts.DNSServers)
+		networkDialer := newNetworkDialer(handshakeTimeout, opts.SocketProtector, opts.DialControl, phases, opts.DNSServers)
 		dialer.NetDialContext = networkDialer.DialContext
 	}
 	// Mark TCP completion on whichever network dial is in use (module default
@@ -362,6 +374,28 @@ func SocketControl(protector SocketProtector) func(network, address string, conn
 	}
 }
 
+// chainControls runs the given socket controls in order, skipping nil ones,
+// and stops at the first error. It returns nil when every control is nil.
+func chainControls(controls ...func(string, string, syscall.RawConn) error) func(string, string, syscall.RawConn) error {
+	var set []func(string, string, syscall.RawConn) error
+	for _, control := range controls {
+		if control != nil {
+			set = append(set, control)
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return func(network, address string, raw syscall.RawConn) error {
+		for _, control := range set {
+			if err := control(network, address, raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 // ProtectedResolver returns a pure-Go resolver whose own query sockets go
 // through the protector, querying the given nameservers (bare IPs default to
 // port 53). Dialer.Control alone covers only the final connection socket: the
@@ -409,10 +443,16 @@ func ProtectedResolver(protector SocketProtector, nameservers []string) *net.Res
 	}
 }
 
-func newNetworkDialer(timeout time.Duration, protector SocketProtector, phases *dialPhases, nameservers []string) *net.Dialer {
+func newNetworkDialer(
+	timeout time.Duration,
+	protector SocketProtector,
+	dialControl func(string, string, syscall.RawConn) error,
+	phases *dialPhases,
+	nameservers []string,
+) *net.Dialer {
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second, Resolver: ProtectedResolver(protector, nameservers)}
 	var protectorControl func(context.Context, string, string, syscall.RawConn) error
-	if control := SocketControl(protector); control != nil {
+	if control := chainControls(SocketControl(protector), dialControl); control != nil {
 		protectorControl = func(_ context.Context, network, address string, raw syscall.RawConn) error {
 			return control(network, address, raw)
 		}

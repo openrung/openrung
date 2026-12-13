@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/openrung/openrung/brokerapi"
@@ -178,9 +179,19 @@ func (s *Engine) wssDialer() func(context.Context, string, string) (wssBridge, e
 		return wsscore.DialClient(ctx, wsscore.ClientOptions{
 			URL: rawURL, Ticket: ticket, NativeFrontNoSNI: true,
 			SocketProtector: s.currentProtector(),
+			DialControl:     s.wssDialControl(),
 			DNSServers:      s.currentDNSServers(),
 		})
 	}
+}
+
+// wssDialControl pins the CDN socket to its interface in a desktop TUN, where
+// no protector keeps it out of the tunnel it carries (see wsspin.go).
+func (s *Engine) wssDialControl() func(string, string, syscall.RawConn) error {
+	if s.tunMode() && s.Mobile == nil {
+		return pinToRouteInterface
+	}
+	return nil
 }
 
 // wssTicketBrokerFronts places the endpoint-authenticated broker front that
@@ -401,6 +412,10 @@ func (s *Engine) attemptWSSCandidate(
 	go serveWSS(result, serveCtx, bridge)
 	s.appendLog(fmt.Sprintf("connected through WSS front %s", front.ID))
 	configInput.BridgeHost, configInput.BridgePort = ip.String(), port
+	// Nothing in the WSS path dials the relay's own address, and the CDN
+	// socket stays out of any TUN by itself: protected on mobile, pinned to
+	// its interface in a desktop TUN.
+	configInput.BridgeOwnsOuterSocket = true
 	if s.Mobile != nil {
 		result.reporter = &RunTelemetry{manager: conn.mgr, relayID: candidate.ID}
 	}
