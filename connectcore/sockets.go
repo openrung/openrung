@@ -22,6 +22,8 @@ import (
 // wsscore.SocketProtector, the fd-level shape the shared modules already
 // define for exactly this; desktop and the TUI leave it nil and every
 // construction below collapses to the exact client it built before the seam.
+// (In a desktop TUN the WSS bridge's CDN socket is kept out by binding it to
+// its interface instead; see wsspin.go.)
 //
 // Scope: the protector applies to the engine's PHYSICAL-network sockets —
 // relay discovery (the connect path and the directory/map listings alike),

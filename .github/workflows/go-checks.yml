@@ -25,7 +25,8 @@ jobs:
   # compile and run on Windows (connectcore/client/engine_windows_test.go);
   # the Ubuntu suite excludes them and the cross-build steps compile no test
   # files, so without this job those assertions would never execute in CI.
-  # Also exercise shared cache ownership with Windows' native file locks.
+  # Also exercise shared cache ownership with Windows' native file locks, and
+  # the WSS bridge's interface binding with real Winsock sockets.
   go-windows:
     runs-on: windows-latest
     steps:
@@ -45,7 +46,7 @@ jobs:
           go vet ./client/
           go test -v ./client/
           go vet .
-          go test -v -run 'Test(EngineFakeIP|FakeIPLock)' .
+          go test -v -run 'Test(EngineFakeIP|FakeIPLock|WSSInterfacePin)' .
 
       # The smoke test rewrites the runner user's proxy setting, which is
       # disposable here.

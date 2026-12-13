@@ -25,7 +25,10 @@ Reality key material or interprets payload bytes.
   does not recurse into the VPN tunnel. Protection fails closed and is
   installed before `connect(2)`. The mobile repository exposes small Android
   and iOS binding wrappers around the client API; iOS uses the dedicated
-  nil-protector constructor for PacketTunnel-owned sockets. `wsscore` also
+  nil-protector constructor for PacketTunnel-owned sockets. A host with no
+  protector can pass `DialControl` instead, which also sees the resolved
+  address before `connect(2)`; the desktop TUN binds the socket to the
+  interface that reaches it. `wsscore` also
   exports Go-native relay/test primitives and is not itself a direct gobind
   surface.
 
@@ -71,8 +74,8 @@ saying so. The distinction is observed rather than assumed: an orderly WebSocket
 close frame reaches the client through the CDN, while a lost path yields an
 abnormal closure because no close frame ever arrives. Callers must consult it
 instead of treating every session end as loss. Custom network dial callbacks cannot be combined with
-`SocketProtector`, because that could silently bypass Android socket
-protection. Custom callbacks that claim to have completed TLS are rejected
+`SocketProtector` or `DialControl`, because that could silently bypass the
+socket protection. Custom callbacks that claim to have completed TLS are rejected
 entirely, and TLS verification cannot be disabled. When
 `ClientOptions.NativeFrontNoSNI` is enabled for a native, one-label
 `*.cloudfront.net` or `*.b-cdn.net` URL, `DialClient` omits the ClientHello SNI,
