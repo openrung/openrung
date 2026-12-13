@@ -315,7 +315,9 @@ place of the quote.
   Mobile's v0.5.0 pin crosses those already-reviewed DNS differences when it pins
   v0.6.0; this PR does not regenerate or weaken their goldens.
 - Protected mobile TUN now supports WSS. Desktop's TUN WSS refusal and default
-  config/probe behavior remain unchanged. Credentials, transport selection and
+  config/probe behavior remain unchanged. (connectcore 0.19.0 later lifted
+  the desktop refusal: the WSS bridge's CDN socket is bound to its interface,
+  see `wsspin.go`.) Credentials, transport selection and
   bridge endpoints remain engine-owned.
 - Unknown readiness/path/provider errors fail locally; only explicitly classified
   remote DNS/HTTPS failures authorize fallback. This preserves native startup

@@ -14,7 +14,7 @@ require (
 	github.com/openrung/openrung/brokerapi v0.13.0
 	github.com/openrung/openrung/connectcore v0.0.0
 	github.com/openrung/openrung/punchcore v0.2.0
-	github.com/openrung/openrung/wsscore v0.8.0
+	github.com/openrung/openrung/wsscore v0.9.0
 	github.com/quic-go/quic-go v0.60.0
 	github.com/sagernet/sing v0.9.0-beta.2
 	github.com/sagernet/sing-box v1.14.0-beta.17

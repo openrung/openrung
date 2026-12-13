@@ -448,6 +448,12 @@ The generated config uses:
 - `route_exclude_address` for the literal relay IP (and, on a punched path, the
   relay's reflexive UDP IP), so the client's own connection to the relay stays
   on the real network interface instead of being routed back into the TUN.
+  A relay reached through its [WSS front](wss-fallback.md) gets no exclusion:
+  the client connects to the front before the TUN comes up, with the socket
+  bound to the interface that reaches the front (as sing-box binds its own
+  connections), so the TUN's routes cannot move it. Excluding the front's
+  address instead would take every other site on that CDN address out of the
+  tunnel.
 - VLESS Reality Vision outbound from the selected relay descriptor.
 - Route final set to the proxy outbound.
 - `-mtu` when given; otherwise 1500.

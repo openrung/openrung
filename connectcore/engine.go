@@ -1306,14 +1306,12 @@ func (s *Engine) attemptCandidate(ctx context.Context, conn *connection, cand br
 	if len(fronts) == 0 {
 		return nil, directErr
 	}
-	if s.tunMode() && s.Mobile == nil {
+	if s.tunMode() && s.Mobile == nil && !wssPinSupported {
 		// The WSS bridge dials the CDN front from this process, and a full-device
-		// TUN captures that connection into the very tunnel the bridge carries —
-		// sing-box would route it back to the loopback bridge, which would dial
-		// the front again. Only the relay's own IP (and a punched peer) can be
-		// excluded from the routes; a CDN's addresses cannot. Stay on the direct
-		// failure instead of building that loop.
-		s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but TUN mode cannot use them (the front connection would route back into the tunnel)", cand.ID))
+		// TUN would capture that connection into the very tunnel the bridge
+		// carries. Where the socket cannot be pinned to its interface (see
+		// wsspin.go), stay on the direct failure instead of building that loop.
+		s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but TUN mode cannot use them on this system (the front connection would route back into the tunnel)", cand.ID))
 		return nil, directErr
 	}
 
@@ -1339,6 +1337,15 @@ func (s *Engine) attemptCandidate(ctx context.Context, conn *connection, cand br
 			return nil, ctx.Err()
 		}
 		if _, local := localCandidateErrorStage(err); local {
+			if s.wssDialControl() != nil && isSocketProtectionFailure(err) {
+				// Desktop has no protector, so the refusal is the TUN's
+				// interface pin (wsspin.go): a limit of this system that every
+				// front would meet, not a fault of the front. Keep the direct
+				// failure and let the ladder go on, as where pinning is not
+				// supported; only a refused protector stops it.
+				s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but the front connection could not be bound to its network interface: %v", cand.ID, err))
+				return nil, markRelayFailureRecorded(directErr)
+			}
 			return nil, err
 		}
 		lastErr = err

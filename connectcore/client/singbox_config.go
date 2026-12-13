@@ -128,13 +128,14 @@ type SingBoxConfigInput struct {
 	// and loop back into the tunnel (deadlock). The loopback bridge address needs
 	// no exclusion; this peer IP does.
 	PunchPeerExcludeAddress string
-	// BridgeOwnsOuterSocket marks the bridge's outer socket as protected by
-	// the platform outside the TUN (Android VpnService.protect / iOS's
-	// tunnel-exempt provider socket), the mobile posture. While a bridge is
-	// active it suppresses every route_exclude_address: the exclusions exist
-	// only to keep an unprotected transport socket out of its own TUN, and a
-	// peer /32 exclusion on a protected transport would instead leak unrelated
-	// apps' traffic to that IP. Without an active bridge it changes nothing.
+	// BridgeOwnsOuterSocket marks the bridge's outer socket as kept outside
+	// the TUN by its owner (Android VpnService.protect, iOS's tunnel-exempt
+	// provider socket, or the desktop WSS bridge's interface binding). While
+	// a bridge is active it suppresses every route_exclude_address: the
+	// exclusions exist only to keep an unprotected transport socket out of its
+	// own TUN, and a peer /32 exclusion on a protected transport would instead
+	// leak unrelated apps' traffic to that IP. Without an active bridge it
+	// changes nothing.
 	BridgeOwnsOuterSocket bool
 	// LogLevel overrides sing-box's log level; empty keeps the original
 	// "info". Mobile release builds pass "warn" — "info" logs every flow and

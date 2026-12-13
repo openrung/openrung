@@ -76,7 +76,7 @@ func TestNetworkDialerProtectsActualSocketBeforeConnect(t *testing.T) {
 	defer listener.Close()
 
 	protector := &recordingProtector{allow: false}
-	dialer := newNetworkDialer(time.Second, protector, nil, nil)
+	dialer := newNetworkDialer(time.Second, protector, nil, nil, nil)
 	conn, err := dialer.DialContext(t.Context(), "tcp", listener.Addr().String())
 	if conn != nil {
 		_ = conn.Close()
@@ -114,6 +114,67 @@ func TestDialClientRejectsProtectorWithCustomNetworkDialer(t *testing.T) {
 		t.Fatal("custom TLS callback was allowed to bypass verified WSS TLS")
 	}
 }
+
+// The dial control sees the resolved address before the socket connects, runs
+// after the protector, and its error stops the dial.
+func TestNetworkDialerRunsDialControlAfterProtector(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var order []string
+	protector := protectorFunc(func(int32) bool {
+		order = append(order, "protector")
+		return true
+	})
+	var seen string
+	control := func(network, address string, _ syscall.RawConn) error {
+		order = append(order, "control")
+		seen = network + " " + address
+		return nil
+	}
+	conn, err := newNetworkDialer(time.Second, protector, control, nil, nil).DialContext(t.Context(), "tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	_ = conn.Close()
+	if want := "tcp4 " + listener.Addr().String(); seen != want {
+		t.Fatalf("dial control saw %q, want %q", seen, want)
+	}
+	if len(order) != 2 || order[0] != "protector" || order[1] != "control" {
+		t.Fatalf("control order = %v, want protector then control", order)
+	}
+
+	refused := errors.New("no interface reaches the address")
+	conn, err = newNetworkDialer(time.Second, nil, func(string, string, syscall.RawConn) error { return refused }, nil, nil).
+		DialContext(t.Context(), "tcp", listener.Addr().String())
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatal("socket connected after the dial control refused it")
+	}
+	if !errors.Is(err, refused) {
+		t.Fatalf("dial error = %v, want the dial control's error", err)
+	}
+}
+
+func TestDialClientRejectsDialControlWithCustomNetworkDialer(t *testing.T) {
+	_, err := DialClient(t.Context(), ClientOptions{
+		URL: "wss://edge.example" + BridgePath, Ticket: "ticket",
+		DialControl: func(string, string, syscall.RawConn) error { return nil },
+		WebSocketDialer: &websocket.Dialer{NetDialContext: func(context.Context, string, string) (net.Conn, error) {
+			panic("must not dial")
+		}},
+	})
+	if err == nil {
+		t.Fatal("custom dial callback was allowed to bypass the dial control")
+	}
+}
+
+type protectorFunc func(int32) bool
+
+func (f protectorFunc) Protect(fd int32) bool { return f(fd) }
 
 func TestIdleGuardTracksActiveStreamsAndExpiresOnce(t *testing.T) {
 	expired := make(chan struct{}, 1)
@@ -229,10 +290,10 @@ func TestProtectedResolverRoutesQuerySocketsThroughTheProtector(t *testing.T) {
 		t.Fatalf("resolver query socket never reached the protector: %v", protector.fds)
 	}
 
-	if dialer := newNetworkDialer(time.Second, protector, nil, []string{"127.0.0.1:53"}); dialer.Resolver == nil || !dialer.Resolver.PreferGo {
+	if dialer := newNetworkDialer(time.Second, protector, nil, nil, []string{"127.0.0.1:53"}); dialer.Resolver == nil || !dialer.Resolver.PreferGo {
 		t.Fatal("the WSS network dialer does not carry the protected resolver")
 	}
-	if dialer := newNetworkDialer(time.Second, protector, nil, nil); dialer.Resolver != nil {
+	if dialer := newNetworkDialer(time.Second, protector, nil, nil, nil); dialer.Resolver != nil {
 		t.Fatal("without nameservers the dialer must keep the platform resolver")
 	}
 }
@@ -244,7 +305,7 @@ func TestProtectedResolverRoutesQuerySocketsThroughTheProtector(t *testing.T) {
 // that boundary, or every hostname-front classification fails open.
 func TestIsSocketProtectionFailedSurvivesTheDNSErrorBoundary(t *testing.T) {
 	protector := &recordingProtector{allow: false}
-	dialer := newNetworkDialer(2*time.Second, protector, nil, []string{"127.0.0.1:53"})
+	dialer := newNetworkDialer(2*time.Second, protector, nil, nil, []string{"127.0.0.1:53"})
 	_, err := dialer.DialContext(t.Context(), "tcp", "openrung-protection-test.invalid:443")
 	if err == nil {
 		t.Fatal("a refused hostname dial somehow connected")
