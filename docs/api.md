@@ -1767,7 +1767,9 @@ request:
   (at most five seconds each). Any other `503` is retried once after a short
   wait. Neither moves to another front.
 - **No retry.** `403` (disabled, or enrollment refused), `404` (no such
-  endpoint) and `429` end the exchange where they were received. A `401` on
+  endpoint) and `429` end the exchange where they were received. After a
+  `404` that broker is not asked again for the rest of the session; another
+  broker that discovery falls back to still is. A `401` on
   the access request drops the refused token at once, so it is never presented
   again, and is answered by authenticating again, once per relay fetch; a
   second `401` ends the exchange.

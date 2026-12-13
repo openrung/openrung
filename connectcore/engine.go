@@ -177,13 +177,14 @@ type connection struct {
 	discoveryPrimary string
 	// accessFront is the broker front per-user access requests go to (the
 	// discovery race winner, pinned for recovery and renewal), with its Azure
-	// TLS mode; accessUnsupported records a broker without the access
-	// endpoints for the rest of the session; lease describes the credentials
-	// of the last fetch (zero when it came from the public list). All are
-	// touched only by the runConnect goroutine (see access.go).
+	// TLS mode; accessUnsupported lists the brokers (accessTokenScopeFor
+	// values) that answered they have no access endpoints, which are not
+	// asked again for the rest of the session; lease describes the
+	// credentials of the last fetch (zero when it came from the public
+	// list). All are touched only by the runConnect goroutine (see access.go).
 	accessFront       string
 	accessAzureSNI    bool
-	accessUnsupported bool
+	accessUnsupported []string
 	lease             accessLease
 	// accessOutcome is how the access path went for the latest fetch (an
 	// access_outcome token, see access_outcome.go); empty until the fetch
@@ -1184,19 +1185,17 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 	conn.publicFallback = nil
 	conn.accessOutcome = ""
 	conn.exchange = accessExchange{remaining: s.accessBudgetLimit()}
-	wantAccess := s.accessWanted(conn, target)
+	wantAccess := s.accessWanted(target)
 	if !wantAccess {
-		switch {
-		case s.installationKey() == nil:
+		if s.installationKey() == nil {
 			conn.accessOutcome = accessOutcomeNoKey
-		case conn.accessUnsupported:
-			conn.accessOutcome = accessOutcomeUnsupported
-		default:
+		} else {
 			conn.accessOutcome = accessOutcomeNotRequested
 		}
 	}
-	if wantAccess && conn.accessFront != "" {
-		fetch, ok, err := s.fetchAccess(ctx, conn, accessFront{url: conn.accessFront, azureSNI: conn.accessAzureSNI}, target)
+	pinned := accessFront{url: conn.accessFront, azureSNI: conn.accessAzureSNI}
+	if wantAccess && pinned.url != "" && !conn.accessUnsupportedAt(pinned) {
+		fetch, ok, err := s.fetchAccess(ctx, conn, pinned, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err
 		}
@@ -1221,9 +1220,16 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 	// After a recovery's pinned exchange failed, the winner is asked only if
 	// that could change anything: its broker has not settled the answer (a
 	// different broker than the pinned one always gets its own exchange), and
-	// the winner has not been asked yet.
+	// the winner has not been asked yet. A broker known to lack the access
+	// endpoints is not asked at all.
 	winner := accessFront{url: fetch.BrokerURL, azureSNI: fetch.AzureSNI}
-	if wantAccess && !conn.accessUnsupported && !conn.exchange.settledFor(winner) && !conn.exchange.asked(winner) {
+	switch {
+	case !wantAccess:
+	case conn.accessUnsupportedAt(winner):
+		if conn.accessOutcome == "" {
+			conn.accessOutcome = accessOutcomeUnsupported
+		}
+	case !conn.exchange.settledFor(winner) && !conn.exchange.asked(winner):
 		access, ok, err := s.fetchAccess(ctx, conn, winner, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err

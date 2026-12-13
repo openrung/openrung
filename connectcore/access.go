@@ -278,8 +278,8 @@ func (s *Engine) accessFronts(first accessFront) []accessFront {
 // accessWanted reports whether this connect should try per-user access. A
 // label target cannot be expressed to the broker (labels are not unique), so
 // it keeps the public list until enforcement.
-func (s *Engine) accessWanted(conn *connection, target RelayTarget) bool {
-	if s.installationKey() == nil || conn.accessUnsupported {
+func (s *Engine) accessWanted(target RelayTarget) bool {
+	if s.installationKey() == nil {
 		return false
 	}
 	return strings.TrimSpace(target.RelayID) != "" || strings.TrimSpace(target.Label) == ""
@@ -377,7 +377,7 @@ func (s *Engine) fetchAccess(ctx context.Context, conn *connection, first access
 		s.reportEnrollmentRefused()
 		return discovery.Fetch{}, false, nil
 	case errors.Is(err, errAccessUnsupported):
-		conn.accessUnsupported = true
+		conn.accessUnsupported = append(conn.accessUnsupported, accessTokenScopeFor(front.url))
 		conn.accessOutcome = accessOutcomeUnsupported
 		s.appendLog("broker does not issue per-user relay access; using the public relay list")
 		return discovery.Fetch{}, false, nil
@@ -477,6 +477,13 @@ func accessFailureOutcome(err error) string {
 		}
 	}
 	return accessOutcomeError
+}
+
+// accessUnsupportedAt reports whether the broker behind front has already
+// answered this connection that it has no access endpoints. That is a fact
+// about that broker alone: another broker discovery moves to is still asked.
+func (c *connection) accessUnsupportedAt(front accessFront) bool {
+	return slices.Contains(c.accessUnsupported, accessTokenScopeFor(front.url))
 }
 
 // runPublicFallback walks the public list after every leased candidate

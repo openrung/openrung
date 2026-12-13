@@ -959,3 +959,56 @@ func TestAccessReauthenticatesOncePerExchange(t *testing.T) {
 	_ = e.Disconnect()
 	waitIdle(t, e.Engine)
 }
+
+// A broker without the access endpoints is remembered as such for the
+// session and not asked again, but that is a fact about that broker alone:
+// when discovery moves to another broker, the exchange runs there.
+func TestAccessUnsupportedIsRememberedPerBroker(t *testing.T) {
+	relays := []brokerapi.RelayDescriptor{publicRelay("relay-a", "JP")}
+	custom := newFakeAccessBroker(t, time.Now, relays...)
+	custom.noEndpoints = true
+	e := newAccessEngine(t, custom, relays...)
+	winner := custom.srv.URL
+	e.fetchRelays = func(ctx context.Context, brokerURL string, limit int, clientID, sessionID string) (discovery.Fetch, error) {
+		return discovery.Fetch{BrokerURL: winner, Response: listOf(relays...)}, nil
+	}
+	loopback := &http.Transport{}
+	t.Cleanup(loopback.CloseIdleConnections)
+	rec := &brokerHTTPRecorder{answer: func(r *http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
+	}}
+	stubBrokerHTTP(t, e.Engine, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == hostOf(t, custom.srv.URL) {
+			return loopback.RoundTrip(r)
+		}
+		return rec.roundTrip(r)
+	})
+	fetch := func(conn *connection) {
+		t.Helper()
+		if _, _, err := e.fetchCandidates(t.Context(), conn, "https://configured.example", RelayTarget{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The custom broker answers 404 once and is not asked again.
+	conn := &connection{}
+	for range 2 {
+		fetch(conn)
+		if conn.accessOutcome != accessOutcomeUnsupported || custom.hits.Load() != 1 {
+			t.Fatalf("outcome %q after %d requests to the custom broker, want unsupported after one", conn.accessOutcome, custom.hits.Load())
+		}
+	}
+	if got := rec.requests(); len(got) != 0 {
+		t.Fatalf("requests to built-in fronts = %v, want none while discovery stays on the custom broker", got)
+	}
+
+	// Discovery moves to a built-in front: that broker is asked.
+	winner = brokerapi.DefaultBrokerURL
+	fetch(conn)
+	if got := rec.requests(); len(got) != 3 {
+		t.Fatalf("requests to built-in fronts = %v, want one per front", got)
+	}
+	if conn.accessOutcome != accessOutcomeError || custom.hits.Load() != 1 {
+		t.Fatalf("outcome %q after %d requests to the custom broker, want an error from the built-in fronts and no new request to the custom broker", conn.accessOutcome, custom.hits.Load())
+	}
+}
