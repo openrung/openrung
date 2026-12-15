@@ -295,7 +295,8 @@ func TestCredentialNodeClass(t *testing.T) {
 		{name: "empty foundation token no header", cfg: Config{}, auth: "", wantClass: relay.NodeClassVolunteer, wantOK: true},
 	}
 	for _, tc := range cases {
-		class, ok := credentialNodeClass(withAuth(tc.auth), tc.cfg)
+		auth, ok := registrationCredential(withAuth(tc.auth), tc.cfg)
+		class := auth.maxClass
 		if ok != tc.wantOK {
 			t.Errorf("%s: ok = %v, want %v", tc.name, ok, tc.wantOK)
 			continue
@@ -389,7 +390,7 @@ func TestStoreHeartbeatGuardsFoundationLease(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 
-	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, relay.NodeClassVolunteer, "", now.Add(time.Second), time.Minute); !errors.Is(err, ErrNodeClassForbidden) {
+	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, volunteerAuth, "", now.Add(time.Second), time.Minute); !errors.Is(err, ErrNodeClassForbidden) {
 		t.Fatalf("volunteer-class credential heartbeat of foundation relay: err = %v, want ErrNodeClassForbidden", err)
 	}
 	// The refused heartbeat must not have extended the lease.
@@ -401,11 +402,11 @@ func TestStoreHeartbeatGuardsFoundationLease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-register: %v", err)
 	}
-	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, relay.NodeClassFoundation, "", now.Add(time.Second), time.Minute); err != nil {
+	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, foundationAuth, "", now.Add(time.Second), time.Minute); err != nil {
 		t.Fatalf("foundation-credential heartbeat: %v", err)
 	}
 
-	if _, err := store.Heartbeat("relay_missing", "", relay.NodeClassFoundation, "", now, time.Minute); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := store.Heartbeat("relay_missing", "", foundationAuth, "", now, time.Minute); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("missing relay: err = %v, want ErrRelayNotFound", err)
 	}
 }
@@ -469,7 +470,7 @@ func TestRegisterFoundationCanRefreshOwnEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first foundation register: %v", err)
 	}
-	if _, err := store.Heartbeat(preSquat.ID, preSquat.LeaseToken, relay.NodeClassVolunteer, "", now.Add(2*time.Second), time.Minute); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := store.Heartbeat(preSquat.ID, preSquat.LeaseToken, volunteerAuth, "", now.Add(2*time.Second), time.Minute); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("pre-squatting volunteer-class relay ID survived foundation registration: %v", err)
 	}
 
@@ -481,7 +482,7 @@ func TestRegisterFoundationCanRefreshOwnEndpoint(t *testing.T) {
 	if refreshed.ID == firstFoundation.ID {
 		t.Fatal("expected foundation refresh to receive a new relay ID")
 	}
-	if _, err := store.Heartbeat(firstFoundation.ID, firstFoundation.LeaseToken, relay.NodeClassFoundation, "", now.Add(3*time.Second), time.Minute); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := store.Heartbeat(firstFoundation.ID, firstFoundation.LeaseToken, foundationAuth, "", now.Add(3*time.Second), time.Minute); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("old foundation ID survived refresh: %v", err)
 	}
 	listed, err := store.List(now.Add(3*time.Second), 10)
@@ -518,7 +519,7 @@ func TestStoreExpiredFoundationEndpointIsReclaimable(t *testing.T) {
 	if reclaimed.NodeClass != relay.NodeClassVolunteer {
 		t.Fatalf("reclaimed node_class = %q, want %q", reclaimed.NodeClass, relay.NodeClassVolunteer)
 	}
-	if _, err := store.Heartbeat(expired.ID, expired.LeaseToken, relay.NodeClassFoundation, "", now.Add(2*time.Minute), time.Minute); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := store.Heartbeat(expired.ID, expired.LeaseToken, foundationAuth, "", now.Add(2*time.Minute), time.Minute); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("expired foundation ID survived endpoint reclaim: %v", err)
 	}
 	listed, err := store.List(now.Add(2*time.Minute), 10)
@@ -546,7 +547,7 @@ func TestRegisterLiveVolunteerEndpoint(t *testing.T) {
 	}
 }
 
-func TestRegisterFromEndpointAddressReclaimsIt(t *testing.T) {
+func TestRegisterFromEndpointAddressStillRequiresIdentity(t *testing.T) {
 	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed(), RelayLeaseTTL: time.Minute})
 	at := func(r *relay.RegisterRequest) { r.PublicHost = "203.0.113.9" }
 	if rec := postRegister(t, server, signedIdentityRequest(t, identityStoreSeedA, at, time.Now()), ""); rec.Code != http.StatusCreated {
@@ -564,16 +565,20 @@ func TestRegisterFromEndpointAddressReclaimsIt(t *testing.T) {
 	httpReq.RemoteAddr = "203.0.113.9:40000"
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, httpReq)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("from the endpoint's address: %s", rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("from the endpoint's address: got %d, want 403", rec.Code)
 	}
 }
 
 func TestHubRegistrationCredential(t *testing.T) {
+	hubs, err := ParseHubRegistrations("relay.example.com:444-445=hub")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, volunteer := range []string{"", "volunteer"} {
 		server := NewServer(NewStore(), Config{
 			SigningSeed: testSigningSeed(), RegistrationToken: volunteer,
-			HubRegistrationToken: "hub", FoundationToken: "foundation",
+			HubRegistrations: hubs, FoundationToken: "foundation",
 		})
 		req := validRegisterRequest()
 		if rec := postRegister(t, server, req, "hub"); rec.Code != http.StatusForbidden {

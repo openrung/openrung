@@ -121,9 +121,8 @@ func run() error {
 	// other broker credential is refused outright (see validateAPIToken).
 	dashboardToken := os.Getenv("OPENRUNG_DASHBOARD_TOKEN")
 	apiToken := os.Getenv("OPENRUNG_API_TOKEN")
-	hubToken := os.Getenv("OPENRUNG_HUB_REGISTRATION_TOKEN")
-	if hubToken != "" && (hubToken == registrationToken || hubToken == foundationToken || hubToken == dashboardToken) {
-		return errors.New("OPENRUNG_HUB_REGISTRATION_TOKEN must differ from volunteer, foundation and dashboard tokens")
+	if os.Getenv("OPENRUNG_HUB_REGISTRATION_TOKEN") != "" {
+		return errors.New("configure OPENRUNG_HUB_REGISTRATIONS on the broker and OPENRUNG_HUB_REGISTRATION_TOKEN only on the hub")
 	}
 
 	// Fail closed on the signing key too: a missing or malformed seed must
@@ -142,16 +141,24 @@ func run() error {
 	slog.Info("relay list signing enabled", "key_id", signingKeyID)
 	// Checked after the seeds are parsed so a token that reuses signing key
 	// material is caught with the same message as a reused bearer token.
-	if err := validateAPIToken(apiToken, []namedCredential{
+	credentials := []namedCredential{
 		{name: "OPENRUNG_VOLUNTEER_TOKEN", value: registrationToken},
-		{name: "OPENRUNG_HUB_REGISTRATION_TOKEN", value: hubToken},
 		{name: "OPENRUNG_FOUNDATION_TOKEN", value: foundationToken},
 		{name: "OPENRUNG_DASHBOARD_TOKEN", value: dashboardToken},
 		canonicalSeedCredential("OPENRUNG_RELAY_SIGNING_KEY", signingSeed),
 		canonicalSeedCredential("OPENRUNG_WSS_TICKET_SIGNING_SEED", wssTicketSeed),
 		canonicalSeedCredential("OPENRUNG_USER_TOKEN_KEY", userTokenKey),
-	}); err != nil {
+	}
+	if err := validateAPIToken(apiToken, credentials); err != nil {
 		return err
+	}
+	reserved := []string{apiToken}
+	for _, credential := range credentials {
+		reserved = append(reserved, credential.value)
+	}
+	hubs, err := broker.ParseHubRegistrations(os.Getenv("OPENRUNG_HUB_REGISTRATIONS"), reserved...)
+	if err != nil {
+		return fmt.Errorf("OPENRUNG_HUB_REGISTRATIONS: %w", err)
 	}
 	geoResolver := newGeoIPResolver(*geoIPEndpoint)
 	// Inbound reachability probe of direct relays' advertised endpoints: on
@@ -200,15 +207,15 @@ func run() error {
 	}
 
 	cfg := broker.Config{
-		RegistrationToken:    registrationToken,
-		HubRegistrationToken: hubToken,
-		FoundationToken:      foundationToken,
-		RelayLeaseTTL:        *leaseTTL,
-		TelemetrySink:        telemetrySink,
-		DashboardToken:       dashboardToken,
-		Version:              buildinfo.Version(baseVersion),
-		Revision:             buildinfo.Revision(),
-		APIToken:             apiToken,
+		RegistrationToken: registrationToken,
+		HubRegistrations:  hubs,
+		FoundationToken:   foundationToken,
+		RelayLeaseTTL:     *leaseTTL,
+		TelemetrySink:     telemetrySink,
+		DashboardToken:    dashboardToken,
+		Version:           buildinfo.Version(baseVersion),
+		Revision:          buildinfo.Revision(),
+		APIToken:          apiToken,
 		// The only proxies trusted for forwarded client IPs; empty trusts none (prod: loopback Caddy).
 		TrustedProxyCIDRs:          splitAndTrim(os.Getenv("OPENRUNG_TRUSTED_PROXY_CIDRS")),
 		MaxNewRelayIDsPerIPPerDay:  maxNewRelayIDs,

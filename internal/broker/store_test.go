@@ -12,6 +12,11 @@ import (
 	"openrung/internal/relay"
 )
 
+var (
+	volunteerAuth  = registrationAuth{maxClass: relay.NodeClassVolunteer}
+	foundationAuth = registrationAuth{maxClass: relay.NodeClassFoundation}
+)
+
 func TestStorePrunesExpiredRelays(t *testing.T) {
 	store := NewStore()
 	now := time.Date(2026, 6, 9, 7, 0, 0, 0, time.UTC)
@@ -84,7 +89,7 @@ func TestHeartbeatExtendsRelayLease(t *testing.T) {
 	}
 
 	heartbeatAt := now.Add(30 * time.Second)
-	updated, err := store.Heartbeat(desc.ID, desc.LeaseToken, relay.NodeClassVolunteer, "", heartbeatAt, time.Minute)
+	updated, err := store.Heartbeat(desc.ID, desc.LeaseToken, volunteerAuth, "", heartbeatAt, time.Minute)
 	if err != nil {
 		t.Fatalf("heartbeat relay: %v", err)
 	}
@@ -105,7 +110,7 @@ func TestHeartbeatIgnoresClientIDForLegacyRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("register relay: %v", err)
 	}
-	renewed, err := store.Heartbeat(desc.ID, "", relay.NodeClassVolunteer, "0f5c2f58-5d1e-4f1a-9a52-4e8a5d2b7c11", now.Add(30*time.Second), time.Minute)
+	renewed, err := store.Heartbeat(desc.ID, "", volunteerAuth, "0f5c2f58-5d1e-4f1a-9a52-4e8a5d2b7c11", now.Add(30*time.Second), time.Minute)
 	if err != nil {
 		t.Fatalf("legacy heartbeat: %v", err)
 	}
@@ -134,7 +139,7 @@ func TestStoreDuplicateEndpointReplacesOldDescriptor(t *testing.T) {
 	if first.ID == second.ID {
 		t.Fatal("expected replacement to receive a new relay ID")
 	}
-	if _, err := store.Heartbeat(first.ID, first.LeaseToken, relay.NodeClassVolunteer, "", now.Add(2*time.Second), time.Minute); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := store.Heartbeat(first.ID, first.LeaseToken, volunteerAuth, "", now.Add(2*time.Second), time.Minute); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("expected old relay ID to be forgotten, got %v", err)
 	}
 	listed, err := store.List(now.Add(2*time.Second), 10)

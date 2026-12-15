@@ -384,7 +384,7 @@ func TestLeaseCapabilityIsRegistrationOnly(t *testing.T) {
 		t.Fatalf("legacy registration lease_capable = %v, %v", legacy.LeaseCapable, err)
 	}
 	desc := registerLeaseRelay(t, store, 'Q', "q.example.com", now)
-	renewed, err := store.Heartbeat(desc.ID, desc.LeaseToken, relay.NodeClassVolunteer, "", now.Add(time.Minute), 3*time.Minute)
+	renewed, err := store.Heartbeat(desc.ID, desc.LeaseToken, volunteerAuth, "", now.Add(time.Minute), 3*time.Minute)
 	if err != nil || !renewed.LeaseCapable {
 		t.Fatalf("heartbeat lost the capability: %v %v", renewed.LeaseCapable, err)
 	}

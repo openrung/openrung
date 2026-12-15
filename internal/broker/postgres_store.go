@@ -382,9 +382,9 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 	//
 	// Check ownership in the upsert so concurrent registrations cannot both
 	// claim a live endpoint. A volunteer can refresh its own stable ID or
-	// replace a legacy volunteer; a verified one (see EndpointVerified) can
-	// replace any volunteer. Foundation registrations can replace either
-	// class, and expired endpoints are free for reuse.
+	// replace a legacy volunteer. A scoped hub may reuse only a tunnel
+	// endpoint. Foundation registrations can replace either class, and
+	// expired endpoints are free for reuse.
 	//
 	// Identity registrations run inside a transaction so a relay moving to a
 	// new endpoint atomically abandons its old row: the id is the PRIMARY KEY,
@@ -488,7 +488,11 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		WHERE EXCLUDED.node_class = $27
 			OR relay_descriptors.expires_at <= EXCLUDED.registered_at
 			OR (relay_descriptors.node_class <> $27 AND
-				(relay_descriptors.identity_public_key = '' OR relay_descriptors.id = EXCLUDED.id OR $31::boolean))
+				CASE WHEN $31::boolean THEN
+					relay_descriptors.transport = 'tunnel' AND EXCLUDED.transport = 'tunnel'
+				ELSE
+					relay_descriptors.identity_public_key = '' OR relay_descriptors.id = EXCLUDED.id
+				END)
 		RETURNING `+descriptorColumns,
 		desc.ID,
 		desc.PublicHost,
@@ -520,7 +524,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		desc.LeaseCapable,
 		desc.OperatorContact,
 		desc.AccessHost,
-		req.EndpointVerified,
+		req.HubAuthorized,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		// The endpoint guard suppressed the update.
@@ -556,7 +560,7 @@ type pgxQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func (s *PostgresStore) Heartbeat(id, leaseToken, maxClass, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error) {
+func (s *PostgresStore) Heartbeat(id, leaseToken string, auth registrationAuth, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error) {
 	ctx, cancel := postgresOperationContext()
 	defer cancel()
 
@@ -572,25 +576,27 @@ func (s *PostgresStore) Heartbeat(id, leaseToken, maxClass, clientID string, now
 		WHERE id = $1
 			AND (identity_public_key = '' OR (lease_token <> '' AND lease_token = $2))
 			AND (node_class <> $5 OR $6)
+			AND ($8 = '' OR transport = $8)
+			AND ($8 <> 'tunnel' OR (public_host = $9 AND public_port BETWEEN $10 AND $11))
 		RETURNING `+descriptorColumns,
 		id,
 		leaseToken,
 		now,
 		now.Add(ttl),
 		relay.NodeClassFoundation,
-		maxClass == relay.NodeClassFoundation,
+		auth.maxClass == relay.NodeClassFoundation,
 		clientID,
+		auth.transport, auth.host, auth.first, auth.last,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
-		// No row updated: either the relay is gone or the guard blocked a
-		// foundation row. Distinguish so the handler can answer 403 vs 404
-		// (the 404 drives client re-registration and must stay accurate).
+		// A disallowed foundation renewal returns 403. Other misses, including
+		// endpoints outside the caller's scope, return 404 for re-registration.
 		return relay.Descriptor{}, heartbeatMissError(
 			s.pool.QueryRow(ctx, `
 				SELECT EXISTS (SELECT 1 FROM relay_descriptors WHERE id = $1),
 					EXISTS (SELECT 1 FROM relay_descriptors WHERE id = $1 AND node_class = $2)`,
 				id, relay.NodeClassFoundation),
-			maxClass,
+			auth.maxClass,
 		)
 	}
 	return desc, err

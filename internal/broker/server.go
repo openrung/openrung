@@ -31,9 +31,9 @@ const (
 
 type Config struct {
 	RegistrationToken string
-	// HubRegistrationToken, when configured, is the only credential allowed
-	// to register tunnels. It grants volunteer class only.
-	HubRegistrationToken string
+	// HubRegistrations, when configured, restricts tunnel registrations and
+	// renewals to the hub assigned to each endpoint.
+	HubRegistrations []HubRegistration
 	// FoundationToken is the privileged bearer token that authorizes
 	// registrations claiming node_class "foundation". It must differ from
 	// RegistrationToken (cmd/broker refuses to start otherwise — a shared
@@ -297,7 +297,7 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 		// Stable registrations return a bearer-like lease token. Keep it out of
 		// browser, intermediary, and edge caches on success and every error path.
 		w.Header().Set("Cache-Control", "no-store")
-		maxClass, ok := credentialNodeClass(r, cfg)
+		auth, ok := registrationCredential(r, cfg)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "missing or invalid relay registration token")
 			return
@@ -310,17 +310,12 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 			return
 		}
 
-		if cfg.HubRegistrationToken != "" {
-			isHub := bearerMatches(r, cfg.HubRegistrationToken)
-			if isHub != (req.Transport == relay.TransportTunnel) {
-				writeError(w, http.StatusForbidden, "registration credential does not authorize this transport")
-				return
-			}
+		if !auth.allows(req.Transport, req.PublicHost, req.PublicPort) {
+			writeError(w, http.StatusForbidden, "registration credential does not authorize this endpoint")
+			return
 		}
-		// The hub owns every port on its host, and a relay registering from
-		// its endpoint's own address is the one listening there.
-		req.EndpointVerified = bearerMatches(r, cfg.HubRegistrationToken) ||
-			sameIPAddress(clientIP.clientIP(r), req.PublicHost)
+		req.HubAuthorized = auth.transport == relay.TransportTunnel
+		maxClass := auth.maxClass
 
 		label, err := relay.NormalizeLabel(req.Label)
 		if err != nil {
@@ -474,7 +469,7 @@ func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger, usage
 		// A registration credential may heartbeat a relay at or below its
 		// authorized node class, so foundation relays can present the foundation
 		// token on both calls.
-		maxClass, ok := credentialNodeClass(r, cfg)
+		auth, ok := registrationCredential(r, cfg)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "missing or invalid relay registration token")
 			return
@@ -509,7 +504,7 @@ func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger, usage
 		}
 
 		now := time.Now().UTC()
-		desc, err := store.Heartbeat(id, heartbeat.LeaseToken, maxClass, heartbeat.ClientID, now, cfg.RelayLeaseTTL)
+		desc, err := store.Heartbeat(id, heartbeat.LeaseToken, auth, heartbeat.ClientID, now, cfg.RelayLeaseTTL)
 		if errors.Is(err, ErrRelayNotFound) {
 			writeError(w, http.StatusNotFound, "relay not found")
 			return
@@ -820,21 +815,6 @@ func bearerMatches(r *http.Request, token string) bool {
 	expected := "Bearer " + token
 	presented := r.Header.Get("Authorization")
 	return subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) == 1
-}
-
-// credentialNodeClass resolves the relay-registration credential to the
-// highest node class it may vouch for, or ok=false when the request is not
-// authorized at all. The foundation token is checked first: with anonymous
-// registration enabled (RegistrationToken empty) every request already passes
-// the volunteer-class check, and the foundation credential must still win.
-func credentialNodeClass(r *http.Request, cfg Config) (string, bool) {
-	if bearerMatches(r, cfg.FoundationToken) {
-		return relay.NodeClassFoundation, true
-	}
-	if bearerMatches(r, cfg.HubRegistrationToken) || authorized(r, cfg.RegistrationToken) {
-		return relay.NodeClassVolunteer, true
-	}
-	return "", false
 }
 
 // writeJSON streams v via Encode, which appends a trailing newline. Signed

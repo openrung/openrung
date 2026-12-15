@@ -68,10 +68,9 @@ type RegisterRequest struct {
 	// self-granted.
 	NodeClass string `json:"node_class,omitempty"`
 	Transport string `json:"transport,omitempty"`
-	// EndpointVerified is set by the broker, never by the wire: the request
-	// came from the endpoint's own address or carried the hub credential, so
-	// it may replace another identity's live volunteer row at that endpoint.
-	EndpointVerified bool `json:"-"`
+	// HubAuthorized is set only by the broker after matching the hub's
+	// credential, transport, public host and assigned port range.
+	HubAuthorized bool `json:"-"`
 	// PunchCapable reports that this relay can attempt a direct NAT-hole-punched
 	// path (client<->relay) via the hub's punch coordinator, bypassing the
 	// hub data path. Only tunnel-transport relays set it. Clients that do not

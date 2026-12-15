@@ -73,11 +73,25 @@ OPENRUNG_ALLOW_ANONYMOUS_REGISTRATION=true`. Because the broker fails closed at
 startup, a redeploy that forgets an inline `-e` flag crash-loops; keeping the
 opt-in in the env file means it travels with every `--env-file` recreate.
 
-To restrict tunnel registration to your hubs, set the same independent
-`OPENRUNG_HUB_REGISTRATION_TOKEN` on the broker and every hub. Use an HTTPS
-broker URL. Upgrade both components before enabling the token and coordinate
-the change across them. Direct relay authentication stays as configured above.
-Leaving the hub token unset preserves the existing shared or anonymous mode.
+To restrict tunnel registration and heartbeats, set `OPENRUNG_HUB_REGISTRATIONS`
+on the broker. Each comma-separated entry assigns one unique secret to an
+exact public host and an inclusive port range. For example, two hubs can use
+the same port range on different hosts.
+
+```dotenv
+OPENRUNG_HUB_REGISTRATIONS=hub-a.example.com:20000-20100=<token-a>,hub-b.example.com:20000-20100=<token-b>
+```
+
+Generate each secret independently with `openssl rand -hex 32`. Match the
+hub's `OPENRUNG_HUB_PUBLIC_HOST` spelling and `OPENRUNG_HUB_PORT_RANGE`.
+Bracket IPv6 literals in this list. The broker rejects overlapping ranges
+on one host, duplicate secrets and reuse of other broker credentials.
+
+Upgrade both components before enabling the list. Configure each hub with
+only its own `OPENRUNG_HUB_REGISTRATION_TOKEN` and an HTTPS broker URL.
+Coordinate the switch across all hubs. An empty list keeps shared or
+anonymous registration and requires lease expiry before a different
+identity can reuse a live identity-bound tunnel endpoint.
 
 Separately, `OPENRUNG_FOUNDATION_TOKEN` (optional) authorizes registrations
 that claim `node_class: foundation`, marking relays the foundation operates
@@ -560,7 +574,8 @@ docker inspect openrung-broker \
 
 | Variable                             | Required | Default                             | Purpose                                                        |
 | ------------------------------------ | -------- | ----------------------------------- | -------------------------------------------------------------- |
-| `OPENRUNG_VOLUNTEER_TOKEN`           | yes\*    | —                                   | Shared registration token (must match hubs/relay runtimes)     |
+| `OPENRUNG_VOLUNTEER_TOKEN`           | yes\*    | —                                   | Direct relay registration token. Also used by hubs when the list below is empty. |
+| `OPENRUNG_HUB_REGISTRATIONS` | no | — | Comma-separated `host:start-end=token` entries for tunnel registration and heartbeats |
 | `OPENRUNG_ALLOW_ANONYMOUS_REGISTRATION` | yes\* | —                                   | Set `true` to run open when no token is set (\*one of these)   |
 | `OPENRUNG_FOUNDATION_TOKEN`          | no       | —                                   | Privileged token for `node_class=foundation` registrations; must differ from the volunteer token |
 | `OPENRUNG_RELAY_SIGNING_KEY`         | yes      | —                                   | Std-base64 32-byte Ed25519 seed; signs every relay-list response |

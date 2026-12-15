@@ -928,9 +928,9 @@ alias is omitted from the examples.
 `transport` is optional and defaults to `direct`. The relay hub registers CGNAT
 volunteer-run relays with `transport: "tunnel"` and a
 `public_host`/`public_port` pointing at the hub. When the broker sets
-`OPENRUNG_HUB_REGISTRATION_TOKEN`, only that bearer can register tunnels,
-and it authorizes only volunteer-class tunnels. Direct registration keeps
-its own authentication settings.
+`OPENRUNG_HUB_REGISTRATIONS`, each hub bearer authorizes registration and
+heartbeat only for volunteer-class tunnels on its assigned public host
+and inclusive port range. Direct registration keeps its own credentials.
 
 Only tunnel registrations may advertise punch coordination. The optional
 `punch_endpoint` must be an HTTP or HTTPS origin on `public_host`. An
@@ -1050,9 +1050,9 @@ are never served through any public relay-list endpoint.
 
 A live volunteer endpoint registered with a stable identity can be refreshed
 by the same identity or replaced by an authorized foundation registration.
-So can a registration sent from the endpoint's own address or with the
-hub credential. Other registrations receive `403`. The endpoint becomes available again on
-lease expiry. When an identity re-registers from a new endpoint, its previous row
+A hub with a matching credential can also reassign a tunnel port within
+its configured range. Other identities receive `403` until the lease expires.
+When an identity re-registers from a new endpoint, its previous row
 is atomically abandoned (one row per identity). The shipped relay pins the key
 with `-identity-seed` / `OPENRUNG_IDENTITY_SEED` (base64 32-byte seed, minted
 per instance by the deploy scripts), the desktop volunteer app persists it in
