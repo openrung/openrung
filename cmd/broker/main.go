@@ -121,6 +121,10 @@ func run() error {
 	// other broker credential is refused outright (see validateAPIToken).
 	dashboardToken := os.Getenv("OPENRUNG_DASHBOARD_TOKEN")
 	apiToken := os.Getenv("OPENRUNG_API_TOKEN")
+	hubToken := os.Getenv("OPENRUNG_HUB_REGISTRATION_TOKEN")
+	if hubToken != "" && (hubToken == registrationToken || hubToken == foundationToken || hubToken == dashboardToken) {
+		return errors.New("OPENRUNG_HUB_REGISTRATION_TOKEN must differ from volunteer, foundation and dashboard tokens")
+	}
 
 	// Fail closed on the signing key too: a missing or malformed seed must
 	// crash-loop (an ordinary, visible outage) rather than serve unsigned relay
@@ -140,6 +144,7 @@ func run() error {
 	// material is caught with the same message as a reused bearer token.
 	if err := validateAPIToken(apiToken, []namedCredential{
 		{name: "OPENRUNG_VOLUNTEER_TOKEN", value: registrationToken},
+		{name: "OPENRUNG_HUB_REGISTRATION_TOKEN", value: hubToken},
 		{name: "OPENRUNG_FOUNDATION_TOKEN", value: foundationToken},
 		{name: "OPENRUNG_DASHBOARD_TOKEN", value: dashboardToken},
 		canonicalSeedCredential("OPENRUNG_RELAY_SIGNING_KEY", signingSeed),
@@ -195,14 +200,15 @@ func run() error {
 	}
 
 	cfg := broker.Config{
-		RegistrationToken: registrationToken,
-		FoundationToken:   foundationToken,
-		RelayLeaseTTL:     *leaseTTL,
-		TelemetrySink:     telemetrySink,
-		DashboardToken:    dashboardToken,
-		Version:           buildinfo.Version(baseVersion),
-		Revision:          buildinfo.Revision(),
-		APIToken:          apiToken,
+		RegistrationToken:    registrationToken,
+		HubRegistrationToken: hubToken,
+		FoundationToken:      foundationToken,
+		RelayLeaseTTL:        *leaseTTL,
+		TelemetrySink:        telemetrySink,
+		DashboardToken:       dashboardToken,
+		Version:              buildinfo.Version(baseVersion),
+		Revision:             buildinfo.Revision(),
+		APIToken:             apiToken,
 		// The only proxies trusted for forwarded client IPs; empty trusts none (prod: loopback Caddy).
 		TrustedProxyCIDRs:          splitAndTrim(os.Getenv("OPENRUNG_TRUSTED_PROXY_CIDRS")),
 		MaxNewRelayIDsPerIPPerDay:  maxNewRelayIDs,

@@ -195,7 +195,7 @@ func TestMobileCandidateConfigurationParityAndRefresh(t *testing.T) {
 			if transport == "punch" {
 				s.PunchEnabled = true
 				r.PunchCapable = true
-				r.PunchEndpoint = "https://punch.example"
+				s.PunchURL = "https://punch.example"
 				s.PunchEstablisher = func(context.Context, punchcore.HubClient, string) (*PunchPath, punchcore.PunchResult, error) {
 					return &PunchPath{Bridge: newFakeWSSBridge(), BridgeHost: "127.0.0.1", BridgePort: 43123, PeerIP: "198.51.100.1"}, punchcore.PunchResult{}, nil
 				}
@@ -509,7 +509,7 @@ func TestMobileIdentityTelemetryOwnershipAndRestart(t *testing.T) {
 			}
 			continue
 		}
-		if e.Attributes["engine"] != "connectcore" || e.Attributes["engine_version"] != "0.21.0" || e.Attributes["platform"] != "android" || e.Attributes["app_version"] != "0.3.9" || e.Attributes["device_model"] != "test" {
+		if e.Attributes["engine"] != "connectcore" || e.Attributes["engine_version"] != "0.21.1" || e.Attributes["platform"] != "android" || e.Attributes["app_version"] != "0.3.9" || e.Attributes["device_model"] != "test" {
 			t.Fatalf("release metadata %+v", e.Attributes)
 		}
 		if e.Event == "connection_ended" {

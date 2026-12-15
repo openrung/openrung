@@ -380,26 +380,17 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 	// registration is a new incarnation of the endpoint, and the handler
 	// probes it afresh before anything reads the row.
 	//
-	// The DO UPDATE WHERE guards a LIVE foundation endpoint: a foundation row
-	// may only be overwritten by another foundation-class registration.
-	// public_host:public_port is client-supplied and foundation endpoints are
-	// public in the signed list, so without this guard an anonymous
-	// registration could seize a foundation relay's row (new id, attacker's
-	// keys, downgraded class) and knock the real relay into a re-registration
-	// race. The handler already gates node_class=foundation behind the
-	// foundation token, so "EXCLUDED.node_class = foundation" can only be true
-	// for a token-authorized caller. The expires_at disjunct keeps this to
-	// live rows — an already-expired foundation row (not yet pruned) is
-	// reclaimable, matching the in-memory Store's ExpiresAt.After(now) guard.
-	// A suppressed update returns no row (pgx.ErrNoRows), which we map to
-	// ErrNodeClassForbidden.
+	// Check ownership in the upsert so concurrent registrations cannot both
+	// claim a live endpoint. A volunteer can refresh its own stable ID or
+	// replace a legacy volunteer. Foundation registrations can replace either
+	// class, and expired endpoints are free for reuse.
 	//
 	// Identity registrations run inside a transaction so a relay moving to a
 	// new endpoint atomically abandons its old row: the id is the PRIMARY KEY,
 	// so without the DELETE the insert at the new endpoint would collide with
 	// the relay's own previous row. The DELETE can only ever remove rows owned
 	// by this identity (the id is derived from the key the registrant just
-	// proved possession of), and a rollback — e.g. the foundation-endpoint
+	// proved possession of), and a rollback — e.g. the endpoint
 	// guard suppressing the upsert — preserves the old row untouched.
 	querier := pgxQuerier(s.pool)
 	if identityKey != nil {
@@ -411,7 +402,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		// A stable identity re-registering from a new endpoint abandons its old
 		// row. Tunnel relays hit this on most reconnects (the hub round-robins
 		// their public port), and the upsert below can still be refused and
-		// rolled back by the foundation-endpoint guard, so this is deliberately
+		// rolled back by the endpoint guard, so this is deliberately
 		// silent — logging here would be both noisy and, on a rollback, false.
 		if _, err := tx.Exec(ctx, `
 			DELETE FROM relay_descriptors
@@ -493,9 +484,10 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			reachability_checked_at = NULL,
 			access_reachable = false,
 			access_reachability_checked_at = NULL
-		WHERE relay_descriptors.node_class <> $27
-			OR EXCLUDED.node_class = $27
+		WHERE EXCLUDED.node_class = $27
 			OR relay_descriptors.expires_at <= EXCLUDED.registered_at
+			OR (relay_descriptors.node_class <> $27 AND
+				(relay_descriptors.identity_public_key = '' OR relay_descriptors.id = EXCLUDED.id))
 		RETURNING `+descriptorColumns,
 		desc.ID,
 		desc.PublicHost,
@@ -529,9 +521,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		desc.AccessHost,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
-		// The upsert matched an existing row but the WHERE suppressed the
-		// update: the endpoint is held by a foundation relay and this
-		// (non-foundation) registration may not take it over.
+		// The endpoint guard suppressed the update.
 		return relay.Descriptor{}, ErrNodeClassForbidden
 	}
 	if err != nil {

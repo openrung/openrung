@@ -24,8 +24,8 @@ type Config struct {
 	PortRangeEnd   int
 	// BrokerURL is the broker base URL the hub registers relays against.
 	BrokerURL string
-	// Token is the shared bearer token used both to authenticate volunteer-class
-	// relays and to authorize the hub's broker calls.
+	// Token authenticates volunteers. It also authorizes broker calls when
+	// no separate hub credential is configured.
 	Token string
 	// TLSCertPath and TLSKeyPath enable TLS on the control channel when both set.
 	TLSCertPath string

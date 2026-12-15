@@ -398,7 +398,7 @@ func (h *clientAccessHandler) writeAccess(w http.ResponseWriter, now time.Time, 
 	if relays == nil {
 		relays = []relay.Descriptor{}
 	}
-	resp := accessResponse{ListResponse: normalizeSignedRelayListTimes(relay.ListResponse{
+	resp := accessResponse{ListResponse: normalizeSignedRelayList(relay.ListResponse{
 		Count:      len(relays),
 		ServerTime: now,
 		NotAfter:   now.Add(apiNotAfterWindow),

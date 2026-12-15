@@ -54,6 +54,11 @@ OPENRUNG_HUB_ADDR=hub.example.com:9443
 OPENRUNG_VOLUNTEER_TOKEN=<same token as the hub/broker>
 ```
 
+If the broker requires `OPENRUNG_HUB_REGISTRATION_TOKEN`, configure that
+same secret on the hub and set `OPENRUNG_BROKER_URL` to an HTTPS URL.
+The hub uses this credential for registration and heartbeats. Keep it off
+volunteer relays, which continue to use their existing authentication.
+
 ### Relay-hub releases and build identity
 
 The hub is versioned independently in `cmd/relayhub/VERSION`. Release tags use

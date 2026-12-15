@@ -210,7 +210,7 @@ func setupPunchHub(t *testing.T, ttl time.Duration) (context.Context, string, st
 func establishPunch(t *testing.T, ctx context.Context, hubURL, relayID string) *punch.Establishment {
 	t.Helper()
 	dialer := &punch.Dialer{
-		Hub:     punchcore.HubClient{BaseURL: hubURL},
+		Hub:     punchcore.HubClient{BaseURL: hubURL, HTTPClient: &http.Client{Transport: &http.Transport{}}},
 		RelayID: relayID,
 		Logger:  discardLogger(),
 	}

@@ -47,8 +47,7 @@ type Registrar interface {
 	Heartbeat(ctx context.Context, relayID, leaseToken string) error
 }
 
-// brokerRegistrar registers relays over the broker's canonical HTTP API using
-// the same bearer token volunteer-class relays use.
+// brokerRegistrar registers tunneled relays over the broker's canonical HTTP API.
 type brokerRegistrar struct {
 	brokerURL string
 	token     string

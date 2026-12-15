@@ -14,6 +14,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/openrung/openrung/punchcore"
+
 	"openrung/internal/relay"
 )
 
@@ -29,14 +31,16 @@ const (
 
 type Config struct {
 	RegistrationToken string
+	// HubRegistrationToken, when configured, is the only credential allowed
+	// to register tunnels. It grants volunteer class only.
+	HubRegistrationToken string
 	// FoundationToken is the privileged bearer token that authorizes
 	// registrations claiming node_class "foundation". It must differ from
 	// RegistrationToken (cmd/broker refuses to start otherwise — a shared
 	// value would let every volunteer-token holder self-promote) and its holder
 	// can still register volunteer-class relays: the token bounds the maximum
 	// class a request may claim, it does not force one. Routine volunteer-class
-	// relay and relay-hub traffic should still use RegistrationToken so this
-	// credential stays out of the hub path.
+	// relay and relay-hub traffic use their own tokens.
 	// Empty disables foundation registration entirely.
 	FoundationToken string
 	RelayLeaseTTL   time.Duration
@@ -306,6 +310,14 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 			return
 		}
 
+		if cfg.HubRegistrationToken != "" {
+			isHub := bearerMatches(r, cfg.HubRegistrationToken)
+			if isHub != (req.Transport == relay.TransportTunnel) {
+				writeError(w, http.StatusForbidden, "registration credential does not authorize this transport")
+				return
+			}
+		}
+
 		label, err := relay.NormalizeLabel(req.Label)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -413,9 +425,7 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 			return
 		}
 		if errors.Is(err, ErrNodeClassForbidden) {
-			// The endpoint is held by a live foundation relay; a
-			// non-foundation registration may not seize it.
-			writeError(w, http.StatusForbidden, "public_host:public_port is reserved by a foundation relay")
+			writeError(w, http.StatusForbidden, "public_host:public_port is reserved by a live relay")
 			return
 		}
 		if err != nil {
@@ -686,6 +696,8 @@ func validateRegisterRequest(req relay.RegisterRequest) error {
 		return errors.New("relay_version must be at most 128 characters")
 	case len(req.PunchEndpoint) > 2*maxRegisterFieldBytes:
 		return errors.New("punch_endpoint must be at most 256 characters")
+	case !validPunchSettings(req.Transport, req.PublicHost, req.PunchCapable, req.PunchEndpoint):
+		return errors.New("punch requires tunnel transport and an HTTP(S) origin on the public hub host")
 	case !registerTextValid(req):
 		// NUL bytes and invalid UTF-8 are unstorable in Postgres text/jsonb
 		// columns and can never appear in a legitimate registration.
@@ -693,6 +705,13 @@ func validateRegisterRequest(req relay.RegisterRequest) error {
 	default:
 		return nil
 	}
+}
+
+func validPunchSettings(transport, host string, capable bool, endpoint string) bool {
+	if !capable && endpoint == "" {
+		return true
+	}
+	return transport == relay.TransportTunnel && punchcore.ValidHubOrigin(endpoint, host)
 }
 
 // sameIPAddress reports whether two hosts are IP literals naming the same
@@ -805,7 +824,7 @@ func credentialNodeClass(r *http.Request, cfg Config) (string, bool) {
 	if bearerMatches(r, cfg.FoundationToken) {
 		return relay.NodeClassFoundation, true
 	}
-	if authorized(r, cfg.RegistrationToken) {
+	if bearerMatches(r, cfg.HubRegistrationToken) || authorized(r, cfg.RegistrationToken) {
 		return relay.NodeClassVolunteer, true
 	}
 	return "", false

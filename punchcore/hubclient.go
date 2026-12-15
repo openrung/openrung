@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -13,28 +14,38 @@ import (
 
 // HubClient talks to the relay hub's punch coordinator over HTTP. The base URL is
 // the hub's punch listener (e.g. https://hub:9444), which is distinct from the
-// broker and not Cloudflare-fronted.
+// broker and not Cloudflare-fronted. A custom transport owns socket policy
+// (see HubTransport). Redirects are always disabled.
 type HubClient struct {
 	BaseURL    string
 	HTTPClient *http.Client
 }
 
-func (c HubClient) httpClient() *http.Client {
-	if c.HTTPClient != nil {
-		return c.HTTPClient
-	}
-	return &http.Client{Timeout: 10 * time.Second}
+func refuseRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
-// HardenedHTTPClient returns the hardened default used by the mobile client when
-// no coordinator pin applies: 10s timeout, redirects refused, keep-alives disabled.
+func (c HubClient) httpClient() *http.Client {
+	if c.HTTPClient == nil {
+		return HardenedHTTPClient()
+	}
+	client := *c.HTTPClient
+	client.CheckRedirect = refuseRedirect
+	if client.Transport == nil || client.Transport == http.DefaultTransport {
+		client.Transport = HardenedHTTPClient().Transport
+	}
+	return &client
+}
+
+// HardenedHTTPClient returns the public-only coordinator client used when
+// no custom transport is supplied.
 func HardenedHTTPClient() *http.Client {
+	transport := HubTransport(net.Dialer{})
+	transport.DisableKeepAlives = true
 	return &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:       10 * time.Second,
+		CheckRedirect: refuseRedirect,
+		Transport:     transport,
 	}
 }
 

@@ -740,3 +740,26 @@ func (s failingStore) ListRanked(now time.Time, limit int) ([]relay.Descriptor, 
 	}
 	return s.Store.ListRanked(now, limit)
 }
+
+func TestRegisterPunchOrigin(t *testing.T) {
+	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed()})
+	req := validRegisterRequest()
+	req.Transport = relay.TransportTunnel
+	req.PunchCapable = true
+	for _, tc := range []struct {
+		host, endpoint string
+		want           int
+	}{
+		{"hub.example", "https://hub.example:9444", http.StatusCreated},
+		{"hub.example", "", http.StatusCreated},
+		{"hub.example", "https://other.example", http.StatusBadRequest},
+		{"hub.example", "https://hub.example/other", http.StatusBadRequest},
+		{"127.0.0.1", "http://127.0.0.1", http.StatusBadRequest},
+		{"10.0.0.1", "", http.StatusBadRequest},
+	} {
+		req.PublicHost, req.PunchEndpoint = tc.host, tc.endpoint
+		if rec := postRegister(t, server, req, ""); rec.Code != tc.want {
+			t.Errorf("host %q, endpoint %q: got %d, want %d", tc.host, tc.endpoint, rec.Code, tc.want)
+		}
+	}
+}

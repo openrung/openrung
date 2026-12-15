@@ -529,3 +529,57 @@ func TestStoreExpiredFoundationEndpointIsReclaimable(t *testing.T) {
 		t.Fatalf("expected exactly the volunteer-class relay replacement, got %+v", listed)
 	}
 }
+
+func TestRegisterLiveVolunteerEndpoint(t *testing.T) {
+	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed(), FoundationToken: "foundation-token", RelayLeaseTTL: time.Minute})
+	owner := signedIdentityRequest(t, identityStoreSeedA, nil, time.Now())
+	if rec := postRegister(t, server, owner, ""); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Body.String())
+	}
+	if rec := postRegister(t, server, validRegisterRequest(), ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("legacy registration: got %d, want 403", rec.Code)
+	}
+	foundation := validRegisterRequest()
+	foundation.NodeClass = relay.NodeClassFoundation
+	if rec := postRegister(t, server, foundation, "foundation-token"); rec.Code != http.StatusCreated {
+		t.Fatalf("foundation registration: %s", rec.Body.String())
+	}
+}
+
+func TestHubRegistrationCredential(t *testing.T) {
+	for _, volunteer := range []string{"", "volunteer"} {
+		server := NewServer(NewStore(), Config{
+			SigningSeed: testSigningSeed(), RegistrationToken: volunteer,
+			HubRegistrationToken: "hub", FoundationToken: "foundation",
+		})
+		req := validRegisterRequest()
+		if rec := postRegister(t, server, req, "hub"); rec.Code != http.StatusForbidden {
+			t.Fatalf("direct with hub token: %d", rec.Code)
+		}
+		if rec := postRegister(t, server, req, volunteer); rec.Code != http.StatusCreated {
+			t.Fatalf("direct volunteer: %d", rec.Code)
+		}
+		req.Transport = relay.TransportTunnel
+		req.PublicPort++
+		if rec := postRegister(t, server, req, volunteer); rec.Code != http.StatusForbidden {
+			t.Fatalf("tunnel without hub token: %d", rec.Code)
+		}
+		req.NodeClass = relay.NodeClassFoundation
+		if rec := postRegister(t, server, req, "hub"); rec.Code != http.StatusForbidden {
+			t.Fatalf("foundation with hub token: %d", rec.Code)
+		}
+		req.NodeClass = relay.NodeClassVolunteer
+		rec := postRegister(t, server, req, "hub")
+		if rec.Code != http.StatusCreated {
+			t.Fatal(rec.Body.String())
+		}
+		desc := decodeDescriptor(t, rec)
+		heartbeat := httptest.NewRequest(http.MethodPost, "/api/v1/relays/"+desc.ID+"/heartbeat", nil)
+		heartbeat.Header.Set("Authorization", "Bearer hub")
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, heartbeat)
+		if w.Code != http.StatusOK {
+			t.Fatalf("hub heartbeat: %d", w.Code)
+		}
+	}
+}

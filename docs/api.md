@@ -927,7 +927,15 @@ alias is omitted from the examples.
 
 `transport` is optional and defaults to `direct`. The relay hub registers CGNAT
 volunteer-run relays with `transport: "tunnel"` and a
-`public_host`/`public_port` pointing at the hub; clients treat both the same.
+`public_host`/`public_port` pointing at the hub. When the broker sets
+`OPENRUNG_HUB_REGISTRATION_TOKEN`, only that bearer can register tunnels,
+and it authorizes only volunteer-class tunnels. Direct registration keeps
+its own authentication settings.
+
+Only tunnel registrations may advertise punch coordination. The optional
+`punch_endpoint` must be an HTTP or HTTPS origin on `public_host`. An
+omitted endpoint uses HTTP on that host at port 9444. Clients check the
+resolved address before connecting and refuse coordinator redirects.
 
 `node_class` records who operates the relay: `volunteer` (the default when
 omitted) for community-run hardware, or `foundation` for relays the OpenRung
@@ -936,9 +944,8 @@ claim is only accepted when the request presents the broker's
 `OPENRUNG_FOUNDATION_TOKEN` as its bearer token; any other credential claiming
 `foundation` is rejected with `403` (fail loudly, never silently downgrade).
 The foundation token bounds the claimable class without forcing it — its holder
-may still register `volunteer` relays, but routine volunteer-class relay and hub
-traffic should use the volunteer token so the privileged bearer stays out of
-the hub path. On the shipped relay executable (`cmd/relay`), presenting
+may still register `volunteer` relays. Keep this credential off the hub.
+On the shipped relay executable (`cmd/relay`), presenting
 `OPENRUNG_FOUNDATION_TOKEN` is self-contained: it **forces** direct mode,
 overriding any `auto`/`tunnel` setting, so operators do not configure the mode
 themselves and the bearer never reaches a hub probe. (The hub path would receive
@@ -1039,10 +1046,10 @@ Requests without the fields keep the legacy random-ID behavior and do not
 require a lease token on heartbeat. The identity public key and lease token
 are never served through any public relay-list endpoint.
 
-The identity grants nothing beyond ID continuity: node class is still attested
-per registration by the token, the foundation endpoint guard applies
-unchanged, and a valid proof for a different key confers no authority over an
-endpoint. When an identity re-registers from a new endpoint, its previous row
+A live volunteer endpoint registered with a stable identity can be refreshed
+by the same identity or replaced by an authorized foundation registration.
+Other registrations receive `403`. The endpoint becomes available again on
+lease expiry. When an identity re-registers from a new endpoint, its previous row
 is atomically abandoned (one row per identity). The shipped relay pins the key
 with `-identity-seed` / `OPENRUNG_IDENTITY_SEED` (base64 32-byte seed, minted
 per instance by the deploy scripts), the desktop volunteer app persists it in

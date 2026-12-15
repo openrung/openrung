@@ -164,7 +164,7 @@ func TestRegisterCapSparesKnownIdentitiesAndFoundation(t *testing.T) {
 	}
 
 	// The foundation credential is operator infrastructure and bypasses the cap.
-	foundation := registerVia(t, server, nil, func(r *http.Request) {
+	foundation := registerVia(t, server, func(r *relay.RegisterRequest) { r.PublicPort = 40100 }, func(r *http.Request) {
 		r.Header.Set("Authorization", "Bearer foundation-token")
 	})
 	if foundation.Code != http.StatusCreated {

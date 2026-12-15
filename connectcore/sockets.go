@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/openrung/openrung/brokerapi"
+	"github.com/openrung/openrung/punchcore"
 	"github.com/openrung/openrung/wsscore"
 
 	"github.com/openrung/openrung/connectcore/clienttelemetry"
@@ -115,8 +116,8 @@ func (s *Engine) protectedNetDialer(timeout time.Duration) *net.Dialer {
 }
 
 // protectedTransport is a default-shaped HTTP transport over a protected
-// dialer, for the engine's plain (non-broker) HTTP: the geo lookup and the
-// hub punch coordination, plus mobile physical liveness.
+// dialer, for the engine's plain (non-broker) HTTP: the geo lookup and mobile
+// physical liveness.
 func protectedTransport(protector wsscore.SocketProtector, dnsServers []string) *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Physical geo, punch-coordination, and liveness sockets must not inherit
@@ -204,7 +205,10 @@ func (c *protectedHTTPClients) ensure(protector wsscore.SocketProtector, dnsServ
 	}
 	// punchHTTPClient owns the timeout and the (audit-sensitive) insecure TLS
 	// shape; only the transport is ours.
-	c.punch = punchHTTPClient(punchInsecure, protectedTransport(protector, dnsServers))
+	c.punch = punchHTTPClient(punchInsecure, punchcore.HubTransport(net.Dialer{
+		Control:  wsscore.SocketControl(protector),
+		Resolver: wsscore.ProtectedResolver(protector, dnsServers),
+	}))
 	return c.broker, c.geo, c.punch
 }
 

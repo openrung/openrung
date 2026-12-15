@@ -518,3 +518,17 @@ func TestNewServerRequiresSigningSeed(t *testing.T) {
 	}()
 	NewServer(NewStore(), Config{})
 }
+
+func TestSignedListOmitsInvalidPersistedPunchSettings(t *testing.T) {
+	list := relay.ListResponse{Relays: []relay.Descriptor{
+		{Transport: relay.TransportTunnel, PublicHost: "hub.example", PunchCapable: true, PunchEndpoint: "http://other.example"},
+		{Transport: relay.TransportTunnel, PublicHost: "hub.example", PunchCapable: true, PunchEndpoint: "https://hub.example:9444"},
+	}}
+	got := normalizeSignedRelayList(list).Relays
+	if got[0].PunchCapable || got[0].PunchEndpoint != "" || !list.Relays[0].PunchCapable {
+		t.Fatal("invalid punch settings were published or source was modified")
+	}
+	if !got[1].PunchCapable || got[1].PunchEndpoint != list.Relays[1].PunchEndpoint {
+		t.Fatal("valid punch settings were lost")
+	}
+}

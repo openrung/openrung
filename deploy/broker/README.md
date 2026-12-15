@@ -73,6 +73,12 @@ OPENRUNG_ALLOW_ANONYMOUS_REGISTRATION=true`. Because the broker fails closed at
 startup, a redeploy that forgets an inline `-e` flag crash-loops; keeping the
 opt-in in the env file means it travels with every `--env-file` recreate.
 
+To restrict tunnel registration to your hubs, set the same independent
+`OPENRUNG_HUB_REGISTRATION_TOKEN` on the broker and every hub. Use an HTTPS
+broker URL. Upgrade both components before enabling the token and coordinate
+the change across them. Direct relay authentication stays as configured above.
+Leaving the hub token unset preserves the existing shared or anonymous mode.
+
 Separately, `OPENRUNG_FOUNDATION_TOKEN` (optional) authorizes registrations
 that claim `node_class: foundation`, marking relays the foundation operates
 itself apart from community volunteers in the signed relay list. It works with

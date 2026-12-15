@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/openrung/openrung/brokerapi v0.13.1
-	github.com/openrung/openrung/connectcore v0.21.0
+	github.com/openrung/openrung/connectcore v0.21.1
 	github.com/xtls/xray-core v1.260327.0
 )
 
@@ -18,7 +18,7 @@ require (
 	github.com/klauspost/compress v1.17.4 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/miekg/dns v1.1.72 // indirect
-	github.com/openrung/openrung/punchcore v0.2.0 // indirect
+	github.com/openrung/openrung/punchcore v0.2.1 // indirect
 	github.com/openrung/openrung/wsscore v0.9.0 // indirect
 	github.com/pires/go-proxyproto v0.11.0 // indirect
 	github.com/refraction-networking/utls v1.8.3-0.20260301010127-aa6edf4b11af // indirect

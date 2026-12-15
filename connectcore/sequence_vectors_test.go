@@ -337,6 +337,7 @@ func runSequenceScenario(t *testing.T, sc *sequenceScenario) sequenceExpected {
 	if sc.Script.Punch != nil {
 		reason := sc.Script.Punch.Reason
 		s.PunchEnabled = true
+		s.PunchURL = "https://hub.example"
 		s.PunchEstablisher = func(context.Context, punchcore.HubClient, string) (*PunchPath, punchcore.PunchResult, error) {
 			return nil, punchcore.PunchResult{Reason: reason}, errors.New("scripted punch failure")
 		}

@@ -174,6 +174,7 @@ func TestPunchFlappingOpensTheRecoveryCircuitAndFallsBackToTheHub(t *testing.T) 
 	fixture.PunchCapable = true
 	s, _ := newLadderService(t, func() []brokerapi.RelayDescriptor { return []brokerapi.RelayDescriptor{fixture} })
 	s.PunchEnabled = true
+	s.PunchURL = "https://hub.example"
 	s.checkNetworkAlive = func(context.Context, []string) bool { return true }
 	s.punchBreakerConfig = punchBreakerConfig{
 		initialBackoff:    time.Millisecond,
@@ -272,6 +273,7 @@ func TestTUNHealthLossesDuringNetworkOutageAreExemptFromThePunchBreaker(t *testi
 		t.Fatal(err)
 	}
 	s.PunchEnabled = true
+	s.PunchURL = "https://hub.example"
 	s.healthTick = 5 * time.Millisecond
 	s.networkRetryDelay = 2 * time.Millisecond
 	s.punchBreakerConfig = punchBreakerConfig{

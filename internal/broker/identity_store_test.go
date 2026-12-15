@@ -375,3 +375,42 @@ func TestStoreIdentityHeartbeatRotatesClientID(t *testing.T) {
 		}
 	})
 }
+
+func TestStoreLiveVolunteerEndpointOwnership(t *testing.T) {
+	runIdentityStoreTest(t, func(t *testing.T, store RelayStore) {
+		now := time.Now().UTC().Truncate(time.Second)
+		owner := signedIdentityRequest(t, identityStoreSeedA, nil, now)
+		first, err := store.Register(owner, now, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := signedIdentityRequest(t, identityStoreSeedB, func(r *relay.RegisterRequest) {
+			r.Transport = relay.TransportTunnel
+			r.PublicPort++
+		}, now)
+		second, err := store.Register(other, now, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.PublicPort = owner.PublicPort
+		for _, req := range []relay.RegisterRequest{other, validRegisterRequest(), signedIdentityRequest(t, identityStoreSeedB, nil, now)} {
+			if _, err := store.Register(req, now.Add(time.Second), time.Minute); !errors.Is(err, ErrNodeClassForbidden) {
+				t.Fatalf("register over live endpoint: %v", err)
+			}
+		}
+		// A refused move must leave both leases intact.
+		for _, d := range []relay.Descriptor{first, second} {
+			if _, err := store.Heartbeat(d.ID, d.LeaseToken, relay.NodeClassVolunteer, "", now, time.Minute); err != nil {
+				t.Fatalf("renew %s: %v", d.ID, err)
+			}
+		}
+		fresh, err := store.Register(owner, now.Add(time.Second), time.Minute)
+		if err != nil || fresh.ID != first.ID || fresh.LeaseToken == first.LeaseToken {
+			t.Fatalf("refresh live owner: %v", err)
+		}
+		reclaimed, err := store.Register(other, fresh.ExpiresAt, time.Minute)
+		if err != nil || reclaimed.ID != second.ID {
+			t.Fatalf("reuse expired endpoint: %v", err)
+		}
+	})
+}

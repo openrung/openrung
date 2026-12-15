@@ -15,13 +15,9 @@ import (
 
 var ErrRelayNotFound = errors.New("relay not found")
 
-// ErrNodeClassForbidden is returned when a registration or heartbeat would
-// act on a foundation relay without foundation authority: a non-foundation
-// registration cannot seize a foundation endpoint (Register), and a
-// non-foundation credential cannot extend a foundation lease (Heartbeat).
-// Refusing outright (rather than downgrading the row) keeps a foundation
-// label from being taken over — public relay IDs and endpoints notwithstanding
-// — and lets an orphaned label expire within one lease TTL.
+// ErrNodeClassForbidden means a volunteer-class request would replace a
+// live endpoint reserved by another identity or a foundation relay,
+// or renew a foundation lease.
 var ErrNodeClassForbidden = errors.New("registration or heartbeat is not authorized for this relay's node class")
 
 // ErrInvalidRankingWeight is returned by the ranking-weight setters for a
@@ -208,7 +204,7 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 	// current descriptor, and a successful re-registration replaces the old ID.
 	// Validate every matching row before deleting any of them so a legacy store
 	// containing duplicate rows cannot be partially modified when one of those
-	// rows is a live foundation relay.
+	// rows is reserved.
 	replacedIDs := make([]string, 0, 1)
 	var preservedGeo RelayGeo
 	var preservedGeoRegisteredAt time.Time
@@ -218,8 +214,9 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 			continue
 		}
 		if desc.NodeClass != relay.NodeClassFoundation &&
-			existing.NodeClass == relay.NodeClassFoundation &&
-			existing.ExpiresAt.After(now) {
+			existing.ExpiresAt.After(now) &&
+			(existing.NodeClass == relay.NodeClassFoundation ||
+				(existing.IdentityPublicKey != "" && existing.ID != desc.ID)) {
 			return relay.Descriptor{}, ErrNodeClassForbidden
 		}
 		replacedIDs = append(replacedIDs, existingID)
