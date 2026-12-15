@@ -16,6 +16,7 @@ func TestValidHubOrigin(t *testing.T) {
 		{"hub.example", "https://HUB.example:9444/"},
 		{"8.8.8.8", "http://8.8.8.8"},
 		{"2606:4700:4700::1111", "https://[2606:4700:4700::1111]:443"},
+		{"64:ff9b::808:808", ""}, // NAT64 form of a public IPv4 address
 	} {
 		if !ValidHubOrigin(tc.endpoint, tc.host) {
 			t.Errorf("rejected %q for %q", tc.endpoint, tc.host)

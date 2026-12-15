@@ -216,7 +216,7 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 		if desc.NodeClass != relay.NodeClassFoundation &&
 			existing.ExpiresAt.After(now) &&
 			(existing.NodeClass == relay.NodeClassFoundation ||
-				(existing.IdentityPublicKey != "" && existing.ID != desc.ID)) {
+				(existing.IdentityPublicKey != "" && existing.ID != desc.ID && !req.EndpointVerified)) {
 			return relay.Descriptor{}, ErrNodeClassForbidden
 		}
 		replacedIDs = append(replacedIDs, existingID)

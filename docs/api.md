@@ -936,6 +936,8 @@ Only tunnel registrations may advertise punch coordination. The optional
 `punch_endpoint` must be an HTTP or HTTPS origin on `public_host`. An
 omitted endpoint uses HTTP on that host at port 9444. Clients check the
 resolved address before connecting and refuse coordinator redirects.
+A registration whose punch settings do not meet this is accepted and
+listed without them.
 
 `node_class` records who operates the relay: `volunteer` (the default when
 omitted) for community-run hardware, or `foundation` for relays the OpenRung
@@ -1048,7 +1050,8 @@ are never served through any public relay-list endpoint.
 
 A live volunteer endpoint registered with a stable identity can be refreshed
 by the same identity or replaced by an authorized foundation registration.
-Other registrations receive `403`. The endpoint becomes available again on
+So can a registration sent from the endpoint's own address or with the
+hub credential. Other registrations receive `403`. The endpoint becomes available again on
 lease expiry. When an identity re-registers from a new endpoint, its previous row
 is atomically abandoned (one row per identity). The shipped relay pins the key
 with `-identity-seed` / `OPENRUNG_IDENTITY_SEED` (base64 32-byte seed, minted

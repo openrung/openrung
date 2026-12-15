@@ -83,7 +83,15 @@ var specialHubRanges = []netip.Prefix{
 
 var globalIPv6 = netip.MustParsePrefix("2000::/3")
 
+// nat64 is the well-known prefix an IPv6-only network uses to reach an IPv4
+// host; the address that matters is the IPv4 one in its last four bytes.
+var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+
 func publicHubAddress(addr netip.Addr) bool {
+	if nat64.Contains(addr) {
+		b := addr.As16()
+		addr = netip.AddrFrom4([4]byte(b[12:]))
+	}
 	if addr.Zone() != "" || !addr.IsGlobalUnicast() || addr.IsPrivate() ||
 		(addr.Is6() && !globalIPv6.Contains(addr)) {
 		return false

@@ -412,5 +412,9 @@ func TestStoreLiveVolunteerEndpointOwnership(t *testing.T) {
 		if err != nil || reclaimed.ID != second.ID {
 			t.Fatalf("reuse expired endpoint: %v", err)
 		}
+		owner.EndpointVerified = true
+		if back, err := store.Register(owner, fresh.ExpiresAt, time.Minute); err != nil || back.ID != first.ID {
+			t.Fatalf("verified registrant reclaims live endpoint: %v", err)
+		}
 	})
 }

@@ -382,7 +382,8 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 	//
 	// Check ownership in the upsert so concurrent registrations cannot both
 	// claim a live endpoint. A volunteer can refresh its own stable ID or
-	// replace a legacy volunteer. Foundation registrations can replace either
+	// replace a legacy volunteer; a verified one (see EndpointVerified) can
+	// replace any volunteer. Foundation registrations can replace either
 	// class, and expired endpoints are free for reuse.
 	//
 	// Identity registrations run inside a transaction so a relay moving to a
@@ -487,7 +488,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		WHERE EXCLUDED.node_class = $27
 			OR relay_descriptors.expires_at <= EXCLUDED.registered_at
 			OR (relay_descriptors.node_class <> $27 AND
-				(relay_descriptors.identity_public_key = '' OR relay_descriptors.id = EXCLUDED.id))
+				(relay_descriptors.identity_public_key = '' OR relay_descriptors.id = EXCLUDED.id OR $31::boolean))
 		RETURNING `+descriptorColumns,
 		desc.ID,
 		desc.PublicHost,
@@ -519,6 +520,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		desc.LeaseCapable,
 		desc.OperatorContact,
 		desc.AccessHost,
+		req.EndpointVerified,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		// The endpoint guard suppressed the update.

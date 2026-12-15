@@ -317,6 +317,10 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 				return
 			}
 		}
+		// The hub owns every port on its host, and a relay registering from
+		// its endpoint's own address is the one listening there.
+		req.EndpointVerified = bearerMatches(r, cfg.HubRegistrationToken) ||
+			sameIPAddress(clientIP.clientIP(r), req.PublicHost)
 
 		label, err := relay.NormalizeLabel(req.Label)
 		if err != nil {
@@ -360,6 +364,11 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 		if err := validateRegisterRequest(req); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		// A hub on a private or single-label host still registers its relays;
+		// they are listed without punch.
+		if !validPunchSettings(req.Transport, req.PublicHost, req.PunchCapable, req.PunchEndpoint) {
+			req.PunchCapable, req.PunchEndpoint = false, ""
 		}
 
 		now := time.Now().UTC()
@@ -696,8 +705,6 @@ func validateRegisterRequest(req relay.RegisterRequest) error {
 		return errors.New("relay_version must be at most 128 characters")
 	case len(req.PunchEndpoint) > 2*maxRegisterFieldBytes:
 		return errors.New("punch_endpoint must be at most 256 characters")
-	case !validPunchSettings(req.Transport, req.PublicHost, req.PunchCapable, req.PunchEndpoint):
-		return errors.New("punch requires tunnel transport and an HTTP(S) origin on the public hub host")
 	case !registerTextValid(req):
 		// NUL bytes and invalid UTF-8 are unstorable in Postgres text/jsonb
 		// columns and can never appear in a legitimate registration.

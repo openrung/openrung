@@ -546,6 +546,29 @@ func TestRegisterLiveVolunteerEndpoint(t *testing.T) {
 	}
 }
 
+func TestRegisterFromEndpointAddressReclaimsIt(t *testing.T) {
+	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed(), RelayLeaseTTL: time.Minute})
+	at := func(r *relay.RegisterRequest) { r.PublicHost = "203.0.113.9" }
+	if rec := postRegister(t, server, signedIdentityRequest(t, identityStoreSeedA, at, time.Now()), ""); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Body.String())
+	}
+	owner := signedIdentityRequest(t, identityStoreSeedB, at, time.Now())
+	if rec := postRegister(t, server, owner, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("from another address: got %d, want 403", rec.Code)
+	}
+	body, err := json.Marshal(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq := httptest.NewRequest(http.MethodPost, "/api/v1/relays/register", bytes.NewReader(body))
+	httpReq.RemoteAddr = "203.0.113.9:40000"
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, httpReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("from the endpoint's address: %s", rec.Body.String())
+	}
+}
+
 func TestHubRegistrationCredential(t *testing.T) {
 	for _, volunteer := range []string{"", "volunteer"} {
 		server := NewServer(NewStore(), Config{
