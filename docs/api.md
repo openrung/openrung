@@ -930,7 +930,10 @@ volunteer-run relays with `transport: "tunnel"` and a
 `public_host`/`public_port` pointing at the hub. When the broker sets
 `OPENRUNG_HUB_REGISTRATIONS`, each hub bearer authorizes registration and
 heartbeat only for volunteer-class tunnels on its assigned public host
-and inclusive port range. Direct registration keeps its own credentials.
+and inclusive port range. The broker reserves these endpoints for the
+assigned hub. Direct registrations in the range receive `403`, including
+Foundation registrations. Direct leases already in the range keep their
+current expiry and receive `404` on renewal with their usual credentials.
 
 Only tunnel registrations may advertise punch coordination. The optional
 `punch_endpoint` must be an HTTP or HTTPS origin on `public_host`. An

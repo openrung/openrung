@@ -18,7 +18,7 @@ func TestParseHubRegistrations(t *testing.T) {
 		t.Fatal("empty configuration should keep shared registration")
 	}
 	hubs, err := ParseHubRegistrations("[2001:db8::1]:1-1=first, [2001:db8::1]:2-65535=second==")
-	if err != nil || len(hubs) != 2 || hubs[0].auth.host != "2001:db8::1" || hubs[1].token != "second==" {
+	if err != nil || len(hubs) != 2 || hubs[0].host != "2001:db8::1" || hubs[1].token != "second==" {
 		t.Fatal("expected adjacent IPv6 ranges with separate credentials")
 	}
 	for _, raw := range []string{
@@ -34,7 +34,8 @@ func TestParseHubRegistrations(t *testing.T) {
 }
 
 func TestHubEndpointScope(t *testing.T) {
-	hubs, err := ParseHubRegistrations("hub.example:20000-20002=alpha,hub.example:20003-20005=beta,other.example:20000-20002=gamma")
+	hubs, err := ParseHubRegistrations("hub.example:20000-20002=alpha,hub.example:20003-20005=beta," +
+		"other.example:20000-20002=gamma,[2001:db8::1]:20005-20005=delta,192.0.2.1:20005-20005=epsilon")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,19 +88,64 @@ func TestHubEndpointScope(t *testing.T) {
 		heartbeat(old, "alpha", http.StatusNotFound)
 		heartbeat(next, "alpha", http.StatusOK)
 
-		// A hub may reuse a tunnel port, but cannot replace or renew a
-		// direct relay even if its port falls inside the configured range.
-		direct := validRegisterRequest()
-		direct.PublicHost, direct.PublicPort = "hub.example", 20001
-		d := register(direct, "volunteer", http.StatusCreated)
-		a.PublicPort = direct.PublicPort
-		register(a, "alpha", http.StatusForbidden)
-		heartbeat(d, "alpha", http.StatusNotFound)
-		heartbeat(d, "volunteer", http.StatusOK)
-		direct.PublicPort = 20002
+		// An identityless tunnel remains reserved for its assigned hub.
+		legacy := validRegisterRequest()
+		tunnel(&legacy)
+		legacy.PublicPort = 20001
+		h := register(legacy, "alpha", http.StatusCreated)
+		direct := signedIdentityRequest(t, identityStoreSeedA, func(r *relay.RegisterRequest) {
+			r.PublicHost, r.PublicPort = legacy.PublicHost, legacy.PublicPort
+			r.Transport = relay.TransportDirect
+		}, now)
+		register(direct, "volunteer", http.StatusForbidden)
+		heartbeat(h, "alpha", http.StatusOK)
+		register(legacy, "alpha", http.StatusCreated)
+
+		// The range includes unused ports, both boundaries and adjacent hubs.
+		direct = validRegisterRequest()
+		direct.PublicHost = "hub.example"
+		for _, port := range []int{20000, 20002, 20003, 20005} {
+			direct.PublicPort = port
+			register(direct, "volunteer", http.StatusForbidden)
+		}
+		for _, host := range []string{"HUB.EXAMPLE", "2001:db8:0::1", "2001:db8::1%eth0", "::ffff:192.0.2.1"} {
+			direct.PublicHost = host
+			register(direct, "volunteer", http.StatusForbidden)
+		}
+		direct.PublicHost = "hub.example"
 		direct.NodeClass = relay.NodeClassFoundation
-		register(direct, "foundation", http.StatusCreated)
-		a.PublicPort = direct.PublicPort
-		register(a, "alpha", http.StatusForbidden)
+		register(direct, "foundation", http.StatusForbidden)
+
+		// Enabling reservations leaves existing direct leases to expire.
+		volunteer := signedIdentityRequest(t, identityStoreSeedA, func(r *relay.RegisterRequest) {
+			r.PublicHost, r.PublicPort = "hub.example", 20004
+		}, now)
+		for _, tc := range []struct {
+			req       relay.RegisterRequest
+			token     string
+			hubStatus int
+		}{
+			{volunteer, "volunteer", http.StatusNotFound},
+			{direct, "foundation", http.StatusForbidden},
+		} {
+			prior, err := store.Register(tc.req, now.Add(-time.Second), 30*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			heartbeat(prior, tc.token, http.StatusNotFound)
+			heartbeat(prior, "beta", tc.hubStatus)
+			after, err := store.RelayByID(prior.ID, now)
+			if err != nil || !after.ExpiresAt.Equal(prior.ExpiresAt) {
+				t.Fatalf("reserved direct lease changed: expiry %v, want %v, err %v", after.ExpiresAt, prior.ExpiresAt, err)
+			}
+			legacy.PublicPort = tc.req.PublicPort
+			register(legacy, "beta", http.StatusForbidden)
+		}
+
+		direct.PublicPort = 20006
+		heartbeat(register(direct, "foundation", http.StatusCreated), "foundation", http.StatusOK)
+		direct.NodeClass = relay.NodeClassVolunteer
+		direct.PublicHost, direct.PublicPort = "direct.example", 20001
+		heartbeat(register(direct, "volunteer", http.StatusCreated), "volunteer", http.StatusOK)
 	})
 }

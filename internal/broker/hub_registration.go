@@ -15,7 +15,18 @@ import (
 // HubRegistration binds one broker bearer to one hub listener range.
 type HubRegistration struct {
 	token string
-	auth  registrationAuth
+	hubRange
+}
+
+type hubRange struct {
+	host        string
+	first, last int
+}
+
+func (h hubRange) matchesHost(host string) bool {
+	// A local IPv6 zone does not change the reserved public address.
+	host, _, _ = strings.Cut(host, "%")
+	return strings.EqualFold(host, h.host) || sameIPAddress(host, h.host)
 }
 
 // ParseHubRegistrations reads comma-separated host:start-end=token entries.
@@ -47,15 +58,11 @@ func ParseHubRegistrations(raw string, reserved ...string) ([]HubRegistration, e
 			if token == other.token {
 				return nil, fmt.Errorf("duplicate hub credential in entry %d", i+1)
 			}
-			a := other.auth
-			if (strings.EqualFold(host, a.host) || sameIPAddress(host, a.host)) && first <= a.last && last >= a.first {
+			if first <= other.last && last >= other.first && other.matchesHost(host) {
 				return nil, fmt.Errorf("overlapping hub port range in entry %d", i+1)
 			}
 		}
-		hubs = append(hubs, HubRegistration{token: token, auth: registrationAuth{
-			maxClass: relay.NodeClassVolunteer, transport: relay.TransportTunnel,
-			host: host, first: first, last: last,
-		}})
+		hubs = append(hubs, HubRegistration{token: token, hubRange: hubRange{host, first, last}})
 	}
 	return hubs, nil
 }
@@ -65,8 +72,8 @@ func ParseHubRegistrations(raw string, reserved ...string) ([]HubRegistration, e
 // direct credentials and hub credentials authorize separate transports.
 type registrationAuth struct {
 	maxClass, transport string
-	host                string
-	first, last         int
+	hubRange
+	reserved []hubRange
 }
 
 func (a registrationAuth) allows(transport, host string, port int) bool {
@@ -76,7 +83,15 @@ func (a registrationAuth) allows(transport, host string, port int) bool {
 	if a.transport != normalizeTransport(transport) {
 		return false
 	}
-	return a.transport != relay.TransportTunnel || (host == a.host && port >= a.first && port <= a.last)
+	if a.transport == relay.TransportTunnel {
+		return host == a.host && port >= a.first && port <= a.last
+	}
+	for _, h := range a.reserved {
+		if port >= h.first && port <= h.last && h.matchesHost(host) {
+			return false
+		}
+	}
+	return true
 }
 
 func registrationCredential(r *http.Request, cfg Config) (registrationAuth, bool) {
@@ -84,10 +99,16 @@ func registrationCredential(r *http.Request, cfg Config) (registrationAuth, bool
 	if len(cfg.HubRegistrations) > 0 {
 		for _, hub := range cfg.HubRegistrations {
 			if bearerMatches(r, hub.token) {
-				return hub.auth, true
+				return registrationAuth{
+					maxClass: relay.NodeClassVolunteer, transport: relay.TransportTunnel, hubRange: hub.hubRange,
+				}, true
 			}
 		}
 		auth.transport = relay.TransportDirect
+		auth.reserved = make([]hubRange, 0, len(cfg.HubRegistrations))
+		for _, hub := range cfg.HubRegistrations {
+			auth.reserved = append(auth.reserved, hub.hubRange)
+		}
 	}
 	// Check privileged credentials before the anonymous volunteer fallback.
 	if bearerMatches(r, cfg.FoundationToken) {

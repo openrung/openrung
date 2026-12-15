@@ -31,8 +31,8 @@ const (
 
 type Config struct {
 	RegistrationToken string
-	// HubRegistrations, when configured, restricts tunnel registrations and
-	// renewals to the hub assigned to each endpoint.
+	// HubRegistrations reserves each configured range for tunnel registration
+	// and renewal by the assigned hub.
 	HubRegistrations []HubRegistration
 	// FoundationToken is the privileged bearer token that authorizes
 	// registrations claiming node_class "foundation". It must differ from

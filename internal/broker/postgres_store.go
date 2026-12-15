@@ -564,6 +564,30 @@ func (s *PostgresStore) Heartbeat(id, leaseToken string, auth registrationAuth, 
 	ctx, cancel := postgresOperationContext()
 	defer cancel()
 
+	// Check pre-existing direct leases with the same host matching rules as
+	// registration. Pin the checked endpoint in the UPDATE in case the relay
+	// re-registers on a different endpoint between the two statements.
+	host, first, last := auth.host, auth.first, auth.last
+	if auth.transport == relay.TransportDirect {
+		var class string
+		err := s.pool.QueryRow(ctx, `
+			SELECT public_host, public_port, node_class FROM relay_descriptors WHERE id = $1`,
+			id).Scan(&host, &first, &class)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return relay.Descriptor{}, ErrRelayNotFound
+		}
+		if err != nil {
+			return relay.Descriptor{}, err
+		}
+		if class == relay.NodeClassFoundation && auth.maxClass != relay.NodeClassFoundation {
+			return relay.Descriptor{}, ErrNodeClassForbidden
+		}
+		if !auth.allows(relay.TransportDirect, host, first) {
+			return relay.Descriptor{}, ErrRelayNotFound
+		}
+		last = first
+	}
+
 	// The class guard lives inside the UPDATE's WHERE so an unauthorized
 	// heartbeat never extends the lease, not even transiently. The credential
 	// rides the same guarded UPDATE: an empty $7 keeps the stored value, and so
@@ -577,7 +601,7 @@ func (s *PostgresStore) Heartbeat(id, leaseToken string, auth registrationAuth, 
 			AND (identity_public_key = '' OR (lease_token <> '' AND lease_token = $2))
 			AND (node_class <> $5 OR $6)
 			AND ($8 = '' OR transport = $8)
-			AND ($8 <> 'tunnel' OR (public_host = $9 AND public_port BETWEEN $10 AND $11))
+			AND ($8 = '' OR (public_host = $9 AND public_port BETWEEN $10 AND $11))
 		RETURNING `+descriptorColumns,
 		id,
 		leaseToken,
@@ -586,7 +610,7 @@ func (s *PostgresStore) Heartbeat(id, leaseToken string, auth registrationAuth, 
 		relay.NodeClassFoundation,
 		auth.maxClass == relay.NodeClassFoundation,
 		clientID,
-		auth.transport, auth.host, auth.first, auth.last,
+		auth.transport, host, first, last,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		// A disallowed foundation renewal returns 403. Other misses, including

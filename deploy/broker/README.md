@@ -86,6 +86,9 @@ Generate each secret independently with `openssl rand -hex 32`. Match the
 hub's `OPENRUNG_HUB_PUBLIC_HOST` spelling and `OPENRUNG_HUB_PORT_RANGE`.
 Bracket IPv6 literals in this list. The broker rejects overlapping ranges
 on one host, duplicate secrets and reuse of other broker credentials.
+Keep direct relays, including Foundation relays, outside the configured
+host and port ranges. Each range is reserved for its assigned hub.
+Existing direct leases in a reserved range expire without renewal.
 
 Upgrade both components before enabling the list. Configure each hub with
 only its own `OPENRUNG_HUB_REGISTRATION_TOKEN` and an HTTPS broker URL.

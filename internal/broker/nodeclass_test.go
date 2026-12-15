@@ -587,8 +587,11 @@ func TestHubRegistrationCredential(t *testing.T) {
 		if rec := postRegister(t, server, req, volunteer); rec.Code != http.StatusCreated {
 			t.Fatalf("direct volunteer: %d", rec.Code)
 		}
-		req.Transport = relay.TransportTunnel
 		req.PublicPort++
+		if rec := postRegister(t, server, req, volunteer); rec.Code != http.StatusForbidden {
+			t.Fatalf("direct on a reserved hub port: %d", rec.Code)
+		}
+		req.Transport = relay.TransportTunnel
 		if rec := postRegister(t, server, req, volunteer); rec.Code != http.StatusForbidden {
 			t.Fatalf("tunnel without hub token: %d", rec.Code)
 		}
