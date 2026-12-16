@@ -91,9 +91,10 @@ type PunchOptions struct {
 	Notify func(Notice)
 
 	// HTTPClient overrides the hub coordination client. Nil keeps the
-	// insecure-aware default (see punchHTTPClient); a non-nil client is used
-	// verbatim and takes precedence over Insecure — the engine passes its
-	// socket-protected client here, built to honor its own Insecure flag.
+	// insecure-aware default (see punchHTTPClient). Custom transports must
+	// enforce the public-address dial policy of punchcore.HubTransport.
+	// The engine supplies its protected transport here. HubClient always
+	// refuses redirects.
 	HTTPClient *http.Client
 
 	// Establish is the host's punch implementation (see PunchEstablisher).
@@ -128,6 +129,11 @@ func AttemptPunch(ctx context.Context, mgr *clienttelemetry.Manager, selected br
 		if opts.Log != nil {
 			opts.Log("punch enabled but no establisher is wired; using relay hub")
 		}
+		return nil
+	}
+
+	if opts.BaseURL == "" && !punchcore.ValidHubOrigin(selected.PunchEndpoint, selected.PublicHost) {
+		mgr.Record("punch_skipped", selected.ID, map[string]string{"reason": "invalid_endpoint"}, nil)
 		return nil
 	}
 
@@ -243,7 +249,7 @@ func punchHTTPClient(insecure bool, transport *http.Transport) *http.Client {
 		return nil // punchcore.HubClient uses its default client
 	}
 	if transport == nil {
-		transport = &http.Transport{}
+		transport = punchcore.HubTransport(net.Dialer{})
 	}
 	if insecure {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec // opt-in for a self-signed hub cert; data path is independently secured

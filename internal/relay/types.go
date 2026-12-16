@@ -68,6 +68,9 @@ type RegisterRequest struct {
 	// self-granted.
 	NodeClass string `json:"node_class,omitempty"`
 	Transport string `json:"transport,omitempty"`
+	// HubAuthorized is set only by the broker after matching the hub's
+	// credential, transport, public host and assigned port range.
+	HubAuthorized bool `json:"-"`
 	// PunchCapable reports that this relay can attempt a direct NAT-hole-punched
 	// path (client<->relay) via the hub's punch coordinator, bypassing the
 	// hub data path. Only tunnel-transport relays set it. Clients that do not

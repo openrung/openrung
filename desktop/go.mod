@@ -92,7 +92,7 @@ require (
 	github.com/miekg/dns v1.1.72 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/openai/openai-go/v3 v3.26.0 // indirect
-	github.com/openrung/openrung/punchcore v0.2.0 // indirect
+	github.com/openrung/openrung/punchcore v0.2.1 // indirect
 	github.com/openrung/openrung/wsscore v0.9.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.26 // indirect
 	github.com/pion/dtls/v3 v3.1.5 // indirect

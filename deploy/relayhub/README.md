@@ -54,6 +54,11 @@ OPENRUNG_HUB_ADDR=hub.example.com:9443
 OPENRUNG_VOLUNTEER_TOKEN=<same token as the hub/broker>
 ```
 
+If the broker sets [`OPENRUNG_HUB_REGISTRATIONS`](../broker/README.md),
+set `OPENRUNG_HUB_REGISTRATION_TOKEN` to this hub's assigned secret and use
+an HTTPS `OPENRUNG_BROKER_URL`. Match the assigned public host exactly and
+use the assigned public port range. Keep the token off volunteer relays.
+
 ### Relay-hub releases and build identity
 
 The hub is versioned independently in `cmd/relayhub/VERSION`. Release tags use
@@ -159,7 +164,8 @@ flags — run `relayhub -h`). See `.env.example` for the full list. The essentia
 | `OPENRUNG_BROKER_URL`         | yes      | —              | Broker the hub registers relays with               |
 | `OPENRUNG_HUB_CONTROL_ADDR`   | no       | `:9443`        | Address dialed by volunteer-run relays              |
 | `OPENRUNG_HUB_PORT_RANGE`     | no       | `20000-20100`  | Public ports allocated to tunnels (one each)       |
-| `OPENRUNG_VOLUNTEER_TOKEN`    | yes\*    | —              | Shared auth token (must match the broker). Required: the hub refuses to start without it unless `OPENRUNG_ALLOW_ANONYMOUS_VOLUNTEERS=true` |
+| `OPENRUNG_VOLUNTEER_TOKEN`    | yes\*    | —              | Volunteer authentication. Required unless `OPENRUNG_ALLOW_ANONYMOUS_VOLUNTEERS=true`. Also used for broker calls without a separate hub credential. |
+| `OPENRUNG_HUB_REGISTRATION_TOKEN` | no | — | This hub’s assigned registration and heartbeat credential |
 | `OPENRUNG_HUB_TLS_CERT/KEY`   | no       | —              | TLS for the control channel                        |
 | `OPENRUNG_HUB_HEARTBEAT_INTERVAL` | no   | `30s`          | How often live relays are re-heartbeated           |
 | `OPENRUNG_HUB_HTTP_ADDR`      | no       | —              | HTTP API address (e.g. `:9444`) — serves the reachability prober and, with reflectors, the punch coordinator; empty disables both |

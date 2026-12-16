@@ -322,7 +322,7 @@ func TestStoreAccessHostFollowsIdentityRegistration(t *testing.T) {
 		if desc.AccessHost != testAccessHost {
 			t.Fatalf("registered access host = %q, want %q", desc.AccessHost, testAccessHost)
 		}
-		beat, err := store.Heartbeat(desc.ID, desc.LeaseToken, relay.NodeClassVolunteer, "", now.Add(10*time.Second), time.Minute)
+		beat, err := store.Heartbeat(desc.ID, desc.LeaseToken, volunteerAuth, "", now.Add(10*time.Second), time.Minute)
 		if err != nil {
 			t.Fatalf("heartbeat: %v", err)
 		}

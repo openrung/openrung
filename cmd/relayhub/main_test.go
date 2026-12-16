@@ -64,3 +64,20 @@ func TestControlListenerBadTLS(t *testing.T) {
 		t.Fatal("expected error loading missing TLS key pair")
 	}
 }
+
+func TestRegistrationToken(t *testing.T) {
+	cfg := relayhub.Config{Token: "volunteer", BrokerURL: "https://broker.example"}
+	if token, err := registrationToken(cfg, ""); err != nil || token != cfg.Token {
+		t.Fatal("expected legacy volunteer token")
+	}
+	if token, err := registrationToken(cfg, "hub"); err != nil || token != "hub" {
+		t.Fatal("expected separate broker credential")
+	}
+	if _, err := registrationToken(cfg, cfg.Token); err == nil {
+		t.Fatal("accepted a shared credential")
+	}
+	cfg.BrokerURL = "http://broker.example"
+	if _, err := registrationToken(cfg, "hub"); err == nil {
+		t.Fatal("accepted cleartext hub credential")
+	}
+}

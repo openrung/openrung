@@ -27,6 +27,8 @@ func TestHardenedHTTPClientContract(t *testing.T) {
 		t.Error("DisableKeepAlives = false, want true")
 	}
 
+	// Only this test's local server may bypass the public dial policy.
+	transport.DialContext = nil
 	// A redirect must be returned to the caller as-is, never followed.
 	var targetHits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -47,5 +49,29 @@ func TestHardenedHTTPClientContract(t *testing.T) {
 	}
 	if got := targetHits.Load(); got != 0 {
 		t.Errorf("redirect target served %d requests, want 0", got)
+	}
+}
+
+func TestHubClientRejectsRedirects(t *testing.T) {
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Write([]byte("{}"))
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusTemporaryRedirect))
+	defer source.Close()
+
+	client := source.Client()
+	hub := HubClient{BaseURL: source.URL, HTTPClient: client}
+	if _, err := hub.FetchConfig(t.Context()); err == nil {
+		t.Error("accepted a redirected config")
+	}
+	if _, err := hub.RequestPunch(t.Context(), PunchRequest{}); err == nil {
+		t.Error("accepted a redirected punch request")
+	}
+	hub.ReportResult(t.Context(), PunchResult{})
+	if hits.Load() != 0 || client.CheckRedirect != nil {
+		t.Fatal("followed a redirect or modified the caller's client")
 	}
 }

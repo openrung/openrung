@@ -92,7 +92,7 @@ func TestAttemptPunchUnwiredEstablisherIsObservable(t *testing.T) {
 	// the hub fallback must be taken, and the skip must leave a log trail
 	// (and a punch_skipped event, exercised here through the nil-safe mgr).
 	var logs []string
-	est := AttemptPunch(t.Context(), nil, brokerapi.RelayDescriptor{ID: "relay-a", PunchCapable: true}, PunchOptions{
+	est := AttemptPunch(t.Context(), nil, brokerapi.RelayDescriptor{ID: "relay-a", PublicHost: "hub.example", PunchCapable: true}, PunchOptions{
 		Enabled: true,
 		Log:     func(line string) { logs = append(logs, line) },
 	})
@@ -112,7 +112,7 @@ func TestAttemptPunchRejectsInvalidEstablishment(t *testing.T) {
 		"nil path":   nil,
 		"nil bridge": {BridgeHost: "127.0.0.1", BridgePort: 1},
 	} {
-		est := AttemptPunch(t.Context(), nil, brokerapi.RelayDescriptor{ID: "relay-a", PunchCapable: true}, PunchOptions{
+		est := AttemptPunch(t.Context(), nil, brokerapi.RelayDescriptor{ID: "relay-a", PublicHost: "hub.example", PunchCapable: true}, PunchOptions{
 			Enabled: true,
 			Notify:  func(n Notice) { notices = append(notices, n) },
 			Establish: func(context.Context, punchcore.HubClient, string) (*PunchPath, punchcore.PunchResult, error) {
@@ -143,7 +143,7 @@ func TestMaybePunchPassesEstablisherThrough(t *testing.T) {
 		called = true
 		return nil, punchcore.PunchResult{Reason: "config"}, context.Canceled
 	}
-	if est := s.maybePunch(t.Context(), &connection{}, brokerapi.RelayDescriptor{ID: "relay-a", PunchCapable: true}); est != nil {
+	if est := s.maybePunch(t.Context(), &connection{}, brokerapi.RelayDescriptor{ID: "relay-a", PublicHost: "hub.example", PunchCapable: true}); est != nil {
 		t.Fatalf("failing establisher returned a path: %+v", est)
 	}
 	if !called {
@@ -163,5 +163,37 @@ func TestMaybePunchSkipsWhenDisabledOrIncapable(t *testing.T) {
 	s2 := New()
 	if est := s2.maybePunch(t.Context(), &connection{}, brokerapi.RelayDescriptor{PunchCapable: false}); est != nil {
 		t.Fatal("punch should be skipped for a non-punch-capable relay")
+	}
+}
+
+func TestAttemptPunchSkipsInvalidDirectoryOrigin(t *testing.T) {
+	for _, r := range []brokerapi.RelayDescriptor{
+		{PublicHost: "hub.example", PunchEndpoint: "https://another.example"},
+		{PublicHost: "hub.example", PunchEndpoint: "http://127.0.0.1:9444"},
+		{PublicHost: "169.254.169.254"},
+	} {
+		r.PunchCapable = true
+		AttemptPunch(t.Context(), nil, r, PunchOptions{
+			Enabled: true,
+			Establish: func(context.Context, punchcore.HubClient, string) (*PunchPath, punchcore.PunchResult, error) {
+				t.Fatalf("unexpected establishment for %+v", r)
+				return nil, punchcore.PunchResult{}, nil
+			},
+		})
+	}
+}
+
+func TestPunchClientsRejectLocalDNSAnswers(t *testing.T) {
+	engine := New()
+	engine.SetSocketProtector(&recordingProtector{})
+	for name, client := range map[string]*http.Client{
+		"default":   punchHTTPClient(false, nil),
+		"insecure":  punchHTTPClient(true, nil),
+		"protected": engine.punchCoordinationClient(),
+	} {
+		hub := punchcore.HubClient{BaseURL: "http://localhost:9444", HTTPClient: client}
+		if _, err := hub.FetchConfig(t.Context()); err == nil || !strings.Contains(err.Error(), "requires a public address") {
+			t.Errorf("%s: expected refusal before connect, got %v", name, err)
+		}
 	}
 }

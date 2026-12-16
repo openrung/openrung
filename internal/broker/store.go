@@ -15,13 +15,9 @@ import (
 
 var ErrRelayNotFound = errors.New("relay not found")
 
-// ErrNodeClassForbidden is returned when a registration or heartbeat would
-// act on a foundation relay without foundation authority: a non-foundation
-// registration cannot seize a foundation endpoint (Register), and a
-// non-foundation credential cannot extend a foundation lease (Heartbeat).
-// Refusing outright (rather than downgrading the row) keeps a foundation
-// label from being taken over — public relay IDs and endpoints notwithstanding
-// — and lets an orphaned label expire within one lease TTL.
+// ErrNodeClassForbidden means a volunteer-class request would replace a
+// live endpoint reserved by another identity or a foundation relay,
+// or renew a foundation lease.
 var ErrNodeClassForbidden = errors.New("registration or heartbeat is not authorized for this relay's node class")
 
 // ErrInvalidRankingWeight is returned by the ranking-weight setters for a
@@ -40,7 +36,8 @@ func validateRankingWeight(weight float64) error {
 
 type RelayStore interface {
 	Register(relay.RegisterRequest, time.Time, time.Duration) (relay.Descriptor, error)
-	// Heartbeat extends a relay's lease. maxClass is the highest node class
+	// Heartbeat checks the stored endpoint against auth and extends the lease
+	// in one operation. auth.maxClass is the highest node class
 	// the caller's credential vouches for: extending a foundation relay's
 	// lease requires a foundation credential (ErrNodeClassForbidden
 	// otherwise), so a foundation label that lost its authorized registrant —
@@ -55,7 +52,7 @@ type RelayStore interface {
 	// rolling compatibility, and relay IDs are public, so honouring a
 	// credential from such a heartbeat would let any caller authorized to
 	// renew leases replace a legacy relay's UUID with one nobody accepts.
-	Heartbeat(id, leaseToken, maxClass, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error)
+	Heartbeat(id, leaseToken string, auth registrationAuth, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error)
 	UpdateGeo(id, leaseToken string, geo RelayGeo) error
 	// UpdateReachability records the outcome of an inbound probe of the
 	// relay's advertised endpoint, scoped like UpdateGeo to the registration
@@ -208,7 +205,7 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 	// current descriptor, and a successful re-registration replaces the old ID.
 	// Validate every matching row before deleting any of them so a legacy store
 	// containing duplicate rows cannot be partially modified when one of those
-	// rows is a live foundation relay.
+	// rows is reserved.
 	replacedIDs := make([]string, 0, 1)
 	var preservedGeo RelayGeo
 	var preservedGeoRegisteredAt time.Time
@@ -217,10 +214,14 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 		if existing.PublicHost != desc.PublicHost || existing.PublicPort != desc.PublicPort {
 			continue
 		}
-		if desc.NodeClass != relay.NodeClassFoundation &&
-			existing.NodeClass == relay.NodeClassFoundation &&
-			existing.ExpiresAt.After(now) {
-			return relay.Descriptor{}, ErrNodeClassForbidden
+		if desc.NodeClass != relay.NodeClassFoundation && existing.ExpiresAt.After(now) {
+			canReplace := existing.IdentityPublicKey == "" || existing.ID == desc.ID
+			if req.HubAuthorized {
+				canReplace = desc.Transport == relay.TransportTunnel && existing.Transport == relay.TransportTunnel
+			}
+			if existing.NodeClass == relay.NodeClassFoundation || !canReplace {
+				return relay.Descriptor{}, ErrNodeClassForbidden
+			}
 		}
 		replacedIDs = append(replacedIDs, existingID)
 		// Match postgres registration semantics: retain a resolved location
@@ -255,7 +256,7 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 	return cloneRelayDescriptor(desc), nil
 }
 
-func (s *Store) Heartbeat(id, leaseToken, maxClass, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error) {
+func (s *Store) Heartbeat(id, leaseToken string, auth registrationAuth, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -263,8 +264,11 @@ func (s *Store) Heartbeat(id, leaseToken, maxClass, clientID string, now time.Ti
 	if !ok {
 		return relay.Descriptor{}, ErrRelayNotFound
 	}
-	if desc.NodeClass == relay.NodeClassFoundation && maxClass != relay.NodeClassFoundation {
+	if desc.NodeClass == relay.NodeClassFoundation && auth.maxClass != relay.NodeClassFoundation {
 		return relay.Descriptor{}, ErrNodeClassForbidden
+	}
+	if !auth.allows(desc.Transport, desc.PublicHost, desc.PublicPort) {
+		return relay.Descriptor{}, ErrRelayNotFound
 	}
 	// A stable relay ID names an identity, not one registration. Require the
 	// unlisted token minted for this exact incarnation so a stale session (or a

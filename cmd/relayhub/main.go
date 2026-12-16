@@ -20,6 +20,7 @@ import (
 
 	"openrung/internal/buildinfo"
 	"openrung/internal/relayhub"
+	"openrung/internal/relayruntime"
 	"openrung/internal/tunnel"
 )
 
@@ -52,6 +53,11 @@ func run() error {
 		return errors.New("OPENRUNG_VOLUNTEER_TOKEN is empty: refusing to start an open hub where any caller can register a relay. Set OPENRUNG_VOLUNTEER_TOKEN, or set OPENRUNG_ALLOW_ANONYMOUS_VOLUNTEERS=true to run open intentionally")
 	}
 
+	brokerToken, err := registrationToken(cfg, os.Getenv("OPENRUNG_HUB_REGISTRATION_TOKEN"))
+	if err != nil {
+		return err
+	}
+
 	alloc, err := tunnel.NewPortAllocator(cfg.PortRangeStart, cfg.PortRangeEnd)
 	if err != nil {
 		return err
@@ -68,7 +74,7 @@ func run() error {
 		PublicHost:        cfg.PublicHost,
 		PublicBindHost:    cfg.PublicBindHost,
 		Allocator:         alloc,
-		Registrar:         tunnel.NewBrokerRegistrar(cfg.BrokerURL, cfg.Token, nil),
+		Registrar:         tunnel.NewBrokerRegistrar(cfg.BrokerURL, brokerToken, nil),
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 	}
@@ -162,6 +168,20 @@ func run() error {
 	}
 
 	return hub.Serve(ctx)
+}
+
+// Keep the broker-only credential out of the volunteer-facing listeners.
+func registrationToken(cfg relayhub.Config, hubToken string) (string, error) {
+	if hubToken == "" {
+		return cfg.Token, nil
+	}
+	if hubToken == cfg.Token {
+		return "", errors.New("OPENRUNG_HUB_REGISTRATION_TOKEN must differ from OPENRUNG_VOLUNTEER_TOKEN")
+	}
+	if err := relayruntime.ValidateSecureBrokerURL(cfg.BrokerURL); err != nil {
+		return "", err
+	}
+	return hubToken, nil
 }
 
 func parseConfig() (relayhub.Config, error) {

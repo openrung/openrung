@@ -85,7 +85,7 @@ func relayInventoryHandler(store RelayStore, apiToken string, s signer, withhold
 			writeError(w, http.StatusServiceUnavailable, "could not list relays")
 			return
 		}
-		normalized := normalizeSignedRelayListTimes(relay.ListResponse{
+		normalized := normalizeSignedRelayList(relay.ListResponse{
 			Count:      len(relays),
 			ServerTime: now,
 			NotAfter:   now.Add(inventoryNotAfterWindow),

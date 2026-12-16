@@ -90,7 +90,7 @@ func SigningKeyID(seed []byte) string {
 // appends a trailing newline that Marshal does not (an invisible one-byte
 // verification killer), and headers could not be set after its first write.
 func (s signer) writeSigned(w http.ResponseWriter, resp relay.ListResponse) {
-	s.writeSignedJSON(w, normalizeSignedRelayListTimes(resp))
+	s.writeSignedJSON(w, normalizeSignedRelayList(resp))
 }
 
 // writeSignedJSON is the shape-agnostic half of writeSigned, for signed
@@ -114,20 +114,24 @@ func (s signer) writeSignedJSON(w http.ResponseWriter, resp any) {
 	_, _ = w.Write(body) // identical buffer — sign-what-you-send
 }
 
-// normalizeSignedRelayListTimes narrows the public directory wire format to
-// UTC RFC 3339 at whole-second precision, which every supported client can
-// decode. It clones the descriptor slice before changing timestamps so the
-// broker retains subsecond precision for expiry checks and ranking.
-func normalizeSignedRelayListTimes(resp relay.ListResponse) relay.ListResponse {
+// normalizeSignedRelayList prepares a copy for signing. Clients receive UTC
+// RFC 3339 timestamps at whole-second precision. The store retains subsecond
+// precision for expiry checks and ranking.
+func normalizeSignedRelayList(resp relay.ListResponse) relay.ListResponse {
 	resp.ServerTime = resp.ServerTime.UTC().Truncate(time.Second)
 	resp.NotAfter = resp.NotAfter.UTC().Truncate(time.Second)
 	if resp.Relays != nil {
 		relays := make([]relay.Descriptor, len(resp.Relays))
 		copy(relays, resp.Relays)
 		for i := range relays {
-			relays[i].RegisteredAt = relays[i].RegisteredAt.UTC().Truncate(time.Second)
-			relays[i].LastHeartbeatAt = relays[i].LastHeartbeatAt.UTC().Truncate(time.Second)
-			relays[i].ExpiresAt = relays[i].ExpiresAt.UTC().Truncate(time.Second)
+			// A persisted lease can predate the current registration rules.
+			r := &relays[i]
+			if !validPunchSettings(r.Transport, r.PublicHost, r.PunchCapable, r.PunchEndpoint) {
+				r.PunchCapable, r.PunchEndpoint = false, ""
+			}
+			r.RegisteredAt = r.RegisteredAt.UTC().Truncate(time.Second)
+			r.LastHeartbeatAt = r.LastHeartbeatAt.UTC().Truncate(time.Second)
+			r.ExpiresAt = r.ExpiresAt.UTC().Truncate(time.Second)
 		}
 		resp.Relays = relays
 	}

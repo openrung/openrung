@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openrung/openrung/punchcore"
+
 	"openrung/internal/relay"
 )
 
@@ -739,4 +741,33 @@ func (s failingStore) ListRanked(now time.Time, limit int) ([]relay.Descriptor, 
 		return nil, RankingInputs{}, s.listErr
 	}
 	return s.Store.ListRanked(now, limit)
+}
+
+func TestRegisterPunchOrigin(t *testing.T) {
+	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed()})
+	req := validRegisterRequest()
+	req.Transport = relay.TransportTunnel
+	req.PunchCapable = true
+	for _, tc := range []struct {
+		host, endpoint string
+		want           int
+	}{
+		{"hub.example", "https://hub.example:9444", http.StatusCreated},
+		{"hub.example", "", http.StatusCreated},
+		{"hub.example", "https://other.example", http.StatusCreated},
+		{"hub.example", "https://hub.example/other", http.StatusCreated},
+		{"127.0.0.1", "http://127.0.0.1", http.StatusCreated},
+		{"10.0.0.1", "", http.StatusCreated},
+	} {
+		req.PublicHost, req.PunchEndpoint = tc.host, tc.endpoint
+		rec := postRegister(t, server, req, "")
+		if rec.Code != tc.want {
+			t.Errorf("host %q, endpoint %q: got %d, want %d", tc.host, tc.endpoint, rec.Code, tc.want)
+		}
+		// Invalid punch settings are dropped, not refused.
+		valid := punchcore.ValidHubOrigin(tc.endpoint, tc.host)
+		if desc := decodeDescriptor(t, rec); desc.PunchCapable != valid || (!valid && desc.PunchEndpoint != "") {
+			t.Errorf("host %q, endpoint %q: punch %v %q", tc.host, tc.endpoint, desc.PunchCapable, desc.PunchEndpoint)
+		}
+	}
 }
