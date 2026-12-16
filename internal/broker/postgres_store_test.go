@@ -683,6 +683,56 @@ func TestPostgresStoreLateTerminalDoesNotEndLiveSession(t *testing.T) {
 	}
 }
 
+// TestPostgresStoreDelayedTerminalKeepsLaterTerminal pins a terminal event
+// written after a later one for the same session: the session keeps the
+// later event's time and, when the delayed event names a relay, its own relay
+// and client.
+func TestPostgresStoreDelayedTerminalKeepsLaterTerminal(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	newerStore := newTestPostgresStore(t)
+	olderStore := newTestPostgresStore(t)
+	earlier := registerPostgresRelayForRanking(t, newerStore, now, "earlier-end.example.com", 8, 20)
+	later := registerPostgresRelayForRanking(t, newerStore, now, "later-end.example.com", 8, 20)
+
+	terminal := func(at time.Time, eventName, sessionID, clientID, relayID string) TelemetryRecord {
+		return TelemetryRecord{ReceivedAt: at, Event: TelemetryEvent{
+			EventID:    eventName + "-" + sessionID + "-" + at.Format("150405"),
+			Event:      eventName,
+			OccurredAt: at,
+			ClientID:   clientID,
+			SessionID:  sessionID,
+			RelayID:    relayID,
+		}}
+	}
+	// Each session's last heartbeat precedes both terminal events, so only
+	// the order of the two terminal events is in question.
+	heartbeat := func(sessionID string) TelemetryRecord {
+		record := relayHeartbeatRecord(now, later.ID, sessionID)
+		record.Event.ClientID = "client-later"
+		return record
+	}
+	laterAt := now.Add(time.Minute)
+	earlierAt := now.Add(30 * time.Second)
+
+	recordAndFlushRelayTelemetry(t, newerStore, laterAt,
+		heartbeat("with-relay"), heartbeat("without-relay"),
+		terminal(laterAt, "connection_ended", "with-relay", "client-later", later.ID),
+		terminal(laterAt, "tunnel_stopped", "without-relay", "client-later", ""))
+	recordAndFlushRelayTelemetry(t, olderStore, laterAt,
+		terminal(earlierAt, "connection_failed", "with-relay", "client-earlier", earlier.ID),
+		terminal(earlierAt, "tunnel_stopped", "without-relay", "client-earlier", ""))
+
+	for _, sessionID := range []string{"with-relay", "without-relay"} {
+		clientID, relayID, _, terminalAt := postgresRelaySession(t, newerStore, sessionID)
+		if terminalAt == nil || !terminalAt.Equal(laterAt) {
+			t.Fatalf("%s: terminal = %v, want the later event's %s", sessionID, terminalAt, laterAt)
+		}
+		if relayID != later.ID || clientID != "client-later" {
+			t.Fatalf("%s: relay %s client %s, want the later event's relay %s client client-later", sessionID, relayID, clientID, later.ID)
+		}
+	}
+}
+
 // TestRelayTelemetryBufferIsBounded pins the cap on writes buffered while
 // Postgres is away: the oldest go first. It needs no database, since an
 // upload never touches one.

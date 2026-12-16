@@ -1351,19 +1351,18 @@ func queueMetric(batch *relayTelemetryOps, eventID, relayID string, observedAt t
 	)
 }
 
-// relaySessionTerminalMerge is the terminal_at a terminal event leaves on a
-// session that already has a row. A session that is live with a heartbeat
-// later than the event stays live: applied in event order, that heartbeat
-// would have cleared this terminal (see the heartbeat upsert). Otherwise the
-// latest terminal wins.
-const relaySessionTerminalMerge = `CASE
-				WHEN relay_sessions.terminal_at IS NULL
-					AND EXCLUDED.terminal_at < relay_sessions.last_heartbeat_at
-				THEN NULL
-				WHEN relay_sessions.terminal_at IS NULL OR relay_sessions.terminal_at < EXCLUDED.terminal_at
-				THEN EXCLUDED.terminal_at
-				ELSE relay_sessions.terminal_at
-			END`
+// relaySessionTerminalGuard is the condition under which a terminal event
+// changes a session that already has a row: the event is no older than the
+// session's latest heartbeat and no older than a terminal already stored.
+//
+// A terminal event from before the latest heartbeat changes nothing: applied
+// in event order, that heartbeat would have cleared it (see the heartbeat
+// upsert), so the session stays live on the heartbeat's relay. One from
+// before a stored terminal changes nothing either, so the session keeps the
+// time, relay and client of its latest terminal event.
+const relaySessionTerminalGuard = `EXCLUDED.terminal_at >= relay_sessions.last_heartbeat_at
+				AND (relay_sessions.terminal_at IS NULL
+					OR EXCLUDED.terminal_at >= relay_sessions.terminal_at)`
 
 func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observedAt, now time.Time) {
 	if event.SessionID == "" {
@@ -1379,8 +1378,9 @@ func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observ
 			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
 			VALUES ($1, $2, '', $3, $3, $4)
 			ON CONFLICT (session_id) DO UPDATE SET
-				terminal_at = `+relaySessionTerminalMerge+`,
+				terminal_at = EXCLUDED.terminal_at,
 				updated_at = EXCLUDED.updated_at
+			WHERE `+relaySessionTerminalGuard+`
 		`, event.SessionID, event.ClientID, observedAt, now)
 		return
 	}
@@ -1389,20 +1389,11 @@ func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observ
 		INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
 		VALUES ($1, $2, $3, $4, $4, $5)
 		ON CONFLICT (session_id) DO UPDATE SET
-			-- As with heartbeats, an event from before the session's latest
-			-- heartbeat does not take its relay and client back.
-			client_id = CASE
-				WHEN EXCLUDED.client_id = '' OR EXCLUDED.terminal_at < relay_sessions.last_heartbeat_at
-				THEN relay_sessions.client_id
-				ELSE EXCLUDED.client_id
-			END,
-			relay_id = CASE
-				WHEN EXCLUDED.relay_id = '' OR EXCLUDED.terminal_at < relay_sessions.last_heartbeat_at
-				THEN relay_sessions.relay_id
-				ELSE EXCLUDED.relay_id
-			END,
-			terminal_at = `+relaySessionTerminalMerge+`,
+			client_id = CASE WHEN EXCLUDED.client_id = '' THEN relay_sessions.client_id ELSE EXCLUDED.client_id END,
+			relay_id = CASE WHEN EXCLUDED.relay_id = '' THEN relay_sessions.relay_id ELSE EXCLUDED.relay_id END,
+			terminal_at = EXCLUDED.terminal_at,
 			updated_at = EXCLUDED.updated_at
+		WHERE `+relaySessionTerminalGuard+`
 	`, event.SessionID, event.ClientID, event.RelayID, observedAt, now)
 }
 
