@@ -12,6 +12,25 @@ type OperationalTelemetryStats struct {
 	ActiveSessions  int
 }
 
+// OperationalTelemetryQuerier is implemented by telemetry stores that can
+// compute the status counters where the events are stored. The Postgres store
+// does, so the periodic status log does not read every event of its window
+// back into the broker.
+type OperationalTelemetryQuerier interface {
+	OperationalTelemetryStats(now time.Time, window time.Duration) (OperationalTelemetryStats, error)
+}
+
+// OperationalTelemetry returns the status counters for the window ending at
+// now, from the store itself when it can aggregate and otherwise from its
+// records. Both paths count the same things; BuildOperationalTelemetryStats
+// defines them.
+func OperationalTelemetry(reader TelemetryReader, now time.Time, window time.Duration) (OperationalTelemetryStats, error) {
+	if querier, ok := reader.(OperationalTelemetryQuerier); ok {
+		return querier.OperationalTelemetryStats(now, window)
+	}
+	return BuildOperationalTelemetryStats(reader.TelemetryRecords(now.Add(-window)), now, window), nil
+}
+
 func BuildOperationalTelemetryStats(records []TelemetryRecord, now time.Time, window time.Duration) OperationalTelemetryStats {
 	start := now.Add(-window)
 	clients := make(map[string]struct{})

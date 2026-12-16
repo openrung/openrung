@@ -1,11 +1,14 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,6 +197,7 @@ func TestPostgresStorePrunesAbandonedAndEndedSessions(t *testing.T) {
 			t.Fatalf("record relay telemetry: %v", err)
 		}
 	}
+	flushPostgresRelayTelemetry(t, store)
 
 	if _, err := store.Prune(now.Add(31 * time.Minute)); err != nil {
 		t.Fatalf("prune: %v", err)
@@ -203,43 +207,583 @@ func TestPostgresStorePrunesAbandonedAndEndedSessions(t *testing.T) {
 	}
 }
 
-// TestPostgresStoreRelayTelemetryUploadIsAtomic pins the batched write: an
-// upload is stored whole or not at all, and an upload carrying no ranking
-// events succeeds without a statement.
-func TestPostgresStoreRelayTelemetryUploadIsAtomic(t *testing.T) {
+// postgresRelayClass reads one relay's attested class through the store.
+func postgresRelayClass(t *testing.T, store *PostgresStore, id string, now time.Time) (string, bool) {
+	t.Helper()
+	classes, err := store.RelayNodeClasses(context.Background(), []string{id}, now)
+	if err != nil {
+		t.Fatalf("relay node classes: %v", err)
+	}
+	class, ok := classes[id]
+	return class, ok
+}
+
+// TestPostgresStoreRelayNodeClassesAreCached pins that repeat lookups are
+// answered without reading the descriptor, for no longer than the TTL and
+// never past the lease.
+func TestPostgresStoreRelayNodeClassesAreCached(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	store := newTestPostgresStore(t)
-	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
-	relayDesc := registerPostgresRelayForRanking(t, store, now, "atomic.example.com", 8, 20)
-	heartbeat := func(sessionID string) TelemetryRecord {
-		return TelemetryRecord{ReceivedAt: now, Event: TelemetryEvent{
-			EventID:    "heartbeat-" + sessionID,
-			Event:      "session_heartbeat",
-			OccurredAt: now,
-			ClientID:   "client",
-			SessionID:  sessionID,
-			RelayID:    relayDesc.ID,
-		}}
+	desc, err := store.Register(validRegisterRequest(), now, time.Minute)
+	if err != nil {
+		t.Fatalf("register relay: %v", err)
+	}
+	if class, ok := postgresRelayClass(t, store, desc.ID, now); !ok || class != relay.NodeClassVolunteer {
+		t.Fatalf("class = %q, %v, want volunteer", class, ok)
 	}
 
-	// Postgres text cannot hold NUL, so the second statement fails.
-	err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{heartbeat("kept-out"), heartbeat("bad\x00")}, now)
-	if err == nil {
-		t.Fatal("expected the upload with an unstorable session ID to fail")
+	// A change made behind the store's back shows the cache answering, then
+	// the TTL ending that.
+	if _, err := store.pool.Exec(context.Background(),
+		`UPDATE relay_descriptors SET node_class = $2 WHERE id = $1`, desc.ID, relay.NodeClassFoundation); err != nil {
+		t.Fatalf("change class out of band: %v", err)
 	}
-	if got := postgresRelaySessionIDs(t, store); len(got) != 0 {
-		t.Fatalf("a failed upload left sessions behind: %v", got)
+	if class, _ := postgresRelayClass(t, store, desc.ID, now.Add(relayClassCacheTTL-time.Second)); class != relay.NodeClassVolunteer {
+		t.Fatalf("class within the TTL = %q, want the cached volunteer", class)
 	}
+	if class, _ := postgresRelayClass(t, store, desc.ID, now.Add(relayClassCacheTTL)); class != relay.NodeClassFoundation {
+		t.Fatalf("class at the TTL = %q, want the stored foundation", class)
+	}
+
+	// An ID without a live lease is attested by neither path, cached or not.
+	if _, ok := postgresRelayClass(t, store, desc.ID, desc.ExpiresAt); ok {
+		t.Fatal("a relay was attested at its lease expiry")
+	}
+	if _, ok := postgresRelayClass(t, store, "relay_unknown", now); ok {
+		t.Fatal("an unregistered relay ID was attested")
+	}
+	if cached := len(store.classes.entries); cached > 1 {
+		t.Fatalf("cache holds %d entries, want none for IDs without a live lease", cached)
+	}
+}
+
+// TestPostgresStoreRelayNodeClassesFollowLeaseExpiry pins a short lease: the
+// cached class is not served once the lease it was read from has run out,
+// even inside the TTL.
+func TestPostgresStoreRelayNodeClassesFollowLeaseExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store := newTestPostgresStore(t)
+	desc, err := store.Register(validRegisterRequest(), now, 3*time.Second)
+	if err != nil {
+		t.Fatalf("register relay: %v", err)
+	}
+	if _, ok := postgresRelayClass(t, store, desc.ID, now); !ok {
+		t.Fatal("a live relay was not attested")
+	}
+	if _, ok := postgresRelayClass(t, store, desc.ID, now.Add(3*time.Second)); ok {
+		t.Fatal("a relay was attested from the cache after its lease expired")
+	}
+
+	// A heartbeat that renews the lease is seen on the next lookup.
+	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, registrationAuth{}, "", now.Add(4*time.Second), time.Minute); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if _, ok := postgresRelayClass(t, store, desc.ID, now.Add(4*time.Second)); !ok {
+		t.Fatal("a renewed relay was not attested")
+	}
+}
+
+// TestPostgresStoreRelayNodeClassesFollowRegistration pins that a
+// registration is visible at once: the ID it displaced stops being attested
+// and the new one carries its own class, with no wait for the TTL.
+func TestPostgresStoreRelayNodeClassesFollowRegistration(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	store := newTestPostgresStore(t)
+	first, err := store.Register(validRegisterRequest(), now, time.Minute)
+	if err != nil {
+		t.Fatalf("register relay: %v", err)
+	}
+	if class, _ := postgresRelayClass(t, store, first.ID, now); class != relay.NodeClassVolunteer {
+		t.Fatalf("class = %q, want volunteer", class)
+	}
+
+	// The same endpoint registers again as a foundation relay and gets a new ID.
+	req := validRegisterRequest()
+	req.NodeClass = relay.NodeClassFoundation
+	second, err := store.Register(req, now.Add(time.Second), time.Minute)
+	if err != nil {
+		t.Fatalf("re-register endpoint: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatal("expected the second registration to mint a new relay ID")
+	}
+	if _, ok := postgresRelayClass(t, store, first.ID, now.Add(time.Second)); ok {
+		t.Fatal("the displaced relay ID was still attested from the cache")
+	}
+	if class, _ := postgresRelayClass(t, store, second.ID, now.Add(time.Second)); class != relay.NodeClassFoundation {
+		t.Fatalf("new registration's class = %q, want foundation", class)
+	}
+}
+
+func postgresIndexValid(t *testing.T, store *PostgresStore, name string) (valid, exists bool) {
+	t.Helper()
+	err := store.pool.QueryRow(context.Background(),
+		`SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, name).Scan(&valid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false
+	}
+	if err != nil {
+		t.Fatalf("inspect index %s: %v", name, err)
+	}
+	return valid, true
+}
+
+// TestPostgresStoreBuildsLeaseExpiryIndex pins the index the lease prune
+// reads, on a fresh database and on one where a build was cut short.
+func TestPostgresStoreBuildsLeaseExpiryIndex(t *testing.T) {
+	store := newTestPostgresStore(t)
+	ctx := context.Background()
+	var definition string
+	if err := store.pool.QueryRow(ctx,
+		`SELECT indexdef FROM pg_indexes WHERE indexname = $1`, leaseExpiryIndex).Scan(&definition); err != nil {
+		t.Fatalf("read lease expiry index: %v", err)
+	}
+	if !strings.HasSuffix(definition, "ON public.access_leases USING btree (expires_at)") {
+		t.Fatalf("lease expiry index = %q", definition)
+	}
+	if valid, _ := postgresIndexValid(t, store, leaseExpiryIndex); !valid {
+		t.Fatal("lease expiry index is not valid after startup")
+	}
+
+	// Without the index, the build runs again.
+	if _, err := store.pool.Exec(ctx, `DROP INDEX `+leaseExpiryIndex); err != nil {
+		t.Fatalf("drop lease expiry index: %v", err)
+	}
+	if err := store.ensureLeaseExpiryIndex(ctx); err != nil {
+		t.Fatalf("rebuild missing lease expiry index: %v", err)
+	}
+	if valid, _ := postgresIndexValid(t, store, leaseExpiryIndex); !valid {
+		t.Fatal("lease expiry index was not rebuilt")
+	}
+
+	// An interrupted concurrent build leaves the index invalid; marking it so
+	// needs a superuser, which a test database normally grants.
+	if _, err := store.pool.Exec(ctx,
+		`UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass($1)`, leaseExpiryIndex); err != nil {
+		t.Skipf("cannot mark the index invalid as this database user: %v", err)
+	}
+	if valid, exists := postgresIndexValid(t, store, leaseExpiryIndex); valid || !exists {
+		t.Fatalf("index valid = %v, exists = %v after marking it invalid", valid, exists)
+	}
+	if err := store.ensureLeaseExpiryIndex(ctx); err != nil {
+		t.Fatalf("replace invalid lease expiry index: %v", err)
+	}
+	if valid, _ := postgresIndexValid(t, store, leaseExpiryIndex); !valid {
+		t.Fatal("an invalid lease expiry index was left in place")
+	}
+}
+
+// TestPostgresStoreRelayTelemetryIsBuffered pins the buffered write: an
+// upload returns without a statement reaching Postgres, the flush writes
+// every buffered upload, and an upload carrying no ranking events buffers
+// nothing.
+func TestPostgresStoreRelayTelemetryIsBuffered(t *testing.T) {
+	store := newTestPostgresStore(t)
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	relayDesc := registerPostgresRelayForRanking(t, store, now, "buffered.example.com", 8, 20)
 
 	ignored := TelemetryRecord{ReceivedAt: now, Event: TelemetryEvent{EventID: "app", Event: "application_connection", OccurredAt: now}}
 	if err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{ignored}, now); err != nil {
 		t.Fatalf("upload without ranking events: %v", err)
 	}
-	if err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{heartbeat("a"), ignored, heartbeat("b")}, now); err != nil {
+	if pending := pendingPostgresRelayTelemetry(store); pending != 0 {
+		t.Fatalf("an upload without ranking events buffered %d statements", pending)
+	}
+
+	// A context that is already cancelled shows the upload does not use it.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := store.RecordRelayTelemetry(cancelled, []TelemetryRecord{relayHeartbeatRecord(now, relayDesc.ID, "a"), ignored}, now); err != nil {
 		t.Fatalf("record relay telemetry: %v", err)
 	}
+	if err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{relayHeartbeatRecord(now, relayDesc.ID, "b")}, now); err != nil {
+		t.Fatalf("record relay telemetry: %v", err)
+	}
+	flushPostgresRelayTelemetry(t, store)
 	if got, want := postgresRelaySessionIDs(t, store), []string{"a", "b"}; !slices.Equal(got, want) {
 		t.Fatalf("sessions = %v, want %v", got, want)
 	}
+	if pending := pendingPostgresRelayTelemetry(store); pending != 0 {
+		t.Fatalf("%d statements still buffered after a flush", pending)
+	}
+}
+
+// TestPostgresStoreRelayTelemetryDiscardsUnstorableWrites pins that a
+// statement Postgres can never store costs only itself: the writes buffered
+// around it land, and nothing is left to fail the next flush.
+func TestPostgresStoreRelayTelemetryDiscardsUnstorableWrites(t *testing.T) {
+	store := newTestPostgresStore(t)
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	relayDesc := registerPostgresRelayForRanking(t, store, now, "unstorable.example.com", 8, 20)
+
+	// Postgres text cannot hold NUL, so the middle statement is rejected.
+	records := []TelemetryRecord{
+		relayHeartbeatRecord(now, relayDesc.ID, "before"),
+		relayHeartbeatRecord(now, relayDesc.ID, "bad\x00"),
+		relayHeartbeatRecord(now, relayDesc.ID, "after"),
+	}
+	if err := store.RecordRelayTelemetry(context.Background(), records, now); err != nil {
+		t.Fatalf("record relay telemetry: %v", err)
+	}
+	flushPostgresRelayTelemetry(t, store)
+	if got, want := postgresRelaySessionIDs(t, store), []string{"after", "before"}; !slices.Equal(got, want) {
+		t.Fatalf("sessions = %v, want %v", got, want)
+	}
+	if pending := pendingPostgresRelayTelemetry(store); pending != 0 {
+		t.Fatalf("%d statements still buffered after discarding the unstorable one", pending)
+	}
+}
+
+// TestPostgresStoreLogsDiscardsWhenSingleWritesStopEarly pins that statements
+// discarded as unstorable are reported even when a later statement fails in a
+// way worth retrying and ends the pass.
+func TestPostgresStoreLogsDiscardsWhenSingleWritesStopEarly(t *testing.T) {
+	store := newTestPostgresStore(t)
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	var ops relayTelemetryOps
+	queueRelayTelemetry(&ops, relayHeartbeatRecord(now, "relay_log", "bad\x00"), now)
+	// A statement that fails for a reason other than its data.
+	ops.Queue(`INSERT INTO relay_sessions_missing (session_id) VALUES ($1)`, "retryable")
+	queueRelayTelemetry(&ops, relayHeartbeatRecord(now, "relay_log", "never-reached"), now)
+
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	settled, err := store.writeRelayTelemetrySingly(context.Background(), ops)
+	if err == nil || settled != 1 {
+		t.Fatalf("settled = %d, err = %v, want the pass to stop at the second statement", settled, err)
+	}
+	if out := logged.String(); !strings.Contains(out, "discarded relay telemetry writes") || !strings.Contains(out, "discarded=1") {
+		t.Fatalf("the discarded statement was not logged: %q", out)
+	}
+	if got := postgresRelaySessionIDs(t, store); len(got) != 0 {
+		t.Fatalf("sessions = %v, want none written", got)
+	}
+}
+
+// TestPostgresStoreRelayTelemetrySurvivesFailedFlush pins the retry: a flush
+// that cannot reach Postgres keeps its statements, in order, for the next.
+func TestPostgresStoreRelayTelemetrySurvivesFailedFlush(t *testing.T) {
+	store := newTestPostgresStore(t)
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	relayDesc := registerPostgresRelayForRanking(t, store, now, "retry.example.com", 8, 20)
+	if err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{
+		relayHeartbeatRecord(now, relayDesc.ID, "first"),
+		relayHeartbeatRecord(now, relayDesc.ID, "second"),
+	}, now); err != nil {
+		t.Fatalf("record relay telemetry: %v", err)
+	}
+
+	// A missing table stands in for a database that cannot take the write
+	// right now: Postgres reports an error that is not about the data.
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := store.pool.Exec(context.Background(), `ALTER TABLE IF EXISTS `+from+` RENAME TO `+to); err != nil {
+			t.Fatalf("rename %s: %v", from, err)
+		}
+	}
+	rename("relay_sessions", "relay_sessions_away")
+	t.Cleanup(func() { rename("relay_sessions_away", "relay_sessions") })
+	if err := store.flushRelayTelemetry(); err == nil {
+		t.Fatal("expected the flush to fail while relay_sessions is missing")
+	}
+	if pending := pendingPostgresRelayTelemetry(store); pending != 2 {
+		t.Fatalf("%d statements buffered after a failed flush, want 2", pending)
+	}
+
+	rename("relay_sessions_away", "relay_sessions")
+	flushPostgresRelayTelemetry(t, store)
+	if got, want := postgresRelaySessionIDs(t, store), []string{"first", "second"}; !slices.Equal(got, want) {
+		t.Fatalf("sessions = %v, want %v", got, want)
+	}
+}
+
+// TestPostgresStoreCloseFlushesRelayTelemetry pins that a shutdown does not
+// lose the writes still waiting for the flush loop.
+func TestPostgresStoreCloseFlushesRelayTelemetry(t *testing.T) {
+	store := newTestPostgresStore(t)
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	relayDesc := registerPostgresRelayForRanking(t, store, now, "close.example.com", 8, 20)
+
+	closing := newTestPostgresStoreWithoutCleanup(t)
+	if err := closing.RecordRelayTelemetry(context.Background(), []TelemetryRecord{relayHeartbeatRecord(now, relayDesc.ID, "at-close")}, now); err != nil {
+		t.Fatalf("record relay telemetry: %v", err)
+	}
+	if err := closing.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	if err := closing.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if got, want := postgresRelaySessionIDs(t, store), []string{"at-close"}; !slices.Equal(got, want) {
+		t.Fatalf("sessions after close = %v, want %v", got, want)
+	}
+}
+
+// postgresRelaySession reads one stored session row.
+func postgresRelaySession(t *testing.T, store *PostgresStore, sessionID string) (clientID, relayID string, lastHeartbeatAt time.Time, terminalAt *time.Time) {
+	t.Helper()
+	if err := store.pool.QueryRow(context.Background(),
+		`SELECT client_id, relay_id, last_heartbeat_at, terminal_at FROM relay_sessions WHERE session_id = $1`,
+		sessionID).Scan(&clientID, &relayID, &lastHeartbeatAt, &terminalAt); err != nil {
+		t.Fatalf("read relay session %s: %v", sessionID, err)
+	}
+	return clientID, relayID, lastHeartbeatAt, terminalAt
+}
+
+// recordAndFlushRelayTelemetry buffers records in one store and writes them,
+// so a test can choose the order two brokers' buffers reach the database in.
+func recordAndFlushRelayTelemetry(t *testing.T, store *PostgresStore, now time.Time, records ...TelemetryRecord) {
+	t.Helper()
+	if err := store.RecordRelayTelemetry(context.Background(), records, now); err != nil {
+		t.Fatalf("record relay telemetry: %v", err)
+	}
+	flushPostgresRelayTelemetry(t, store)
+}
+
+// TestPostgresStoreLateHeartbeatKeepsNewerSessionOwner pins the merge when
+// two stores sharing a database flush out of event order: a session's relay
+// and client are those of its latest heartbeat, whichever was written last.
+func TestPostgresStoreLateHeartbeatKeepsNewerSessionOwner(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	newerStore := newTestPostgresStore(t)
+	olderStore := newTestPostgresStore(t)
+	before := registerPostgresRelayForRanking(t, newerStore, now, "before-failover.example.com", 8, 20)
+	after := registerPostgresRelayForRanking(t, newerStore, now, "after-failover.example.com", 8, 20)
+
+	older := relayHeartbeatRecord(now, before.ID, "moved")
+	older.Event.ClientID = "client-before"
+	newer := relayHeartbeatRecord(now.Add(time.Minute), after.ID, "moved")
+	newer.Event.ClientID = "client-after"
+
+	recordAndFlushRelayTelemetry(t, newerStore, now.Add(time.Minute), newer)
+	recordAndFlushRelayTelemetry(t, olderStore, now.Add(time.Minute), older)
+
+	clientID, relayID, lastHeartbeatAt, terminalAt := postgresRelaySession(t, newerStore, "moved")
+	if relayID != after.ID || clientID != "client-after" {
+		t.Fatalf("session owner = relay %s client %s, want the newer heartbeat's relay %s client client-after", relayID, clientID, after.ID)
+	}
+	if !lastHeartbeatAt.Equal(now.Add(time.Minute)) || terminalAt != nil {
+		t.Fatalf("last heartbeat = %s, terminal = %v, want the newer heartbeat and no terminal", lastHeartbeatAt, terminalAt)
+	}
+	snapshots, _, err := newerStore.metricSnapshots(context.Background(), now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("metric snapshots: %v", err)
+	}
+	if snapshots[after.ID].ActiveSessions != 1 || snapshots[before.ID].ActiveSessions != 0 {
+		t.Fatalf("active sessions: after = %d, before = %d, want 1 and 0",
+			snapshots[after.ID].ActiveSessions, snapshots[before.ID].ActiveSessions)
+	}
+}
+
+// TestPostgresStoreLateHeartbeatDoesNotResurrectEndedSession pins that a
+// terminal event counts even when it names no relay and reaches the database
+// before the session's earlier heartbeat does.
+func TestPostgresStoreLateHeartbeatDoesNotResurrectEndedSession(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	newerStore := newTestPostgresStore(t)
+	olderStore := newTestPostgresStore(t)
+	relayDesc := registerPostgresRelayForRanking(t, newerStore, now, "ended.example.com", 8, 20)
+
+	heartbeat := relayHeartbeatRecord(now, relayDesc.ID, "ended")
+	stoppedAt := now.Add(30 * time.Second)
+	stopped := TelemetryRecord{ReceivedAt: stoppedAt, Event: TelemetryEvent{
+		EventID:    "stopped-ended",
+		Event:      "tunnel_stopped",
+		OccurredAt: stoppedAt,
+		ClientID:   "client",
+		SessionID:  "ended",
+	}}
+
+	recordAndFlushRelayTelemetry(t, newerStore, stoppedAt, stopped)
+	recordAndFlushRelayTelemetry(t, olderStore, stoppedAt, heartbeat)
+
+	_, _, _, terminalAt := postgresRelaySession(t, newerStore, "ended")
+	if terminalAt == nil || !terminalAt.Equal(stoppedAt) {
+		t.Fatalf("terminal = %v, want %s: the earlier heartbeat resurrected the session", terminalAt, stoppedAt)
+	}
+	snapshots, _, err := newerStore.metricSnapshots(context.Background(), now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("metric snapshots: %v", err)
+	}
+	if active := snapshots[relayDesc.ID].ActiveSessions; active != 0 {
+		t.Fatalf("active sessions = %d, want 0 for a session that ended", active)
+	}
+
+	// A heartbeat after the terminal event still resumes the session.
+	recordAndFlushRelayTelemetry(t, olderStore, now.Add(time.Minute), relayHeartbeatRecord(now.Add(time.Minute), relayDesc.ID, "ended"))
+	if _, relayID, _, terminalAt := postgresRelaySession(t, newerStore, "ended"); terminalAt != nil || relayID != relayDesc.ID {
+		t.Fatalf("after a later heartbeat: terminal = %v, relay = %q, want a live session on %s", terminalAt, relayID, relayDesc.ID)
+	}
+}
+
+// TestPostgresStoreLateTerminalDoesNotEndLiveSession pins the other
+// direction: a terminal event from before a session's latest heartbeat,
+// written after it, neither ends the session nor takes over its relay and
+// client. That holds whether or not the terminal event names a relay.
+func TestPostgresStoreLateTerminalDoesNotEndLiveSession(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	newerStore := newTestPostgresStore(t)
+	olderStore := newTestPostgresStore(t)
+	before := registerPostgresRelayForRanking(t, newerStore, now, "before-resume.example.com", 8, 20)
+	after := registerPostgresRelayForRanking(t, newerStore, now, "after-resume.example.com", 8, 20)
+
+	terminal := func(at time.Time, eventName, sessionID, relayID string) TelemetryRecord {
+		return TelemetryRecord{ReceivedAt: at, Event: TelemetryEvent{
+			EventID:    eventName + "-" + sessionID + "-" + at.Format("150405"),
+			Event:      eventName,
+			OccurredAt: at,
+			ClientID:   "client-before",
+			SessionID:  sessionID,
+			RelayID:    relayID,
+		}}
+	}
+	heartbeatAt := now.Add(time.Minute)
+	heartbeat := func(sessionID string) TelemetryRecord {
+		record := relayHeartbeatRecord(heartbeatAt, after.ID, sessionID)
+		record.Event.ClientID = "client-after"
+		return record
+	}
+	endedAt := now.Add(30 * time.Second)
+
+	recordAndFlushRelayTelemetry(t, newerStore, heartbeatAt, heartbeat("with-relay"), heartbeat("without-relay"))
+	recordAndFlushRelayTelemetry(t, olderStore, heartbeatAt,
+		terminal(endedAt, "connection_ended", "with-relay", before.ID),
+		terminal(endedAt, "tunnel_stopped", "without-relay", ""))
+
+	for _, sessionID := range []string{"with-relay", "without-relay"} {
+		clientID, relayID, lastHeartbeatAt, terminalAt := postgresRelaySession(t, newerStore, sessionID)
+		if terminalAt != nil {
+			t.Fatalf("%s: terminal = %s, want none: an earlier terminal event ended a session with a later heartbeat", sessionID, terminalAt)
+		}
+		if relayID != after.ID || clientID != "client-after" || !lastHeartbeatAt.Equal(heartbeatAt) {
+			t.Fatalf("%s: relay %s client %s heartbeat %s, want the heartbeat's relay %s client client-after at %s",
+				sessionID, relayID, clientID, lastHeartbeatAt, after.ID, heartbeatAt)
+		}
+	}
+	snapshots, _, err := newerStore.metricSnapshots(context.Background(), heartbeatAt)
+	if err != nil {
+		t.Fatalf("metric snapshots: %v", err)
+	}
+	if snapshots[after.ID].ActiveSessions != 2 || snapshots[before.ID].ActiveSessions != 0 {
+		t.Fatalf("active sessions: after = %d, before = %d, want 2 and 0",
+			snapshots[after.ID].ActiveSessions, snapshots[before.ID].ActiveSessions)
+	}
+
+	// A terminal event at or after the latest heartbeat still ends the session.
+	recordAndFlushRelayTelemetry(t, olderStore, heartbeatAt,
+		terminal(heartbeatAt, "connection_ended", "with-relay", before.ID),
+		terminal(heartbeatAt.Add(time.Second), "tunnel_stopped", "without-relay", ""))
+	for sessionID, want := range map[string]time.Time{"with-relay": heartbeatAt, "without-relay": heartbeatAt.Add(time.Second)} {
+		if _, _, _, terminalAt := postgresRelaySession(t, newerStore, sessionID); terminalAt == nil || !terminalAt.Equal(want) {
+			t.Fatalf("%s: terminal = %v, want %s", sessionID, terminalAt, want)
+		}
+	}
+}
+
+// TestPostgresStoreDelayedTerminalKeepsLaterTerminal pins a terminal event
+// written after a later one for the same session: the session keeps the
+// later event's time and, when the delayed event names a relay, its own relay
+// and client.
+func TestPostgresStoreDelayedTerminalKeepsLaterTerminal(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	newerStore := newTestPostgresStore(t)
+	olderStore := newTestPostgresStore(t)
+	earlier := registerPostgresRelayForRanking(t, newerStore, now, "earlier-end.example.com", 8, 20)
+	later := registerPostgresRelayForRanking(t, newerStore, now, "later-end.example.com", 8, 20)
+
+	terminal := func(at time.Time, eventName, sessionID, clientID, relayID string) TelemetryRecord {
+		return TelemetryRecord{ReceivedAt: at, Event: TelemetryEvent{
+			EventID:    eventName + "-" + sessionID + "-" + at.Format("150405"),
+			Event:      eventName,
+			OccurredAt: at,
+			ClientID:   clientID,
+			SessionID:  sessionID,
+			RelayID:    relayID,
+		}}
+	}
+	// Each session's last heartbeat precedes both terminal events, so only
+	// the order of the two terminal events is in question.
+	heartbeat := func(sessionID string) TelemetryRecord {
+		record := relayHeartbeatRecord(now, later.ID, sessionID)
+		record.Event.ClientID = "client-later"
+		return record
+	}
+	laterAt := now.Add(time.Minute)
+	earlierAt := now.Add(30 * time.Second)
+
+	recordAndFlushRelayTelemetry(t, newerStore, laterAt,
+		heartbeat("with-relay"), heartbeat("without-relay"),
+		terminal(laterAt, "connection_ended", "with-relay", "client-later", later.ID),
+		terminal(laterAt, "tunnel_stopped", "without-relay", "client-later", ""))
+	recordAndFlushRelayTelemetry(t, olderStore, laterAt,
+		terminal(earlierAt, "connection_failed", "with-relay", "client-earlier", earlier.ID),
+		terminal(earlierAt, "tunnel_stopped", "without-relay", "client-earlier", ""))
+
+	for _, sessionID := range []string{"with-relay", "without-relay"} {
+		clientID, relayID, _, terminalAt := postgresRelaySession(t, newerStore, sessionID)
+		if terminalAt == nil || !terminalAt.Equal(laterAt) {
+			t.Fatalf("%s: terminal = %v, want the later event's %s", sessionID, terminalAt, laterAt)
+		}
+		if relayID != later.ID || clientID != "client-later" {
+			t.Fatalf("%s: relay %s client %s, want the later event's relay %s client client-later", sessionID, relayID, clientID, later.ID)
+		}
+	}
+}
+
+// TestRelayTelemetryBufferIsBounded pins the cap on writes buffered while
+// Postgres is away: the oldest go first. It needs no database, since an
+// upload never touches one.
+func TestRelayTelemetryBufferIsBounded(t *testing.T) {
+	store := &PostgresStore{}
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	records := make([]TelemetryRecord, 0, maxPendingRelayTelemetry+3)
+	for i := range maxPendingRelayTelemetry + 3 {
+		records = append(records, relayHeartbeatRecord(now, "relay_bound", fmt.Sprintf("session-%d", i)))
+	}
+	if err := store.RecordRelayTelemetry(context.Background(), records, now); err != nil {
+		t.Fatalf("record relay telemetry: %v", err)
+	}
+	if got := len(store.pendingTelemetry); got != maxPendingRelayTelemetry {
+		t.Fatalf("buffered statements = %d, want the cap %d", got, maxPendingRelayTelemetry)
+	}
+	if got := store.pendingTelemetry[0].args[0]; got != "session-3" {
+		t.Fatalf("oldest buffered session = %v, want session-3", got)
+	}
+
+	// Each further upload at the cap drops only as many as it adds.
+	for i := range 3 {
+		late := relayHeartbeatRecord(now, "relay_bound", fmt.Sprintf("late-%d", i))
+		if err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{late}, now); err != nil {
+			t.Fatalf("record relay telemetry: %v", err)
+		}
+	}
+	pending := store.pendingTelemetry
+	if len(pending) != maxPendingRelayTelemetry {
+		t.Fatalf("buffered statements = %d after more uploads, want the cap %d", len(pending), maxPendingRelayTelemetry)
+	}
+	if first, last := pending[0].args[0], pending[len(pending)-1].args[0]; first != "session-6" || last != "late-2" {
+		t.Fatalf("buffer runs from %v to %v, want session-6 to late-2", first, last)
+	}
+}
+
+func relayHeartbeatRecord(at time.Time, relayID, sessionID string) TelemetryRecord {
+	return TelemetryRecord{ReceivedAt: at, Event: TelemetryEvent{
+		EventID:    "heartbeat-" + sessionID,
+		Event:      "session_heartbeat",
+		OccurredAt: at,
+		ClientID:   "client",
+		SessionID:  sessionID,
+		RelayID:    relayID,
+	}}
+}
+
+func pendingPostgresRelayTelemetry(store *PostgresStore) int {
+	store.telemetryMu.Lock()
+	defer store.telemetryMu.Unlock()
+	return len(store.pendingTelemetry)
 }
 
 // TestPostgresStoreSessionPruneIsBatched pins the cap on one pass: a backlog
@@ -267,6 +811,7 @@ func TestPostgresStoreSessionPruneIsBatched(t *testing.T) {
 			t.Fatalf("record relay telemetry: %v", err)
 		}
 	}
+	flushPostgresRelayTelemetry(t, store)
 
 	for _, want := range []int{3, 1, 0} {
 		if _, err := store.Prune(now.Add(31 * time.Minute)); err != nil {
@@ -354,6 +899,7 @@ func TestPostgresStoreRankingUsesSharedMetrics(t *testing.T) {
 	}}, now.Add(10*time.Second)); err != nil {
 		t.Fatalf("record shared metrics: %v", err)
 	}
+	flushPostgresRelayTelemetry(t, storeB)
 	listed, err := storeA.List(now.Add(20*time.Second), 10)
 	if err != nil {
 		t.Fatalf("list ranked relays: %v", err)
@@ -462,7 +1008,23 @@ func newTestPostgresStoreWithoutCleanup(t *testing.T) *PostgresStore {
 	if err != nil {
 		t.Fatalf("open postgres store: %v", err)
 	}
+	// The lease expiry index builds in the background; wait for it so no test
+	// truncates or inspects the table mid-build.
+	select {
+	case <-store.leaseIndexDone:
+	case <-time.After(30 * time.Second):
+		t.Fatal("lease expiry index build did not finish")
+	}
 	return store
+}
+
+// flushPostgresRelayTelemetry writes the store's buffered relay session and
+// metric statements, which otherwise wait for the flush loop.
+func flushPostgresRelayTelemetry(t *testing.T, store *PostgresStore) {
+	t.Helper()
+	if err := store.flushRelayTelemetry(); err != nil {
+		t.Fatalf("flush relay telemetry: %v", err)
+	}
 }
 
 func cleanupPostgresStore(t *testing.T, store *PostgresStore) {
@@ -653,6 +1215,7 @@ func TestPostgresStoreRankingIgnoresSpeedTests(t *testing.T) {
 	}}}, now); err != nil {
 		t.Fatalf("record telemetry: %v", err)
 	}
+	flushPostgresRelayTelemetry(t, store)
 	snapshots, _, err := store.metricSnapshots(context.Background(), now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)
@@ -668,6 +1231,7 @@ func TestPostgresStoreMetricSnapshotsUseLatencyMedians(t *testing.T) {
 	if err := store.RecordRelayTelemetry(context.Background(), latencyMedianEvents("relay_median", now), now); err != nil {
 		t.Fatalf("record telemetry: %v", err)
 	}
+	flushPostgresRelayTelemetry(t, store)
 	snapshots, _, err := store.metricSnapshots(context.Background(), now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)

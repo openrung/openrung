@@ -417,12 +417,12 @@ func (s *PostgresTelemetrySink) WriteTelemetry(ctx context.Context, records []Te
 	return nil
 }
 
-// TelemetryRecords satisfies TelemetryReader for the periodic operational
-// status log, which reads a short (minutes-wide) activity window; result size
-// scales with that window, not with stored history. The dashboard does NOT go
-// through this — it uses the aggregated TelemetryQuerier methods. Reads are
-// best-effort like the JSONL sink's: on query failure it logs and reports no
-// activity rather than failing the caller.
+// TelemetryRecords satisfies TelemetryReader with the stored events received
+// since a time; result size scales with that window, not with stored history.
+// Neither the dashboard nor the status log goes through this: they use the
+// aggregated TelemetryQuerier and OperationalTelemetryQuerier methods. Reads
+// are best-effort like the JSONL sink's: on query failure it logs and reports
+// no activity rather than failing the caller.
 func (s *PostgresTelemetrySink) TelemetryRecords(since time.Time) []TelemetryRecord {
 	if err := s.flush(); err != nil {
 		slog.Error("could not flush telemetry before read", "error", err)
@@ -460,6 +460,62 @@ func (s *PostgresTelemetrySink) TelemetryRecords(since time.Time) []TelemetryRec
 		return nil
 	}
 	return records
+}
+
+// telemetryOperationalStatsQuery computes BuildOperationalTelemetryStats in
+// Postgres, over the same events TelemetryRecords would return: $1 is the
+// partition-pruning receipt bound, $2 and $3 the window, $4 the heartbeat
+// threshold for an active session. Heartbeats are counted like any other
+// event, so a client that only sent heartbeats in the window is still seen.
+// Only envelope columns are read; the payload never leaves the table.
+//
+// As in the accumulator, a session is terminal once any terminal event is in
+// the window, whatever came after it; its client is the one its earliest
+// received event named; and a failure is keyed by event_id, falling back to
+// the session.
+const telemetryOperationalStatsQuery = `
+WITH events AS (
+	SELECT event, event_id, client_id, session_id, received_at, occurred_at
+	FROM telemetry_events
+	WHERE received_at > $1 AND occurred_at >= $2 AND occurred_at <= $3
+		AND event <> 'application_connection'
+), sessions AS (
+	SELECT
+		(array_agg(client_id ORDER BY received_at, occurred_at))[1] AS client_id,
+		bool_or(event IN ('connection_failed', 'connection_ended', 'tunnel_stopped')) AS terminal,
+		MAX(received_at) FILTER (WHERE event = 'session_heartbeat') AS last_heartbeat_at
+	FROM events
+	GROUP BY session_id
+), active AS (
+	SELECT client_id FROM sessions WHERE NOT terminal AND last_heartbeat_at > $4
+)
+SELECT
+	(SELECT COUNT(DISTINCT client_id) FROM events WHERE client_id <> ''),
+	(SELECT COUNT(DISTINCT session_id) FROM events WHERE event = 'connection_attempted' AND session_id <> ''),
+	(SELECT COUNT(DISTINCT CASE WHEN event_id <> '' THEN event_id ELSE session_id END) FROM events WHERE event = 'connection_failed'),
+	(SELECT COUNT(DISTINCT client_id) FROM active),
+	(SELECT COUNT(*) FROM active)`
+
+// OperationalTelemetryStats implements OperationalTelemetryQuerier for the
+// periodic status log.
+func (s *PostgresTelemetrySink) OperationalTelemetryStats(now time.Time, window time.Duration) (OperationalTelemetryStats, error) {
+	if err := s.flush(); err != nil {
+		slog.Error("could not flush telemetry before read", "error", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), postgresTelemetryQueryTimeout)
+	defer cancel()
+
+	since := now.Add(-window)
+	var stats OperationalTelemetryStats
+	// The extra hour on the receipt bound mirrors maxTelemetryFutureSkew, as
+	// in TelemetryRecords.
+	err := s.pool.QueryRow(ctx, telemetryOperationalStatsQuery,
+		since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout),
+	).Scan(&stats.ClientsSeen, &stats.SessionsStarted, &stats.Failures, &stats.ActiveClients, &stats.ActiveSessions)
+	if err != nil {
+		return OperationalTelemetryStats{}, fmt.Errorf("aggregate operational telemetry: %w", err)
+	}
+	return stats, nil
 }
 
 func scanTelemetryRecord(row pgx.Row) (TelemetryRecord, error) {
