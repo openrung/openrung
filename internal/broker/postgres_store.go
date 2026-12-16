@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"openrung/internal/relay"
@@ -57,6 +60,23 @@ const descriptorColumns = `
 `
 
 const postgresOperationTimeout = 5 * time.Second
+
+const (
+	// relayTelemetryFlushInterval is how often buffered relay session and
+	// metric writes reach Postgres. The ranking reads them over windows of
+	// minutes, so a couple of seconds of lag does not move it.
+	relayTelemetryFlushInterval = 2 * time.Second
+
+	relayTelemetryFlushTimeout = 15 * time.Second
+
+	// relayTelemetryFlushChunk bounds the statements of one pipelined batch,
+	// which Postgres runs as one transaction.
+	relayTelemetryFlushChunk = 500
+
+	// maxPendingRelayTelemetry bounds the writes buffered while Postgres is
+	// unreachable; the oldest are dropped beyond it.
+	maxPendingRelayTelemetry = 20000
+)
 
 // relaySessionPruneBatch caps the sessions one Prune deletes, so a backlog
 // drains over successive passes instead of outrunning the operation timeout.
@@ -281,6 +301,27 @@ CREATE TABLE IF NOT EXISTS relay_lease_state (
 
 type PostgresStore struct {
 	pool *pgxpool.Pool
+
+	// classes caches the attested class of live relays for telemetry
+	// ingestion (see RelayNodeClasses).
+	classes *relayClassCache
+
+	// pendingTelemetry buffers relay session and metric writes between
+	// flushes (see RecordRelayTelemetry). telemetryFlushMu serialises
+	// flushes so two cannot reorder the buffer.
+	telemetryMu      sync.Mutex
+	pendingTelemetry relayTelemetryOps
+	telemetryFlushMu sync.Mutex
+
+	// background covers the flush loop and the lease index build; Close
+	// cancels it and waits for both.
+	background       context.Context
+	cancelBackground context.CancelFunc
+	flushDone        chan struct{}
+	// leaseIndexDone is closed once the lease expiry index build has ended,
+	// whether or not it succeeded.
+	leaseIndexDone chan struct{}
+	closeOnce      sync.Once
 }
 
 func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, error) {
@@ -291,7 +332,12 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	if err != nil {
 		return nil, fmt.Errorf("open relay database: %w", err)
 	}
-	store := &PostgresStore{pool: pool}
+	store := &PostgresStore{
+		pool:           pool,
+		classes:        newRelayClassCache(relayClassCacheTTL, relayClassCacheMaxEntries),
+		flushDone:      make(chan struct{}),
+		leaseIndexDone: make(chan struct{}),
+	}
 	if err := store.Ping(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -300,6 +346,16 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 		pool.Close()
 		return nil, err
 	}
+	store.background, store.cancelBackground = context.WithCancel(context.Background())
+	go store.relayTelemetryFlushLoop(relayTelemetryFlushInterval)
+	// The index is built off the startup path: on a large table the build
+	// takes minutes, and the store works without it.
+	go func() {
+		defer close(store.leaseIndexDone)
+		if err := store.ensureLeaseExpiryIndex(store.background); err != nil && store.background.Err() == nil {
+			slog.Error("could not build lease expiry index", "index", leaseExpiryIndex, "error", err)
+		}
+	}()
 	return store, nil
 }
 
@@ -550,6 +606,9 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			return relay.Descriptor{}, fmt.Errorf("commit relay registration: %w", err)
 		}
 	}
+	// The upsert may have changed this relay's class, moved its ID to a new
+	// endpoint, or replaced the descriptor another ID held.
+	s.classes.reset()
 	return desc, nil
 }
 
@@ -745,29 +804,38 @@ func (s *PostgresStore) RelayByID(id string, now time.Time) (relay.Descriptor, e
 	return desc, err
 }
 
+// RelayNodeClasses answers from the class cache where it can and reads the
+// rest from the descriptors. The result is the same either way: an ID maps to
+// a class only while its lease is live at now (see relayClassCache).
 func (s *PostgresStore) RelayNodeClasses(parent context.Context, ids []string, now time.Time) (map[string]string, error) {
 	classes := make(map[string]string, len(ids))
 	if len(ids) == 0 {
+		return classes, nil
+	}
+	missing, generation := s.classes.lookup(ids, now, classes)
+	if len(missing) == 0 {
 		return classes, nil
 	}
 
 	ctx, cancel := context.WithTimeout(parent, postgresOperationTimeout)
 	defer cancel()
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, node_class
+		SELECT id, node_class, expires_at
 		FROM relay_descriptors
 		WHERE id = ANY($1) AND expires_at > $2
-	`, ids, now)
+	`, missing, now)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, nodeClass string
-		if err := rows.Scan(&id, &nodeClass); err != nil {
+		var expiresAt time.Time
+		if err := rows.Scan(&id, &nodeClass, &expiresAt); err != nil {
 			return nil, err
 		}
 		classes[id] = nodeClass
+		s.classes.store(id, nodeClass, expiresAt, now, generation)
 	}
 	return classes, rows.Err()
 }
@@ -840,19 +908,156 @@ func (s *PostgresStore) Prune(now time.Time) ([]relay.Descriptor, error) {
 	return expired, nil
 }
 
-// RecordRelayTelemetry stores the ranking-relevant events of one upload as a
-// single pipelined batch: one round trip, run by Postgres as one implicit
-// transaction, so an upload is still all-or-nothing. Uploads without such
-// events (most of them) never touch the database.
-func (s *PostgresStore) RecordRelayTelemetry(ctx context.Context, records []TelemetryRecord, now time.Time) error {
-	batch := &pgx.Batch{}
+// RecordRelayTelemetry buffers the ranking-relevant events of one upload;
+// the flush loop writes the buffer every relayTelemetryFlushInterval as one
+// pipelined batch. An upload therefore never waits on Postgres, and a write
+// that fails is retried by the next flush instead of failing the upload. A
+// connected client sends a heartbeat a minute, so writing each one in its own
+// transaction made the commit rate track the number of connected clients.
+//
+// The statements carry their own event times and merge by them, so the order
+// in which buffered writes for one session reach Postgres does not matter.
+func (s *PostgresStore) RecordRelayTelemetry(_ context.Context, records []TelemetryRecord, now time.Time) error {
+	var ops relayTelemetryOps
 	for _, record := range records {
-		queueRelayTelemetry(batch, record, now)
+		queueRelayTelemetry(&ops, record, now)
 	}
-	if batch.Len() == 0 {
+	if len(ops) == 0 {
 		return nil
 	}
-	return s.pool.SendBatch(ctx, batch).Close()
+	s.telemetryMu.Lock()
+	s.pendingTelemetry = append(s.pendingTelemetry, ops...)
+	dropped := s.dropOldestPendingTelemetryLocked()
+	s.telemetryMu.Unlock()
+	if dropped > 0 {
+		slog.Warn("dropped buffered relay telemetry writes over pending cap", "dropped", dropped)
+	}
+	return nil
+}
+
+// relayTelemetryOp is one buffered relay_sessions or relay_metrics statement.
+type relayTelemetryOp struct {
+	sql  string
+	args []any
+}
+
+type relayTelemetryOps []relayTelemetryOp
+
+func (o *relayTelemetryOps) Queue(sql string, args ...any) {
+	*o = append(*o, relayTelemetryOp{sql: sql, args: args})
+}
+
+func (s *PostgresStore) dropOldestPendingTelemetryLocked() int {
+	drop := len(s.pendingTelemetry) - maxPendingRelayTelemetry
+	if drop <= 0 {
+		return 0
+	}
+	s.pendingTelemetry = append(relayTelemetryOps(nil), s.pendingTelemetry[drop:]...)
+	return drop
+}
+
+func (s *PostgresStore) relayTelemetryFlushLoop(interval time.Duration) {
+	defer close(s.flushDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := s.flushRelayTelemetry(); err != nil {
+				slog.Error("could not flush relay telemetry to postgres", "error", err)
+			}
+		case <-s.background.Done():
+			return
+		}
+	}
+}
+
+// flushRelayTelemetry writes the buffered statements in chunks, each a
+// pipelined batch that Postgres runs as one transaction. When a chunk cannot
+// be written, it and everything after it go back to the front of the buffer
+// for the next flush; the chunks before it stay written.
+func (s *PostgresStore) flushRelayTelemetry() error {
+	s.telemetryFlushMu.Lock()
+	defer s.telemetryFlushMu.Unlock()
+
+	s.telemetryMu.Lock()
+	ops := s.pendingTelemetry
+	s.pendingTelemetry = nil
+	s.telemetryMu.Unlock()
+	if len(ops) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), relayTelemetryFlushTimeout)
+	defer cancel()
+	for start := 0; start < len(ops); {
+		end := min(start+relayTelemetryFlushChunk, len(ops))
+		batch := &pgx.Batch{}
+		for _, op := range ops[start:end] {
+			batch.Queue(op.sql, op.args...)
+		}
+		err := s.pool.SendBatch(ctx, batch).Close()
+		// settled is where the statements still to be written begin.
+		settled := start
+		if unstorableRelayTelemetry(err) {
+			// One statement Postgres will never accept fails its whole chunk on
+			// every retry and would hold back every write queued behind it.
+			var done int
+			done, err = s.writeRelayTelemetrySingly(ctx, ops[start:end])
+			settled += done
+		}
+		if err != nil {
+			s.telemetryMu.Lock()
+			s.pendingTelemetry = append(ops[settled:len(ops):len(ops)], s.pendingTelemetry...)
+			dropped := s.dropOldestPendingTelemetryLocked()
+			s.telemetryMu.Unlock()
+			if dropped > 0 {
+				slog.Warn("dropped buffered relay telemetry writes over pending cap", "dropped", dropped)
+			}
+			return fmt.Errorf("write relay telemetry: %w", err)
+		}
+		start = end
+	}
+	return nil
+}
+
+// writeRelayTelemetrySingly runs a chunk one statement at a time, discarding
+// the statements Postgres rejects as unstorable. It returns how many leading
+// statements are settled (written or discarded) and the error that stopped
+// it, if any.
+func (s *PostgresStore) writeRelayTelemetrySingly(ctx context.Context, ops relayTelemetryOps) (int, error) {
+	discarded := 0
+	var firstErr error
+	for i, op := range ops {
+		_, err := s.pool.Exec(ctx, op.sql, op.args...)
+		switch {
+		case err == nil:
+		case unstorableRelayTelemetry(err):
+			discarded++
+			if firstErr == nil {
+				firstErr = err
+			}
+		default:
+			return i, err
+		}
+	}
+	if discarded > 0 {
+		slog.Warn("discarded relay telemetry writes postgres cannot store", "discarded", discarded, "error", firstErr)
+	}
+	return len(ops), nil
+}
+
+// unstorableRelayTelemetry reports whether err is Postgres rejecting a
+// statement's data (SQLSTATE class 22, data exception, or 23, integrity
+// constraint violation): retrying the same statement can never succeed.
+// Everything else (an unreachable server, a cancelled or deadlocked
+// transaction) is worth retrying.
+func unstorableRelayTelemetry(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23")
 }
 
 func (s *PostgresStore) RelayRankingWeights(parent context.Context) (map[string]float64, error) {
@@ -946,9 +1151,21 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Close stops the background work, writes what is still buffered and closes
+// the pool. An index build still running is cancelled; the next start
+// replaces the invalid index it leaves (see ensureLeaseExpiryIndex).
 func (s *PostgresStore) Close() error {
-	s.pool.Close()
-	return nil
+	var err error
+	s.closeOnce.Do(func() {
+		s.cancelBackground()
+		<-s.flushDone
+		<-s.leaseIndexDone
+		if err = s.flushRelayTelemetry(); err != nil {
+			slog.Error("could not flush relay telemetry at shutdown", "error", err)
+		}
+		s.pool.Close()
+	})
+	return err
 }
 
 func (s *PostgresStore) migrate(ctx context.Context) error {
@@ -1041,7 +1258,7 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 	return snapshots, weights, metricRows.Err()
 }
 
-func queueRelayTelemetry(batch *pgx.Batch, record TelemetryRecord, now time.Time) {
+func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now time.Time) {
 	event := record.Event
 	observedAt := record.ReceivedAt
 	if observedAt.IsZero() {
@@ -1084,7 +1301,7 @@ func queueRelayTelemetry(batch *pgx.Batch, record TelemetryRecord, now time.Time
 	}
 }
 
-func queueMetric(batch *pgx.Batch, eventID, relayID string, observedAt time.Time, success, failure bool, measurements map[string]int64) {
+func queueMetric(batch *relayTelemetryOps, eventID, relayID string, observedAt time.Time, success, failure bool, measurements map[string]int64) {
 	successCount, failureCount := 0, 0
 	if success {
 		successCount = 1
@@ -1117,7 +1334,7 @@ func queueMetric(batch *pgx.Batch, eventID, relayID string, observedAt time.Time
 	)
 }
 
-func queueSessionTerminal(batch *pgx.Batch, event TelemetryEvent, observedAt, now time.Time) {
+func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observedAt, now time.Time) {
 	if event.SessionID == "" {
 		return
 	}

@@ -154,6 +154,57 @@ func TestPostgresTelemetrySinkReaderIsWindowBounded(t *testing.T) {
 	}
 }
 
+// TestPostgresTelemetrySinkOperationalStats pins the status counters computed
+// in Postgres: every rule of the in-memory accumulator, and the same answer
+// as the accumulator gives over the records the sink reads back.
+func TestPostgresTelemetrySinkOperationalStats(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const window = 5 * time.Minute
+	sink := newTestPostgresTelemetrySink(t, now)
+
+	if got, err := sink.OperationalTelemetryStats(now, window); err != nil || got != (OperationalTelemetryStats{}) {
+		t.Fatalf("stats of an empty store = %+v, %v", got, err)
+	}
+
+	records := operationalStatusRecords(now)
+	for i := range records {
+		// The payload is never read, whatever it holds.
+		records[i].Event.Attributes = map[string]string{"city": "Somewhere"}
+		records[i].Event.Measurements = map[string]int64{"bytes_sent": int64(i)}
+	}
+	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+
+	// The aggregate flushes the buffer itself, as the reader does.
+	got, err := sink.OperationalTelemetryStats(now, window)
+	if err != nil {
+		t.Fatalf("operational stats: %v", err)
+	}
+	if got != operationalStatusWant {
+		t.Fatalf("stats = %+v, want %+v", got, operationalStatusWant)
+	}
+	if fromRecords := BuildOperationalTelemetryStats(sink.TelemetryRecords(now.Add(-window)), now, window); got != fromRecords {
+		t.Fatalf("stats = %+v, but the accumulator over the stored records gives %+v", got, fromRecords)
+	}
+	if got, err := OperationalTelemetry(sink, now, window); err != nil || got != operationalStatusWant {
+		t.Fatalf("stats through OperationalTelemetry = %+v, %v, want %+v", got, err, operationalStatusWant)
+	}
+
+	// The window moves with now: a minute on, the oldest events have left it.
+	later := now.Add(time.Minute)
+	got, err = sink.OperationalTelemetryStats(later, window)
+	if err != nil {
+		t.Fatalf("operational stats a minute later: %v", err)
+	}
+	if fromRecords := BuildOperationalTelemetryStats(sink.TelemetryRecords(later.Add(-window)), later, window); got != fromRecords {
+		t.Fatalf("stats a minute later = %+v, but the accumulator gives %+v", got, fromRecords)
+	}
+	if got == operationalStatusWant {
+		t.Fatal("stats did not change when the window moved")
+	}
+}
+
 func TestTelemetryInsertStatement(t *testing.T) {
 	got := telemetryInsertStatement(2)
 	want := `INSERT INTO telemetry_events (` + telemetryInsertColumns + `) VALUES ` +

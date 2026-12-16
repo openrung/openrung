@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -308,6 +309,40 @@ func revokeUserLeases(ctx context.Context, tx pgx.Tx, userID string, now time.Ti
 		}
 	}
 	return relayIDs, nil
+}
+
+// leaseExpiryIndex serves pruneLeases, which otherwise reads every retained
+// lease on each pass to find the few that aged out.
+const leaseExpiryIndex = "access_leases_expires_at_idx"
+
+// ensureLeaseExpiryIndex builds leaseExpiryIndex unless a valid one exists.
+// It is not part of postgresSchema because it builds CONCURRENTLY, which
+// keeps lease writes flowing during the build but cannot run in the schema's
+// transaction. A concurrent build that was interrupted leaves an invalid
+// index that Postgres maintains and never uses, and IF NOT EXISTS would
+// accept it, so one found here is dropped and built again.
+func (s *PostgresStore) ensureLeaseExpiryIndex(ctx context.Context) error {
+	var valid bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, leaseExpiryIndex).Scan(&valid)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		return fmt.Errorf("inspect lease expiry index: %w", err)
+	case valid:
+		return nil
+	default:
+		if _, err := s.pool.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+leaseExpiryIndex); err != nil {
+			return fmt.Errorf("drop invalid lease expiry index: %w", err)
+		}
+	}
+	started := time.Now()
+	if _, err := s.pool.Exec(ctx,
+		`CREATE INDEX CONCURRENTLY IF NOT EXISTS `+leaseExpiryIndex+` ON access_leases (expires_at)`); err != nil {
+		return fmt.Errorf("build lease expiry index: %w", err)
+	}
+	slog.Info("built lease expiry index", "index", leaseExpiryIndex, "elapsed", time.Since(started).Round(time.Millisecond).String())
+	return nil
 }
 
 // pruneLeases drops leases past their retention; relay_lease_state is kept.

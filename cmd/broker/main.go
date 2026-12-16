@@ -661,11 +661,11 @@ func maintainBroker(store broker.RelayStore, telemetry broker.TelemetryReader, i
 			slog.Error("could not read broker store stats", "error", err)
 			continue
 		}
-		telemetryStats := broker.BuildOperationalTelemetryStats(
-			telemetry.TelemetryRecords(now.Add(-activityWindow)),
-			now,
-			activityWindow,
-		)
+		telemetryStats, err := broker.OperationalTelemetry(telemetry, now, activityWindow)
+		if err != nil {
+			slog.Error("could not read telemetry status counters", "error", err)
+			continue
+		}
 		slog.Info(
 			"network status",
 			"active_relays", storeStats.ActiveRelays,
