@@ -619,6 +619,70 @@ func TestPostgresStoreLateHeartbeatDoesNotResurrectEndedSession(t *testing.T) {
 	}
 }
 
+// TestPostgresStoreLateTerminalDoesNotEndLiveSession pins the other
+// direction: a terminal event from before a session's latest heartbeat,
+// written after it, neither ends the session nor takes over its relay and
+// client. That holds whether or not the terminal event names a relay.
+func TestPostgresStoreLateTerminalDoesNotEndLiveSession(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	newerStore := newTestPostgresStore(t)
+	olderStore := newTestPostgresStore(t)
+	before := registerPostgresRelayForRanking(t, newerStore, now, "before-resume.example.com", 8, 20)
+	after := registerPostgresRelayForRanking(t, newerStore, now, "after-resume.example.com", 8, 20)
+
+	terminal := func(at time.Time, eventName, sessionID, relayID string) TelemetryRecord {
+		return TelemetryRecord{ReceivedAt: at, Event: TelemetryEvent{
+			EventID:    eventName + "-" + sessionID + "-" + at.Format("150405"),
+			Event:      eventName,
+			OccurredAt: at,
+			ClientID:   "client-before",
+			SessionID:  sessionID,
+			RelayID:    relayID,
+		}}
+	}
+	heartbeatAt := now.Add(time.Minute)
+	heartbeat := func(sessionID string) TelemetryRecord {
+		record := relayHeartbeatRecord(heartbeatAt, after.ID, sessionID)
+		record.Event.ClientID = "client-after"
+		return record
+	}
+	endedAt := now.Add(30 * time.Second)
+
+	recordAndFlushRelayTelemetry(t, newerStore, heartbeatAt, heartbeat("with-relay"), heartbeat("without-relay"))
+	recordAndFlushRelayTelemetry(t, olderStore, heartbeatAt,
+		terminal(endedAt, "connection_ended", "with-relay", before.ID),
+		terminal(endedAt, "tunnel_stopped", "without-relay", ""))
+
+	for _, sessionID := range []string{"with-relay", "without-relay"} {
+		clientID, relayID, lastHeartbeatAt, terminalAt := postgresRelaySession(t, newerStore, sessionID)
+		if terminalAt != nil {
+			t.Fatalf("%s: terminal = %s, want none: an earlier terminal event ended a session with a later heartbeat", sessionID, terminalAt)
+		}
+		if relayID != after.ID || clientID != "client-after" || !lastHeartbeatAt.Equal(heartbeatAt) {
+			t.Fatalf("%s: relay %s client %s heartbeat %s, want the heartbeat's relay %s client client-after at %s",
+				sessionID, relayID, clientID, lastHeartbeatAt, after.ID, heartbeatAt)
+		}
+	}
+	snapshots, _, err := newerStore.metricSnapshots(context.Background(), heartbeatAt)
+	if err != nil {
+		t.Fatalf("metric snapshots: %v", err)
+	}
+	if snapshots[after.ID].ActiveSessions != 2 || snapshots[before.ID].ActiveSessions != 0 {
+		t.Fatalf("active sessions: after = %d, before = %d, want 2 and 0",
+			snapshots[after.ID].ActiveSessions, snapshots[before.ID].ActiveSessions)
+	}
+
+	// A terminal event at or after the latest heartbeat still ends the session.
+	recordAndFlushRelayTelemetry(t, olderStore, heartbeatAt,
+		terminal(heartbeatAt, "connection_ended", "with-relay", before.ID),
+		terminal(heartbeatAt.Add(time.Second), "tunnel_stopped", "without-relay", ""))
+	for sessionID, want := range map[string]time.Time{"with-relay": heartbeatAt, "without-relay": heartbeatAt.Add(time.Second)} {
+		if _, _, _, terminalAt := postgresRelaySession(t, newerStore, sessionID); terminalAt == nil || !terminalAt.Equal(want) {
+			t.Fatalf("%s: terminal = %v, want %s", sessionID, terminalAt, want)
+		}
+	}
+}
+
 // TestRelayTelemetryBufferIsBounded pins the cap on writes buffered while
 // Postgres is away: the oldest go first. It needs no database, since an
 // upload never touches one.
