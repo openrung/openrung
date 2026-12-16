@@ -952,7 +952,12 @@ func (s *PostgresStore) dropOldestPendingTelemetryLocked() int {
 	if drop <= 0 {
 		return 0
 	}
-	s.pendingTelemetry = append(relayTelemetryOps(nil), s.pendingTelemetry[drop:]...)
+	// Reslice instead of copying the survivors: this runs on every upload
+	// while the buffer is full. Clearing the dropped entries releases their
+	// arguments; append moves the buffer to a fresh array once this one's
+	// capacity is used up.
+	clear(s.pendingTelemetry[:drop])
+	s.pendingTelemetry = s.pendingTelemetry[drop:]
 	return drop
 }
 
@@ -1028,6 +1033,13 @@ func (s *PostgresStore) flushRelayTelemetry() error {
 func (s *PostgresStore) writeRelayTelemetrySingly(ctx context.Context, ops relayTelemetryOps) (int, error) {
 	discarded := 0
 	var firstErr error
+	// Deferred so the discards are reported when a later statement stops the
+	// loop early, too: they are gone either way.
+	defer func() {
+		if discarded > 0 {
+			slog.Warn("discarded relay telemetry writes postgres cannot store", "discarded", discarded, "error", firstErr)
+		}
+	}()
 	for i, op := range ops {
 		_, err := s.pool.Exec(ctx, op.sql, op.args...)
 		switch {
@@ -1040,9 +1052,6 @@ func (s *PostgresStore) writeRelayTelemetrySingly(ctx context.Context, ops relay
 		default:
 			return i, err
 		}
-	}
-	if discarded > 0 {
-		slog.Warn("discarded relay telemetry writes postgres cannot store", "discarded", discarded, "error", firstErr)
 	}
 	return len(ops), nil
 }
@@ -1277,8 +1286,16 @@ func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now t
 			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
 			VALUES ($1, $2, $3, $4, NULL, $5)
 			ON CONFLICT (session_id) DO UPDATE SET
-				client_id = EXCLUDED.client_id,
-				relay_id = EXCLUDED.relay_id,
+				-- The session belongs to the relay and client of its latest
+				-- heartbeat; one that is written late does not take it back.
+				client_id = CASE
+					WHEN EXCLUDED.last_heartbeat_at >= relay_sessions.last_heartbeat_at THEN EXCLUDED.client_id
+					ELSE relay_sessions.client_id
+				END,
+				relay_id = CASE
+					WHEN EXCLUDED.last_heartbeat_at >= relay_sessions.last_heartbeat_at THEN EXCLUDED.relay_id
+					ELSE relay_sessions.relay_id
+				END,
 				last_heartbeat_at = GREATEST(relay_sessions.last_heartbeat_at, EXCLUDED.last_heartbeat_at),
 				terminal_at = CASE
 					WHEN relay_sessions.terminal_at IS NOT NULL
@@ -1339,15 +1356,22 @@ func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observ
 		return
 	}
 	if event.RelayID == "" {
+		// The session may have no row yet: its heartbeats can still be
+		// waiting in a buffer. The terminal event is stored regardless, so a
+		// heartbeat from before it that is written afterwards finds it and
+		// does not bring the session back. An existing row keeps its relay
+		// and client.
 		batch.Queue(`
-			UPDATE relay_sessions
-			SET terminal_at = CASE
-					WHEN terminal_at IS NULL OR terminal_at < $2 THEN $2
-					ELSE terminal_at
+			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
+			VALUES ($1, $2, '', $3, $3, $4)
+			ON CONFLICT (session_id) DO UPDATE SET
+				terminal_at = CASE
+					WHEN relay_sessions.terminal_at IS NULL OR relay_sessions.terminal_at < EXCLUDED.terminal_at
+					THEN EXCLUDED.terminal_at
+					ELSE relay_sessions.terminal_at
 				END,
-				updated_at = $3
-			WHERE session_id = $1
-		`, event.SessionID, observedAt, now)
+				updated_at = EXCLUDED.updated_at
+		`, event.SessionID, event.ClientID, observedAt, now)
 		return
 	}
 
