@@ -155,8 +155,9 @@ func TestPostgresTelemetrySinkReaderIsWindowBounded(t *testing.T) {
 }
 
 // TestPostgresTelemetrySinkOperationalStats pins the status counters computed
-// in Postgres: every rule of the in-memory accumulator, and the same answer
-// as the accumulator gives over the records the sink reads back.
+// in Postgres to the accumulator's over the same records, heartbeats included
+// although the store keeps none of them as events: every rule of
+// operationalStatusRecords reads the same from the session rollup.
 func TestPostgresTelemetrySinkOperationalStats(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	const window = 5 * time.Minute
@@ -184,8 +185,13 @@ func TestPostgresTelemetrySinkOperationalStats(t *testing.T) {
 	if got != operationalStatusWant {
 		t.Fatalf("stats = %+v, want %+v", got, operationalStatusWant)
 	}
-	if fromRecords := BuildOperationalTelemetryStats(sink.TelemetryRecords(now.Add(-window)), now, window); got != fromRecords {
-		t.Fatalf("stats = %+v, but the accumulator over the stored records gives %+v", got, fromRecords)
+	if got, want := countTelemetryRows(t, sink), len(sink.TelemetryRecords(now.Add(-2*time.Hour))); got != want || got >= len(records) {
+		t.Fatalf("%d of %d records stored as events, %d read back; expected the heartbeats left out", got, len(records), want)
+	}
+	for _, record := range sink.TelemetryRecords(now.Add(-2 * time.Hour)) {
+		if record.Event.Event == telemetryHeartbeatEvent {
+			t.Fatalf("heartbeat %s was stored as an event", record.Event.EventID)
+		}
 	}
 	if got, err := OperationalTelemetry(sink, now, window); err != nil || got != operationalStatusWant {
 		t.Fatalf("stats through OperationalTelemetry = %+v, %v, want %+v", got, err, operationalStatusWant)
@@ -197,24 +203,234 @@ func TestPostgresTelemetrySinkOperationalStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("operational stats a minute later: %v", err)
 	}
-	if fromRecords := BuildOperationalTelemetryStats(sink.TelemetryRecords(later.Add(-window)), later, window); got != fromRecords {
+	if fromRecords := BuildOperationalTelemetryStats(records, later, window); got != fromRecords {
 		t.Fatalf("stats a minute later = %+v, but the accumulator gives %+v", got, fromRecords)
 	}
 	if got == operationalStatusWant {
 		t.Fatal("stats did not change when the window moved")
 	}
+
+	// The same counters by a scan of the session rollup, as before the hour
+	// column is known to be set.
+	hourFrom := sink.sessionHourFrom.Swap(0)
+	defer sink.sessionHourFrom.Store(hourFrom)
+	if got, err := sink.OperationalTelemetryStats(now, window); err != nil || got != operationalStatusWant {
+		t.Fatalf("stats by scan = %+v, %v, want %+v", got, err, operationalStatusWant)
+	}
 }
 
-func TestTelemetryInsertStatement(t *testing.T) {
-	got := telemetryInsertStatement(2)
-	want := `INSERT INTO telemetry_events (` + telemetryInsertColumns + `) VALUES ` +
-		`($1,$2,$3,$4,$5,$6,$7,$8,$9,$10),($11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`
-	if got != want {
-		t.Fatalf("unexpected insert statement:\n got %s\nwant %s", got, want)
+// TestPostgresTelemetrySinkOperationalStatsReadSessionState pins where the
+// status counters part from the accumulator, because a heartbeat's state is
+// kept per session: a terminal event ends a session for good, however long
+// ago it arrived, and a heartbeat counts from when it was received.
+func TestPostgresTelemetrySinkOperationalStatsReadSessionState(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const window = 5 * time.Minute
+	sink := newTestPostgresTelemetrySink(t, now)
+	heartbeat := func(received, occurred time.Duration, clientID, sessionID string) TelemetryRecord {
+		record := validTelemetryRecord(now.Add(occurred), clientID+sessionID+occurred.String())
+		record.ReceivedAt = now.Add(received)
+		record.Event.Event = telemetryHeartbeatEvent
+		record.Event.ClientID, record.Event.SessionID = clientID, sessionID
+		return record
 	}
-	if count := strings.Count(telemetryInsertStatement(postgresTelemetryInsertChunk), "$"); count != postgresTelemetryInsertChunk*10 {
+	ended := validTelemetryRecord(now.Add(-30*time.Minute), "ended-long-ago")
+	ended.Event.Event = "connection_ended"
+	ended.Event.ClientID, ended.Event.SessionID = "resumed", "s-resumed"
+	records := []TelemetryRecord{
+		// Ended before the window, still heartbeating: seen, not active.
+		ended,
+		heartbeat(-time.Minute, -time.Minute, "resumed", "s-resumed"),
+		// Queued on the device and delivered late: seen and active by receipt.
+		heartbeat(-time.Minute, -20*time.Minute, "delayed", "s-delayed"),
+		// The latest heartbeat arrived before the window: not seen.
+		heartbeat(-6*time.Minute, -6*time.Minute, "quiet", "s-quiet"),
+	}
+	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	want := OperationalTelemetryStats{ClientsSeen: 2, ActiveClients: 1, ActiveSessions: 1}
+	if got, err := sink.OperationalTelemetryStats(now, window); err != nil || got != want {
+		t.Fatalf("stats = %+v, %v, want %+v", got, err, want)
+	}
+}
+
+// TestPostgresTelemetrySinkKeepsHeartbeatsOutOfEvents pins the write path: a
+// heartbeat is never a telemetry_events row, yet everything it reports is on
+// its session and on its relay's hourly counts, so the dashboard and the
+// status log still see a session that sends nothing else.
+func TestPostgresTelemetrySinkKeepsHeartbeatsOutOfEvents(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	ctx := context.Background()
+	heartbeat := func(ago time.Duration, id string, duration, sent, received int64) TelemetryRecord {
+		record := dashboardRecord(now.Add(-ago), id, telemetryHeartbeatEvent, "client-a", "session-a", "relay-1", nil,
+			map[string]int64{"session_duration_ms": duration, "bytes_sent": sent, "bytes_received": received})
+		record.RelayNodeClass = "foundation"
+		return record
+	}
+	records := []TelemetryRecord{
+		dashboardRecord(now.Add(-3*time.Hour), "a1", "connection_succeeded", "client-a", "session-a", "relay-1",
+			map[string]string{"country": "DE", "app_version": "1.2.0"}, nil),
+		heartbeat(2*time.Hour, "hb-1", 3_600_000, 100, 200),
+		heartbeat(time.Minute, "hb-2", 10_740_000, 900, 1500),
+	}
+	if err := sink.WriteTelemetry(ctx, records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	if err := sink.flush(); err != nil {
+		t.Fatalf("flush telemetry: %v", err)
+	}
+	stored := sink.TelemetryRecords(now.Add(-24 * time.Hour))
+	if len(stored) != 1 || stored[0].Event.EventID != "a1" || countTelemetryRows(t, sink) != 1 {
+		t.Fatalf("expected only the connection event stored as a row, got %d rows: %+v", countTelemetryRows(t, sink), stored)
+	}
+
+	sessions, total, err := sink.TelemetrySessions(now, time.Hour, 0, 10, sessionSort{})
+	if err != nil || total != 1 || len(sessions) != 1 {
+		t.Fatalf("1h sessions = %+v (total %d), %v", sessions, total, err)
+	}
+	session := sessions[0]
+	if !session.Active || session.Status != "succeeded" || session.Country != "DE" || session.AppVersion != "1.2.0" || session.RelayID != "relay-1" ||
+		session.DurationMS != 10_740_000 || session.BytesSent != 900 || session.BytesReceived != 1500 ||
+		!session.LastSeenAt.Equal(now.Add(-time.Minute)) || !session.StartedAt.Equal(now.Add(-3*time.Hour)) {
+		t.Fatalf("session built from heartbeats = %+v", session)
+	}
+	overview, err := sink.TelemetryOverview(now, time.Hour)
+	if err != nil {
+		t.Fatalf("1h overview: %v", err)
+	}
+	if overview.Totals.Sessions != 1 || overview.Totals.ActiveSessions != 1 || overview.Totals.ActiveClients != 1 ||
+		len(overview.ActiveRelays) != 1 || overview.ActiveRelays[0].NodeClass != "foundation" {
+		t.Fatalf("1h overview = totals %+v, active relays %+v", overview.Totals, overview.ActiveRelays)
+	}
+	relays, err := sink.TelemetryRelayStats(now, time.Hour, nil)
+	if err != nil {
+		t.Fatalf("1h relay stats: %v", err)
+	}
+	if len(relays.Relays) != 1 || relays.Relays[0].RelayID != "relay-1" || relays.Relays[0].ActiveSessions != 1 ||
+		!relays.Relays[0].LastSeenAt.Equal(now.Add(-time.Minute)) || relays.ActiveClients != 1 {
+		t.Fatalf("1h relay stats = %+v", relays)
+	}
+	status, err := sink.OperationalTelemetryStats(now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("operational stats: %v", err)
+	}
+	if want := (OperationalTelemetryStats{ClientsSeen: 1, ActiveClients: 1, ActiveSessions: 1}); status != want {
+		t.Fatalf("operational stats = %+v, want %+v", status, want)
+	}
+}
+
+// TestPostgresTelemetrySinkRepairsSessionHours pins the upgrade from, and the
+// return from a rollback to, a broker without last_seen_hour: a start builds
+// the index and sets the column on the recently seen rows that lack the right
+// value, vouches for it only that far back, and every later write sets it
+// whatever the row held.
+func TestPostgresTelemetrySinkRepairsSessionHours(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	ctx := context.Background()
+	seen := map[string]time.Duration{
+		"session-live":   10 * time.Minute,
+		"session-recent": telemetrySessionHourRepairWindow - 10*time.Minute,
+		"session-old":    telemetrySessionHourRepairWindow + 2*time.Hour,
+	}
+	var records []TelemetryRecord
+	for sessionID, ago := range seen {
+		records = append(records, dashboardRecord(now.Add(-ago), "seen-"+sessionID, telemetryHeartbeatEvent, "client-"+sessionID, sessionID, "", nil, nil))
+	}
+	if err := sink.WriteTelemetry(ctx, records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	if err := sink.flush(); err != nil {
+		t.Fatalf("flush telemetry: %v", err)
+	}
+	hourOf := func(sessionID string) *time.Time {
+		t.Helper()
+		var hour *time.Time
+		if err := sink.pool.QueryRow(ctx, `SELECT last_seen_hour FROM telemetry_sessions WHERE session_id = $1`, sessionID).Scan(&hour); err != nil {
+			t.Fatalf("read last_seen_hour of %s: %v", sessionID, err)
+		}
+		return hour
+	}
+	for sessionID, ago := range seen {
+		if hour := hourOf(sessionID); hour == nil || !hour.Equal(now.Add(-ago).Truncate(time.Hour)) {
+			t.Fatalf("%s written with last_seen_hour %v", sessionID, hour)
+		}
+	}
+
+	// What a broker without the column leaves: no value on the rows it
+	// inserted, a stale one on the rows it updated, and no index.
+	if _, err := sink.pool.Exec(ctx, `UPDATE telemetry_sessions SET last_seen_hour = CASE session_id
+		WHEN 'session-recent' THEN '2026-06-01T00:00:00Z'::timestamptz END`); err != nil {
+		t.Fatalf("age the hour column: %v", err)
+	}
+	if _, err := sink.pool.Exec(ctx, `DROP INDEX `+telemetrySessionHourIndex); err != nil {
+		t.Fatalf("drop the hour index: %v", err)
+	}
+
+	reopened := newTestPostgresTelemetrySinkWithoutCleanup(t, now)
+	t.Cleanup(func() { reopened.Close() })
+	var valid bool
+	if err := sink.pool.QueryRow(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, telemetrySessionHourIndex).Scan(&valid); err != nil || !valid {
+		t.Fatalf("hour index valid=%t after a start: %v", valid, err)
+	}
+	for _, sessionID := range []string{"session-live", "session-recent"} {
+		if hour := hourOf(sessionID); hour == nil || !hour.Equal(now.Add(-seen[sessionID]).Truncate(time.Hour)) {
+			t.Fatalf("%s repaired to last_seen_hour %v", sessionID, hour)
+		}
+	}
+	if hour := hourOf("session-old"); hour != nil {
+		t.Fatalf("session-old lies beyond the repair window but got last_seen_hour %v", hour)
+	}
+	horizon := now.Add(-telemetrySessionHourRepairWindow)
+	if !reopened.sessionHourCovers(horizon) || reopened.sessionHourCovers(horizon.Add(-time.Nanosecond)) {
+		t.Fatal("the hour column must be vouched for exactly as far back as the repair reached")
+	}
+	// A window reaching past that scans, and so still finds session-old.
+	sessions, total, err := reopened.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{})
+	if err != nil || total != 3 || len(sessions) != 3 {
+		t.Fatalf("24h sessions = %d of %d, %v", len(sessions), total, err)
+	}
+	if sessions, total, err = reopened.TelemetrySessions(now, time.Hour, 0, 10, sessionSort{}); err != nil || total != 1 || sessions[0].SessionID != "session-live" {
+		t.Fatalf("1h sessions = %+v (total %d), %v", sessions, total, err)
+	}
+
+	// The next event for a session sets the hour from the merged last_seen_at.
+	later := dashboardRecord(now, "seen-again", telemetryHeartbeatEvent, "client-session-old", "session-old", "", nil, nil)
+	if err := reopened.WriteTelemetry(ctx, []TelemetryRecord{later}); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	if err := reopened.flush(); err != nil {
+		t.Fatalf("flush telemetry: %v", err)
+	}
+	if hour := hourOf("session-old"); hour == nil || !hour.Equal(now.Truncate(time.Hour)) {
+		t.Fatalf("session-old rewritten with last_seen_hour %v", hour)
+	}
+}
+
+func TestTelemetryBatchCTE(t *testing.T) {
+	got := telemetryBatchCTE(2)
+	want := `batch (` + telemetryInsertColumns + `) AS (VALUES ` +
+		`($1::timestamptz,$2::inet,$3::text,$4::text,$5::timestamptz,$6::text,$7::text,$8::text,$9::text,$10::jsonb),` +
+		`($11,$12,$13,$14,$15,$16,$17,$18,$19,$20))`
+	if got != want {
+		t.Fatalf("unexpected batch CTE:\n got %s\nwant %s", got, want)
+	}
+	if count := strings.Count(telemetryBatchCTE(postgresTelemetryInsertChunk), "$"); count != postgresTelemetryInsertChunk*10 {
 		t.Fatalf("expected %d placeholders for a full chunk, got %d", postgresTelemetryInsertChunk*10, count)
 	}
+	if columns := len(strings.Split(telemetryInsertColumns, ",")); columns != len(telemetryInsertTypes) {
+		t.Fatalf("%d insert columns but %d types", columns, len(telemetryInsertTypes))
+	}
+}
+
+// telemetryRawInsertStatement stores a batch as event rows and nothing else,
+// heartbeats included: what a broker from before the rollup, or before
+// heartbeats stopped being stored, left in the table.
+func telemetryRawInsertStatement(rows int) string {
+	return `WITH ` + telemetryBatchCTE(rows) + `
+		INSERT INTO telemetry_events (` + telemetryInsertColumns + `) SELECT ` + telemetryInsertColumns + ` FROM batch`
 }
 
 func TestTelemetryInsertArgs(t *testing.T) {
@@ -360,7 +576,8 @@ func TestPostgresTelemetrySinkPruneDropsAgedPartitions(t *testing.T) {
 
 // TestPostgresTelemetrySchemaDropsSessionsLastSeenIndex pins the upgrade from
 // a database an earlier broker created: the schema bootstrap removes the BRIN
-// index on telemetry_sessions.last_seen_at and never recreates it.
+// index on telemetry_sessions.last_seen_at and never recreates it. The index
+// on last_seen_hour is the only secondary one (see prepareSessionHour).
 func TestPostgresTelemetrySchemaDropsSessionsLastSeenIndex(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -388,7 +605,7 @@ func TestPostgresTelemetrySchemaDropsSessionsLastSeenIndex(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("list telemetry_sessions indexes: %v", err)
 	}
-	if want := []string{"telemetry_sessions_pkey"}; !slices.Equal(indexes, want) {
+	if want := []string{telemetrySessionHourIndex, "telemetry_sessions_pkey"}; !slices.Equal(indexes, want) {
 		t.Fatalf("telemetry_sessions indexes = %v, want %v", indexes, want)
 	}
 }
@@ -515,6 +732,16 @@ func newTestPostgresTelemetrySinkWithoutCleanup(t *testing.T, now time.Time) *Po
 		t.Fatalf("open postgres telemetry sink: %v", err)
 	}
 	waitForRollupBackfill(t, sink)
+	// Likewise the hour index and repair, so short windows go through
+	// last_seen_hour deterministically.
+	select {
+	case <-sink.sessionHourExited:
+	case <-time.After(30 * time.Second):
+		t.Fatal("telemetry session hour preparation did not complete")
+	}
+	if !sink.sessionHourCovers(now.Add(-telemetrySessionHourRepairWindow)) {
+		t.Fatal("telemetry session hour preparation failed")
+	}
 	return sink
 }
 
