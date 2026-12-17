@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,18 +223,12 @@ func TestPostgresTelemetryQuerierMatchesInMemoryOverview(t *testing.T) {
 	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
 		t.Fatalf("write telemetry: %v", err)
 	}
-	memoryStore := &dashboardTelemetryStore{}
-	if err := memoryStore.WriteTelemetry(context.Background(), records); err != nil {
-		t.Fatalf("write telemetry to in-memory store: %v", err)
-	}
-	memory := newTelemetryReaderQuerier(memoryStore)
-	rollupReference := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
+	// Every window is served from the rollup, so the reference is the rollup's
+	// reading of the fixture (see rollupReferenceStore). The 1h window, which
+	// the fixture straddles, has its own test below.
+	reference := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
 
-	for _, window := range []time.Duration{time.Hour, 24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
-		reference := memory
-		if sink.useRollup(window) {
-			reference = rollupReference
-		}
+	for _, window := range []time.Duration{24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
 		want, err := reference.TelemetryOverview(now, window)
 		if err != nil {
 			t.Fatalf("in-memory overview (%s): %v", window, err)
@@ -258,8 +253,8 @@ func TestPostgresTelemetryQuerierMatchesInMemorySessions(t *testing.T) {
 	memory := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
 
 	window := 24 * time.Hour
-	if !sink.useRollup(window) {
-		t.Fatal("expected the 24h window to be served from the rollup")
+	if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != telemetryRollupSessionsWhere {
+		t.Fatal("expected the 24h window to be served from a scan of the rollup")
 	}
 	for _, page := range []struct{ offset, limit int }{
 		{0, 3},    // first page
@@ -283,8 +278,9 @@ func TestPostgresTelemetryQuerierMatchesInMemorySessions(t *testing.T) {
 	}
 }
 
-// Every column sort must page identically on both queriers, on the rollup
-// path (24h) and on the event path (1h), in both directions.
+// Every column sort must page identically on both queriers, for a window that
+// scans the rollup (24h) and one that goes through last_seen_hour (1h), in
+// both directions.
 func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -299,16 +295,17 @@ func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
 	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
 		t.Fatalf("write telemetry: %v", err)
 	}
-	memoryStore := &dashboardTelemetryStore{}
-	if err := memoryStore.WriteTelemetry(context.Background(), records); err != nil {
-		t.Fatalf("write telemetry to in-memory store: %v", err)
+	// The 1h reference holds only the window's sessions, so it is read over
+	// a window long enough for every one of their events.
+	references := map[time.Duration]struct {
+		querier telemetryReaderQuerier
+		window  time.Duration
+	}{
+		time.Hour:      {newTelemetryReaderQuerier(recentWindowReferenceStore(t, records, now, time.Hour)), telemetryRollupRetention},
+		24 * time.Hour: {newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)), 24 * time.Hour},
 	}
-	references := map[time.Duration]telemetryReaderQuerier{
-		time.Hour:      newTelemetryReaderQuerier(memoryStore),
-		24 * time.Hour: newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)),
-	}
-	if sink.useRollup(time.Hour) || !sink.useRollup(24*time.Hour) {
-		t.Fatal("expected the 1h window on the event path and the 24h window on the rollup")
+	if where, ok := sink.rollupSessionsWhere(now, time.Hour); !ok || where != telemetryRecentSessionsWhere {
+		t.Fatal("expected the 1h window to find its sessions through last_seen_hour")
 	}
 	for window, reference := range references {
 		for key := range sessionSortKeys {
@@ -316,7 +313,7 @@ func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
 				order := sessionSort{Key: key, Desc: desc}
 				for _, page := range []struct{ offset, limit int }{{0, 100}, {2, 3}, {100, 10}} {
 					name := fmt.Sprintf("window=%s sort=%s desc=%v offset=%d", window, key, desc, page.offset)
-					want, wantTotal, err := reference.TelemetrySessions(now, window, page.offset, page.limit, order)
+					want, wantTotal, err := reference.querier.TelemetrySessions(now, reference.window, page.offset, page.limit, order)
 					if err != nil {
 						t.Fatalf("in-memory %s: %v", name, err)
 					}
@@ -341,21 +338,12 @@ func TestPostgresTelemetryQuerierMatchesInMemoryRelayStats(t *testing.T) {
 	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
 		t.Fatalf("write telemetry: %v", err)
 	}
-	memoryStore := &dashboardTelemetryStore{}
-	if err := memoryStore.WriteTelemetry(context.Background(), records); err != nil {
-		t.Fatalf("write telemetry to in-memory store: %v", err)
-	}
-	memory := newTelemetryReaderQuerier(memoryStore)
-	rollupReference := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
+	reference := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
 
 	// relay-current is trusted only through this set; relay-ghost is in
 	// neither the set nor stamped, so it must vanish from both backends.
 	registered := []string{"relay-current"}
-	for _, window := range []time.Duration{time.Hour, 24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
-		reference := memory
-		if sink.useRollup(window) {
-			reference = rollupReference
-		}
+	for _, window := range []time.Duration{24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
 		want, err := reference.TelemetryRelayStats(now, window, registered)
 		if err != nil {
 			t.Fatalf("in-memory relay stats (%s): %v", window, err)
@@ -376,11 +364,11 @@ func TestPostgresTelemetryQuerierMatchesInMemoryRelayStats(t *testing.T) {
 	}
 }
 
-// rollupReferenceStore is the in-memory store the rollup-served windows (24h
-// through 31d) are held to. The rollup folds every event into its session the
-// moment it is ingested, so an event dated up to maxTelemetryFutureSkew ahead
-// of the broker clock counts at once, whereas the per-event path (and the 1h
-// window, which still uses it) hides it until the window reaches it. The
+// rollupReferenceStore is the in-memory store the rollup-served windows are
+// held to. The rollup folds every event into its session the moment it is
+// ingested, so an event dated up to maxTelemetryFutureSkew ahead of the
+// broker clock counts at once, whereas the per-event path hides it until the
+// window reaches it. The
 // reference therefore reads a future-dated event as occurring now, which is
 // what the rollup shows for one landing in the current hour. Everything else
 // in the fixture lies well inside both long windows, so the rollup's
@@ -454,7 +442,7 @@ func TestPostgresTelemetryRollupBackfill(t *testing.T) {
 	for _, record := range stored {
 		args = append(args, telemetryInsertArgs(record, now)...)
 	}
-	if _, err := sink.pool.Exec(ctx, telemetryInsertStatement(len(stored)), args...); err != nil {
+	if _, err := sink.pool.Exec(ctx, telemetryRawInsertStatement(len(stored)), args...); err != nil {
 		t.Fatalf("insert rows without rollup: %v", err)
 	}
 	if got := countRollupSessions(t, sink); got != 0 {
@@ -502,7 +490,7 @@ func assertRollupMatchesReference(t *testing.T, sink *PostgresTelemetrySink, rec
 	t.Helper()
 	reference := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
 	for _, window := range []time.Duration{24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
-		if !sink.useRollup(window) {
+		if _, ok := sink.rollupSessionsWhere(now, window); !ok {
 			t.Fatalf("expected the %s window to be served from the rollup", window)
 		}
 		want, err := reference.TelemetryOverview(now, window)
@@ -581,7 +569,7 @@ func TestPostgresTelemetryRollupMergeIsOrderIndependent(t *testing.T) {
 			if err := sink.ensurePartition(ctx, record.ReceivedAt); err != nil {
 				t.Fatalf("ensure partition: %v", err)
 			}
-			if _, err := sink.pool.Exec(ctx, telemetryInsertStatement(1), telemetryInsertArgs(record, now)...); err != nil {
+			if _, err := sink.pool.Exec(ctx, telemetryRawInsertStatement(1), telemetryInsertArgs(record, now)...); err != nil {
 				t.Fatalf("insert history row: %v", err)
 			}
 		}
@@ -639,7 +627,9 @@ func TestPostgresTelemetryRollupMergeBreaksReceiptTiesOnOccurrence(t *testing.T)
 	batch := []TelemetryRecord{record("lead", 2, "connection_attempted", map[string]string{"country": "CA"}, "relay-new")}
 	batch[0].RelayNodeClass = relay.NodeClassFoundation
 	for i := 1; i < postgresTelemetryInsertChunk; i++ {
-		batch = append(batch, record(fmt.Sprintf("fill-%d", i), 20+i, "session_heartbeat", nil, ""))
+		// Filler both paths read alike: an event stored as a row (a heartbeat
+		// is not) that feeds no count without a relay.
+		batch = append(batch, record(fmt.Sprintf("fill-%d", i), 20+i, "relay_failover", nil, ""))
 	}
 	// Second chunk: an older-occurring event with a different country, relay
 	// and class (volunteer stamp on relay-old).
@@ -734,22 +724,43 @@ func TestPostgresTelemetryRollupRelayClassFollowsReceipt(t *testing.T) {
 	}
 }
 
-// TestPostgresTelemetryRollupWindowSelection pins which windows the rollup
-// serves: never the 1h window, and nothing until the backfill has completed.
+// TestPostgresTelemetryRollupWindowSelection pins where a window's sessions
+// come from: the stored events until the backfill has completed, then the
+// rollup, which a short window reads through last_seen_hour once that is
+// known to be set as far back as the window reaches.
 func TestPostgresTelemetryRollupWindowSelection(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	windows := []time.Duration{time.Hour, 24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention}
 	sink := &PostgresTelemetrySink{backfillDone: make(chan struct{})}
-	for _, window := range []time.Duration{time.Hour, 24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
-		if sink.useRollup(window) {
+	sink.sessionHourFrom.Store(now.Add(-telemetrySessionHourRepairWindow).UnixNano())
+	for _, window := range windows {
+		if _, ok := sink.rollupSessionsWhere(now, window); ok {
 			t.Fatalf("window %s must not use the rollup before the backfill completes", window)
 		}
 	}
 	sink.markRollupReady()
-	if sink.useRollup(time.Hour) {
-		t.Fatal("the 1h window must keep aggregating events directly")
+	for _, window := range windows {
+		want := telemetryRollupSessionsWhere
+		if window == time.Hour {
+			want = telemetryRecentSessionsWhere
+		}
+		if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != want {
+			t.Fatalf("window %s is served with %q (ok=%t), want %q", window, where, ok, want)
+		}
 	}
-	for _, window := range []time.Duration{24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention} {
-		if !sink.useRollup(window) {
-			t.Fatalf("window %s must use the rollup once ready", window)
+	// The 1h window's receipt bound reaches two hours back; an hour column
+	// vouched for over less than that sends the window to the scan.
+	for from, want := range map[time.Duration]string{
+		0:                         telemetryRollupSessionsWhere, // not prepared yet
+		2 * time.Hour:             telemetryRecentSessionsWhere,
+		2*time.Hour - time.Second: telemetryRollupSessionsWhere,
+	} {
+		sink.sessionHourFrom.Store(0)
+		if from != 0 {
+			sink.sessionHourFrom.Store(now.Add(-from).UnixNano())
+		}
+		if where, _ := sink.rollupSessionsWhere(now, time.Hour); where != want {
+			t.Fatalf("hour column set from %s back: 1h window served with %q, want %q", from, where, want)
 		}
 	}
 }
@@ -1023,6 +1034,289 @@ func TestPostgresTelemetryFailureDiagnostics(t *testing.T) {
 	}
 	if got := byRelay["relay-tie"]; got.Failures != 2 || got.TopFailureReason != "alpha" {
 		t.Fatalf("relay-tie summary = %+v, want failures=2 top=alpha", got)
+	}
+}
+
+// recentWindowReferenceStore is the in-memory store a short window's sessions
+// are held to. A window served from the rollup holds each session whose latest
+// event lies in it, with everything the session ever reported, so the
+// reference keeps every event of those sessions and no other (and is then read
+// over a window long enough for all of them).
+func recentWindowReferenceStore(t *testing.T, records []TelemetryRecord, now time.Time, window time.Duration) *dashboardTelemetryStore {
+	t.Helper()
+	type span struct{ started, lastOccurred, lastSeen time.Time }
+	spans := make(map[string]*span)
+	for _, record := range records {
+		if record.Event.Event == telemetryAppConnectionEvent {
+			continue // never part of a session
+		}
+		at := spans[record.Event.SessionID]
+		if at == nil {
+			at = &span{started: record.Event.OccurredAt}
+			spans[record.Event.SessionID] = at
+		}
+		if record.Event.OccurredAt.Before(at.started) {
+			at.started = record.Event.OccurredAt
+		}
+		if record.Event.OccurredAt.After(at.lastOccurred) {
+			at.lastOccurred = record.Event.OccurredAt
+		}
+		if record.ReceivedAt.After(at.lastSeen) {
+			at.lastSeen = record.ReceivedAt
+		}
+	}
+	start := now.Add(-window)
+	var members []TelemetryRecord
+	for _, record := range records {
+		at := spans[record.Event.SessionID]
+		if at == nil || record.Event.Event == telemetryAppConnectionEvent {
+			continue
+		}
+		if at.lastSeen.After(start.Add(-maxTelemetryFutureSkew)) && !at.lastOccurred.Before(start) && !at.started.After(now) {
+			members = append(members, record)
+		}
+	}
+	return rollupReferenceStore(t, members, now)
+}
+
+// TestPostgresTelemetryRecentWindowMatchesReference holds the 1h window, which
+// finds its sessions through last_seen_hour, to the in-memory reading of the
+// fixture: its sessions are the ones whose latest event is in the window,
+// each with everything it ever reported (session-android is active on the
+// strength of one heartbeat, and keeps the attributes it sent before the
+// window opened), while everything that counts connection events counts the
+// window's own, edge exact. It must also answer exactly as a scan of the
+// table.
+func TestPostgresTelemetryRecentWindowMatchesReference(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	records := parityTelemetryRecords(now)
+	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	const window = time.Hour
+	if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != telemetryRecentSessionsWhere {
+		t.Fatal("expected the 1h window to find its sessions through last_seen_hour")
+	}
+	registered := []string{"relay-current"}
+
+	sessionReference := newTelemetryReaderQuerier(recentWindowReferenceStore(t, records, now, window))
+	wantSessions, wantTotal, err := sessionReference.TelemetrySessions(now, telemetryRollupRetention, 0, 100, sessionSort{})
+	if err != nil {
+		t.Fatalf("reference sessions: %v", err)
+	}
+	gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, 0, 100, sessionSort{})
+	if err != nil {
+		t.Fatalf("postgres sessions: %v", err)
+	}
+	if wantTotal != gotTotal {
+		t.Fatalf("sessions total: reference %d, postgres %d", wantTotal, gotTotal)
+	}
+	assertSameJSON(t, "1h sessions", wantSessions, gotSessions)
+	android := recentByID(gotSessions)["session-android"]
+	if !android.Active || android.Status != "succeeded" || android.AppVersion != "1.2.0" || android.Country != "DE" || android.BytesReceived != 9000 {
+		t.Fatalf("session-android in the 1h window = %+v", android)
+	}
+
+	// Who is in the window (sessions, clients, places, activity) reads the
+	// window's sessions; what happened in it (attempts, successes, failures
+	// and every event-grain panel) reads the window's events alone, as the
+	// in-memory aggregation of the same hour does.
+	bySession, err := sessionReference.TelemetryOverview(now, telemetryRollupRetention)
+	if err != nil {
+		t.Fatalf("reference session overview: %v", err)
+	}
+	memoryStore := &dashboardTelemetryStore{}
+	if err := memoryStore.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry to in-memory store: %v", err)
+	}
+	want, err := newTelemetryReaderQuerier(memoryStore).TelemetryOverview(now, window)
+	if err != nil {
+		t.Fatalf("reference event overview: %v", err)
+	}
+	want.Totals.Clients, want.Totals.Sessions = bySession.Totals.Clients, bySession.Totals.Sessions
+	want.Totals.ActiveClients, want.Totals.ActiveSessions = bySession.Totals.ActiveClients, bySession.Totals.ActiveSessions
+	want.TopCountries, want.TopCities, want.TopISPs = bySession.TopCountries, bySession.TopCities, bySession.TopISPs
+	want.ActiveRelays, want.ActiveCountries, want.ActiveCities = bySession.ActiveRelays, bySession.ActiveCountries, bySession.ActiveCities
+	want.ActiveISPs, want.ActiveOS = bySession.ActiveISPs, bySession.ActiveOS
+	got, err := sink.TelemetryOverview(now, window)
+	if err != nil {
+		t.Fatalf("postgres overview: %v", err)
+	}
+	// An active relay's class comes from the window's events, which the two
+	// references split between them; its name and count are what is compared.
+	withoutClass := func(relays []countSummary) []countSummary {
+		bare := append([]countSummary{}, relays...)
+		for i := range bare {
+			bare[i].NodeClass = ""
+		}
+		return bare
+	}
+	wantBare, gotBare := want, got
+	wantBare.ActiveRelays, gotBare.ActiveRelays = withoutClass(want.ActiveRelays), withoutClass(got.ActiveRelays)
+	assertSameJSON(t, "1h overview", wantBare, gotBare)
+	if got.Totals.ActiveSessions == 0 || len(got.ActiveRelays) == 0 {
+		t.Fatalf("expected active sessions in the 1h window, got totals %+v", got.Totals)
+	}
+
+	gotRelays, err := sink.TelemetryRelayStats(now, window, registered)
+	if err != nil {
+		t.Fatalf("postgres relay stats: %v", err)
+	}
+
+	// The same window by a scan of the table, as before the hour column is
+	// known to be set.
+	hourFrom := sink.sessionHourFrom.Swap(0)
+	defer sink.sessionHourFrom.Store(hourFrom)
+	if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != telemetryRollupSessionsWhere {
+		t.Fatal("expected the 1h window to scan the rollup without the hour column")
+	}
+	scanOverview, err := sink.TelemetryOverview(now, window)
+	if err != nil {
+		t.Fatalf("scan overview: %v", err)
+	}
+	assertSameJSON(t, "1h overview by scan", scanOverview, got)
+	scanSessions, scanTotal, err := sink.TelemetrySessions(now, window, 0, 100, sessionSort{})
+	if err != nil {
+		t.Fatalf("scan sessions: %v", err)
+	}
+	if scanTotal != gotTotal {
+		t.Fatalf("sessions total: scan %d, hour index %d", scanTotal, gotTotal)
+	}
+	assertSameJSON(t, "1h sessions by scan", scanSessions, gotSessions)
+	scanRelays, err := sink.TelemetryRelayStats(now, window, registered)
+	if err != nil {
+		t.Fatalf("scan relay stats: %v", err)
+	}
+	assertSameJSON(t, "1h relay stats by scan", scanRelays, gotRelays)
+}
+
+// TestPostgresTelemetryRecentWindowCountsItsOwnConnections pins the 1h
+// window's connection statistics to the window: sessions that connected
+// hours ago and are still running belong to it and are active, but their old
+// successes are not this hour's, and an event earlier in the window's first
+// clock hour is not in the window at all.
+func TestPostgresTelemetryRecentWindowCountsItsOwnConnections(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	var records []TelemetryRecord
+	for i := 0; i < 9; i++ {
+		client, session := fmt.Sprintf("client-%d", i), fmt.Sprintf("session-%d", i)
+		records = append(records,
+			dashboardRecord(now.Add(-3*time.Hour), "try-"+session, "connection_attempted", client, session, "relay-1", nil, nil),
+			dashboardRecord(now.Add(-3*time.Hour), "ok-"+session, "connection_succeeded", client, session, "relay-1", nil, nil),
+			dashboardRecord(now.Add(-time.Minute), "hb-"+session, telemetryHeartbeatEvent, client, session, "relay-1", nil, nil))
+	}
+	records = append(records,
+		dashboardRecord(now.Add(-10*time.Minute), "try-new", "connection_attempted", "client-new", "session-new", "relay-1", nil, nil),
+		dashboardRecord(now.Add(-10*time.Minute), "fail-new", "connection_failed", "client-new", "session-new", "",
+			map[string]string{"failure_stage": "tcp_connect"}, nil),
+		// 11:15, in the window's first clock hour but before the window.
+		dashboardRecord(now.Add(-75*time.Minute), "try-early", "connection_attempted", "client-early", "session-early", "relay-1", nil, nil),
+		dashboardRecord(now.Add(-75*time.Minute), "fail-early", "connection_failed", "client-early", "session-early", "", nil, nil),
+		dashboardRecord(now.Add(-75*time.Minute), "relay-early", "relay_attempt_failed", "client-early", "session-early", "relay-1", nil, nil))
+	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+
+	check := func(path string) {
+		t.Helper()
+		overview, err := sink.TelemetryOverview(now, time.Hour)
+		if err != nil {
+			t.Fatalf("%s overview: %v", path, err)
+		}
+		want := overviewTotals{Clients: 10, Sessions: 10, Attempts: 1, Successes: 0, Failures: 1, ActiveClients: 9, ActiveSessions: 9}
+		if overview.Totals != want {
+			t.Fatalf("%s totals = %+v, want %+v", path, overview.Totals, want)
+		}
+		var trend trendPoint
+		for _, point := range overview.Trend {
+			trend.Attempts += point.Attempts
+			trend.Successes += point.Successes
+			trend.Failures += point.Failures
+		}
+		if trend.Attempts != 1 || trend.Successes != 0 || trend.Failures != 1 {
+			t.Fatalf("%s trend sums to %+v, want one attempt and one failure", path, trend)
+		}
+		if len(overview.FailureStages) != 1 || overview.FailureStages[0] != (countSummary{Name: "tcp_connect", Count: 1}) {
+			t.Fatalf("%s failure stages = %+v", path, overview.FailureStages)
+		}
+		if len(overview.TopRelays) != 0 {
+			t.Fatalf("%s top relays = %+v, want none: no relay outcome lies in the window", path, overview.TopRelays)
+		}
+		relays, err := sink.TelemetryRelayStats(now, time.Hour, []string{"relay-1"})
+		if err != nil {
+			t.Fatalf("%s relay stats: %v", path, err)
+		}
+		if len(relays.Relays) != 1 || relays.Relays[0].Failures != 0 || relays.Relays[0].ActiveSessions != 9 ||
+			!relays.Relays[0].LastSeenAt.Equal(now.Add(-time.Minute)) {
+			t.Fatalf("%s relay stats = %+v", path, relays)
+		}
+	}
+	check("hour index")
+	hourFrom := sink.sessionHourFrom.Swap(0)
+	defer sink.sessionHourFrom.Store(hourFrom)
+	check("scan")
+
+	// The longer windows keep the rollup's reading: every session's whole life.
+	overview, err := sink.TelemetryOverview(now, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("24h overview: %v", err)
+	}
+	if overview.Totals.Attempts != 11 || overview.Totals.Successes != 9 || overview.Totals.Failures != 2 {
+		t.Fatalf("24h totals = %+v", overview.Totals)
+	}
+}
+
+// TestPostgresTelemetryRecentQueriesUseHourIndex pins that the short-window
+// predicates can be answered from the last_seen_hour index: with sequential
+// scans priced out, every query that carries one plans an index scan on it.
+func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	ctx := context.Background()
+	eventArgs, sessionArgs := telemetryWindowArgs(now, time.Hour)
+	pageArgs := append(append([]any{}, eventArgs...), 25, 0)
+	relayArgs := append(append([]any{}, sessionArgs...), []string{})
+	since := now.Add(-5 * time.Minute)
+	for name, query := range map[string]struct {
+		sql  string
+		args []any
+	}{
+		"overview":    {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryOverviewBody, sessionArgs},
+		"relay stats": {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryRelayStatsBody, relayArgs},
+		"sessions":    {telemetrySessionPageRollupQueryFor(telemetryRecentSessionsWhere, telemetrySessionDefaultOrder), pageArgs},
+		"status":      {telemetryOperationalStatsQueryFor(true), []any{since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout)}},
+	} {
+		tx, err := sink.pool.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+			t.Fatalf("disable sequential scans: %v", err)
+		}
+		rows, err := tx.Query(ctx, `EXPLAIN `+query.sql, query.args...)
+		if err != nil {
+			t.Fatalf("explain %s: %v", name, err)
+		}
+		var plan string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatalf("scan %s plan: %v", name, err)
+			}
+			plan += line + "\n"
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("explain %s: %v", name, err)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatalf("rollback: %v", err)
+		}
+		if !strings.Contains(plan, telemetrySessionHourIndex) {
+			t.Fatalf("%s does not plan through %s:\n%s", name, telemetrySessionHourIndex, plan)
+		}
 	}
 }
 

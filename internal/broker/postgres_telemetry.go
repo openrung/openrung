@@ -44,11 +44,29 @@ const (
 	// in memory instead of spilling to disk (see newPostgresTelemetrySink).
 	telemetryDashboardWorkMem = "32MB"
 
-	// telemetryRollupMinWindow is the shortest dashboard window served from
-	// the session/event-count rollup tables; shorter windows (1h) aggregate
-	// the window's events directly, where the exact per-event window edge is
-	// cheap and the rollup's per-session membership would be coarse.
-	telemetryRollupMinWindow = 24 * time.Hour
+	// telemetryLongWindow is the shortest dashboard window served wholly from
+	// the rollup tables, by a scan of telemetry_sessions. A shorter one (1h)
+	// holds few enough of that table's rows to find them through
+	// last_seen_hour, and counts its connection events directly, where the
+	// rollup's hour-granular edge would be coarse.
+	telemetryLongWindow = 24 * time.Hour
+
+	// telemetryHeartbeatEvent is folded into its session's rollup row at
+	// ingestion and never stored as a telemetry_events row (see
+	// telemetryRollupInsertStatement).
+	telemetryHeartbeatEvent = "session_heartbeat"
+
+	// telemetrySessionHourIndex finds the sessions of a short window (see
+	// prepareSessionHour for why it is not in the schema).
+	telemetrySessionHourIndex = "telemetry_sessions_last_seen_hour_idx"
+
+	// telemetrySessionHourRepairWindow is how far back each start brings
+	// last_seen_hour up to date on rows this version did not write. It spans
+	// the 1h dashboard window, the receipt bound's extra hour
+	// (maxTelemetryFutureSkew) and an hour to spare; a window reaching further
+	// back scans the table instead (see sessionHourCovers).
+	telemetrySessionHourRepairWindow = 3 * time.Hour
+	telemetrySessionHourRetry        = time.Minute
 
 	// telemetryRollupRetention is how long the rollup tables outlive the raw
 	// events (telemetryRetention), so the long dashboard windows keep counts
@@ -130,13 +148,16 @@ CREATE TABLE IF NOT EXISTS telemetry_app_counts (
 -- keyed by (hour, kind, k1, k2). Both are maintained in the same statement
 -- that inserts a batch's events, and backfilled from stored partitions on the
 -- first start after their introduction (telemetry_rollup_state tracks it).
--- telemetry_sessions deliberately carries no secondary index: every heartbeat
--- updates its row, and the lower fillfactor keeps those updates HOT so the
--- table does not bloat. Every window therefore scans the whole table. Rows do
--- not stay in last_seen_at order (space freed in old pages is reused by new
--- sessions), so the BRIN index earlier versions kept on last_seen_at matched
--- most of the table and read it block by block, slower than the sequential
--- scan it replaced; it is dropped below.
+-- Every heartbeat updates its telemetry_sessions row, and the lower fillfactor
+-- keeps those updates HOT so the table does not bloat. That rules out an index
+-- on last_seen_at, which every heartbeat changes. The only secondary index is
+-- on last_seen_hour, the UTC hour of last_seen_at, whose value changes once per
+-- session per hour (it is built outside this schema, see prepareSessionHour).
+-- Short windows find their sessions through it; the long windows scan the
+-- whole table. Rows do not stay in last_seen_at order (space freed in old pages
+-- is reused by new sessions), so the BRIN index earlier versions kept on
+-- last_seen_at matched most of the table and read it block by block, slower
+-- than the sequential scan it replaced; it is dropped below.
 CREATE TABLE IF NOT EXISTS telemetry_sessions (
 	session_id text PRIMARY KEY,
 	client_id text NOT NULL,
@@ -144,6 +165,8 @@ CREATE TABLE IF NOT EXISTS telemetry_sessions (
 	started_at timestamptz NOT NULL,
 	last_occurred_at timestamptz NOT NULL,
 	last_seen_at timestamptz NOT NULL,
+	-- NULL on rows last written before the column existed.
+	last_seen_hour timestamptz,
 	relay_id text NOT NULL,
 	relay_node_class text NOT NULL,
 	operating_system text NOT NULL,
@@ -213,6 +236,9 @@ CREATE TABLE IF NOT EXISTS telemetry_sessions (
 
 DROP INDEX IF EXISTS telemetry_sessions_last_seen_brin;
 
+ALTER TABLE telemetry_sessions
+	ADD COLUMN IF NOT EXISTS last_seen_hour timestamptz;
+
 CREATE TABLE IF NOT EXISTS telemetry_event_counts (
 	hour timestamptz NOT NULL,
 	kind text NOT NULL,
@@ -255,6 +281,11 @@ type telemetryEventPayload struct {
 // in Postgres too — TelemetryQuerier aggregation for the dashboard and a
 // short-window SELECT for the operational status log — so broker memory never
 // scales with telemetry volume and startup reads no old events.
+//
+// Two kinds of event are folded into a rollup at ingestion and never stored
+// as rows: application_connection (see telemetryAppConnectionEvent) and
+// session_heartbeat, by far the most frequent event, whose state lives on in
+// its session's telemetry_sessions row.
 type PostgresTelemetrySink struct {
 	pool *pgxpool.Pool
 	now  func() time.Time
@@ -276,11 +307,18 @@ type PostgresTelemetrySink struct {
 	// rollupReady reports that telemetry_sessions / telemetry_event_counts
 	// cover every stored event, i.e. the one-off backfill has completed (this
 	// process or an earlier one ran it to the end); until then the dashboard
-	// aggregates every window from events. backfillDone is closed at that
-	// point; backfillExited when the backfill goroutine has returned.
+	// aggregates every window from the stored events. backfillDone is closed
+	// at that point; backfillExited when the backfill goroutine has returned.
 	rollupReady    atomic.Bool
 	backfillDone   chan struct{}
 	backfillExited chan struct{}
+
+	// sessionHourFrom is the receipt time, in Unix nanoseconds, after which
+	// every telemetry_sessions row is known to carry its last_seen_hour: zero
+	// until prepareSessionHour has run in this process. sessionHourExited is
+	// closed when its goroutine has returned.
+	sessionHourFrom   atomic.Int64
+	sessionHourExited chan struct{}
 
 	// flushMu serialises flushes so a ticker flush and a threshold flush
 	// cannot reorder or interleave batches.
@@ -326,6 +364,8 @@ func newPostgresTelemetrySink(ctx context.Context, databaseURL string, now func(
 		done:           make(chan struct{}),
 		backfillDone:   make(chan struct{}),
 		backfillExited: make(chan struct{}),
+
+		sessionHourExited: make(chan struct{}),
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
@@ -356,6 +396,7 @@ func newPostgresTelemetrySink(ctx context.Context, databaseURL string, now func(
 	} else {
 		go sink.backfillLoop()
 	}
+	go sink.sessionHourLoop()
 	go sink.flushLoop(flushInterval)
 	return sink, nil
 }
@@ -419,8 +460,9 @@ func (s *PostgresTelemetrySink) WriteTelemetry(ctx context.Context, records []Te
 
 // TelemetryRecords satisfies TelemetryReader with the stored events received
 // since a time; result size scales with that window, not with stored history.
-// Neither the dashboard nor the status log goes through this: they use the
-// aggregated TelemetryQuerier and OperationalTelemetryQuerier methods. Reads
+// Heartbeats are not among them: this store keeps their state per session, not
+// as events. Neither the dashboard nor the status log goes through this: they
+// use the aggregated TelemetryQuerier and OperationalTelemetryQuerier methods. Reads
 // are best-effort like the JSONL sink's: on query failure it logs and reports
 // no activity rather than failing the caller.
 func (s *PostgresTelemetrySink) TelemetryRecords(since time.Time) []TelemetryRecord {
@@ -462,39 +504,57 @@ func (s *PostgresTelemetrySink) TelemetryRecords(since time.Time) []TelemetryRec
 	return records
 }
 
-// telemetryOperationalStatsQuery computes BuildOperationalTelemetryStats in
-// Postgres, over the same events TelemetryRecords would return: $1 is the
-// partition-pruning receipt bound, $2 and $3 the window, $4 the heartbeat
-// threshold for an active session. Heartbeats are counted like any other
-// event, so a client that only sent heartbeats in the window is still seen.
-// Only envelope columns are read; the payload never leaves the table.
+// telemetryOperationalStatsQueryFor computes the status counters in Postgres:
+// $1 is the partition-pruning receipt bound, $2 and $3 the window, $4 the
+// heartbeat threshold for an active session. Only envelope columns are read;
+// the payload never leaves the table.
 //
-// As in the accumulator, a session is terminal once any terminal event is in
-// the window, whatever came after it; its client is the one its earliest
-// received event named; and a failure is keyed by event_id, falling back to
-// the session.
-const telemetryOperationalStatsQuery = `
+// Starts, failures and the clients that sent any stored event come from the
+// window's events, as BuildOperationalTelemetryStats counts them: a failure is
+// keyed by event_id, falling back to the session. Heartbeats are not stored as
+// events, so what they contribute comes from telemetry_sessions instead. As in
+// the accumulator, an active session's client is the one its earliest received
+// event named. Two things read a little differently:
+//
+//   - a session's clients are seen when its latest heartbeat was received in
+//     the window (the accumulator goes by when a heartbeat occurred), so a
+//     client that only sent heartbeats is still counted;
+//   - a session is active while that heartbeat is recent and no terminal event
+//     has ever arrived for it, the dashboard's rule (the accumulator only
+//     knows the terminal events inside the window).
+//
+// byHour finds the sessions through last_seen_hour, which is less than an
+// hour before the latest heartbeat a row has seen; without it the table is
+// scanned (see sessionHourCovers).
+func telemetryOperationalStatsQueryFor(byHour bool) string {
+	recent := `last_heartbeat_at > $2`
+	if byHour {
+		recent = `last_seen_hour > $2::timestamptz - interval '1 hour' AND ` + recent
+	}
+	return `
 WITH events AS (
-	SELECT event, event_id, client_id, session_id, received_at, occurred_at
+	SELECT event, event_id, client_id, session_id
 	FROM telemetry_events
 	WHERE received_at > $1 AND occurred_at >= $2 AND occurred_at <= $3
 		AND event <> 'application_connection'
-), sessions AS (
-	SELECT
-		(array_agg(client_id ORDER BY received_at, occurred_at))[1] AS client_id,
-		bool_or(event IN ('connection_failed', 'connection_ended', 'tunnel_stopped')) AS terminal,
-		MAX(received_at) FILTER (WHERE event = 'session_heartbeat') AS last_heartbeat_at
-	FROM events
-	GROUP BY session_id
+), recent AS (
+	SELECT client_id, client_ids, terminal, last_heartbeat_at
+	FROM telemetry_sessions
+	WHERE ` + recent + `
 ), active AS (
-	SELECT client_id FROM sessions WHERE NOT terminal AND last_heartbeat_at > $4
+	SELECT client_id FROM recent WHERE NOT terminal AND last_heartbeat_at > $4
+), clients AS (
+	SELECT client_id FROM events
+	UNION
+	SELECT c FROM recent CROSS JOIN LATERAL unnest(recent.client_ids) AS c
 )
 SELECT
-	(SELECT COUNT(DISTINCT client_id) FROM events WHERE client_id <> ''),
+	(SELECT COUNT(*) FROM clients WHERE client_id <> ''),
 	(SELECT COUNT(DISTINCT session_id) FROM events WHERE event = 'connection_attempted' AND session_id <> ''),
 	(SELECT COUNT(DISTINCT CASE WHEN event_id <> '' THEN event_id ELSE session_id END) FROM events WHERE event = 'connection_failed'),
 	(SELECT COUNT(DISTINCT client_id) FROM active),
 	(SELECT COUNT(*) FROM active)`
+}
 
 // OperationalTelemetryStats implements OperationalTelemetryQuerier for the
 // periodic status log.
@@ -509,7 +569,7 @@ func (s *PostgresTelemetrySink) OperationalTelemetryStats(now time.Time, window 
 	var stats OperationalTelemetryStats
 	// The extra hour on the receipt bound mirrors maxTelemetryFutureSkew, as
 	// in TelemetryRecords.
-	err := s.pool.QueryRow(ctx, telemetryOperationalStatsQuery,
+	err := s.pool.QueryRow(ctx, telemetryOperationalStatsQueryFor(s.sessionHourCovers(since)),
 		since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout),
 	).Scan(&stats.ClientsSeen, &stats.SessionsStarted, &stats.Failures, &stats.ActiveClients, &stats.ActiveSessions)
 	if err != nil {
@@ -570,7 +630,7 @@ func (s *PostgresTelemetrySink) flushLoop(flushInterval time.Duration) {
 	}
 }
 
-// flush inserts the pending buffer and upserts the pending app-count rollup.
+// flush writes the pending buffer and upserts the pending app-count rollup.
 // On failure each is put back (records at the front of the buffer, capped by
 // pendingLimit; counts re-merged into the rollup, capped by its entry limit)
 // so the next flush retries it — a chunk that had already been written before
@@ -695,12 +755,12 @@ func (s *PostgresTelemetrySink) insertBatch(ctx context.Context, batch []storedT
 
 	for start := 0; start < len(batch); start += postgresTelemetryInsertChunk {
 		chunk := batch[start:min(start+postgresTelemetryInsertChunk, len(batch))]
-		args := make([]any, 0, len(chunk)*10)
+		args := make([]any, 0, len(chunk)*len(telemetryInsertTypes))
 		for _, stored := range chunk {
 			args = append(args, telemetryInsertArgs(stored.record, now)...)
 		}
-		// One statement inserts the chunk and folds it into the dashboard
-		// rollup, so the events and their rollup land (or fail) together.
+		// One statement folds the chunk into the dashboard rollup and inserts
+		// the events it keeps as rows, so they land (or fail) together.
 		if _, err := s.pool.Exec(ctx, telemetryRollupInsertStatement(len(chunk)), args...); err != nil {
 			return fmt.Errorf("insert telemetry events: %w", err)
 		}
@@ -718,22 +778,32 @@ func insertReceivedAt(record TelemetryRecord, now time.Time) time.Time {
 	return now
 }
 
-func telemetryInsertStatement(rows int) string {
+// telemetryInsertTypes are the types of telemetryInsertColumns, in order.
+var telemetryInsertTypes = [...]string{"timestamptz", "inet", "text", "text", "timestamptz", "text", "text", "text", "text", "jsonb"}
+
+// telemetryBatchCTE is a flush chunk as a CTE named batch, one row of
+// telemetryInsertArgs per record. The first row is cast, which types the
+// parameters of every row under it.
+func telemetryBatchCTE(rows int) string {
 	var b strings.Builder
-	b.WriteString(`INSERT INTO telemetry_events (` + telemetryInsertColumns + `) VALUES `)
+	b.WriteString(`batch (` + telemetryInsertColumns + `) AS (VALUES `)
 	for row := 0; row < rows; row++ {
 		if row > 0 {
 			b.WriteByte(',')
 		}
 		b.WriteByte('(')
-		for column := 0; column < 10; column++ {
+		for column, columnType := range telemetryInsertTypes {
 			if column > 0 {
 				b.WriteByte(',')
 			}
-			fmt.Fprintf(&b, "$%d", row*10+column+1)
+			fmt.Fprintf(&b, "$%d", row*len(telemetryInsertTypes)+column+1)
+			if row == 0 {
+				b.WriteString("::" + columnType)
+			}
 		}
 		b.WriteByte(')')
 	}
+	b.WriteByte(')')
 	return b.String()
 }
 
@@ -967,10 +1037,92 @@ func (s *PostgresTelemetrySink) listPartitions(ctx context.Context) ([]string, e
 	return names, rows.Err()
 }
 
-// useRollup reports whether a dashboard window is served from the rollup
-// tables: long enough to want it, and backfilled so it covers the window.
-func (s *PostgresTelemetrySink) useRollup(window time.Duration) bool {
-	return window >= telemetryRollupMinWindow && s.rollupReady.Load()
+// rollupSessionsWhere is the telemetry_sessions membership predicate a
+// dashboard window is served with, and whether the rollup tables can serve it
+// at all: they cover every stored event only once the backfill has completed,
+// and until then a window is aggregated from the stored events instead. A
+// short window goes through last_seen_hour where that is known to be set.
+func (s *PostgresTelemetrySink) rollupSessionsWhere(now time.Time, window time.Duration) (where string, ok bool) {
+	if !s.rollupReady.Load() {
+		return "", false
+	}
+	// The window's receipt bound is widened as in telemetryWindowArgs.
+	if window < telemetryLongWindow && s.sessionHourCovers(now.Add(-window-maxTelemetryFutureSkew)) {
+		return telemetryRecentSessionsWhere, true
+	}
+	return telemetryRollupSessionsWhere, true
+}
+
+// rollupPathCTEs is the preamble the overview and relay statistics of a
+// window are aggregated under, when the rollup tables can serve it: the
+// recent path for a short window, the rollup path for a long one.
+func (s *PostgresTelemetrySink) rollupPathCTEs(now time.Time, window time.Duration) (ctes string, ok bool) {
+	where, ok := s.rollupSessionsWhere(now, window)
+	switch {
+	case !ok:
+		return "", false
+	case window < telemetryLongWindow:
+		return telemetryRecentPathCTEs(where), true
+	default:
+		return telemetryRollupPathCTEs(where), true
+	}
+}
+
+// sessionHourCovers reports whether sessions last seen after `since` can be
+// found through last_seen_hour. Rows this version writes always carry it, and
+// prepareSessionHour fills it in on the recent rows an earlier version left,
+// so it holds from that pass's horizon on.
+func (s *PostgresTelemetrySink) sessionHourCovers(since time.Time) bool {
+	from := s.sessionHourFrom.Load()
+	return from != 0 && since.UnixNano() >= from
+}
+
+// sessionHourLoop runs prepareSessionHour until it succeeds.
+func (s *PostgresTelemetrySink) sessionHourLoop() {
+	defer close(s.sessionHourExited)
+	for {
+		err := s.prepareSessionHour()
+		if err == nil {
+			return
+		}
+		select {
+		case <-s.stop:
+			return
+		default:
+		}
+		slog.Error("could not prepare the telemetry session hour index", "error", err)
+		select {
+		case <-time.After(telemetrySessionHourRetry):
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+// prepareSessionHour makes last_seen_hour usable for short windows: it builds
+// the index, then sets the column on every recently seen row that lacks the
+// right value. Those are the rows a version without the column wrote, whether
+// before the upgrade or during a rollback, which leaves the column untouched.
+// The index builds CONCURRENTLY so ingestion keeps writing meanwhile, which is
+// why it is not in the schema (see ensureConcurrentIndex). The repair reads
+// the whole table once, off the request path.
+func (s *PostgresTelemetrySink) prepareSessionHour() error {
+	ctx, cancel := s.pruneContext(postgresTelemetrySessionPruneTimeout)
+	defer cancel()
+	if err := ensureConcurrentIndex(ctx, s.pool, telemetrySessionHourIndex, `telemetry_sessions (last_seen_hour)`); err != nil {
+		return err
+	}
+	from := s.now().UTC().Add(-telemetrySessionHourRepairWindow)
+	started := time.Now()
+	repaired, err := s.pool.Exec(ctx, telemetrySessionHourRepairStatement, from)
+	if err != nil {
+		return fmt.Errorf("repair telemetry session hours: %w", err)
+	}
+	s.sessionHourFrom.Store(from.UnixNano())
+	if repaired.RowsAffected() > 0 {
+		slog.Info("repaired telemetry session hours", "sessions", repaired.RowsAffected(), "elapsed", time.Since(started).Round(time.Millisecond).String())
+	}
+	return nil
 }
 
 func (s *PostgresTelemetrySink) markRollupReady() {
@@ -1091,6 +1243,7 @@ func (s *PostgresTelemetrySink) Close() error {
 		close(s.stop)
 		<-s.done
 		<-s.backfillExited
+		<-s.sessionHourExited
 		s.mu.Lock()
 		s.closed = true
 		s.mu.Unlock()

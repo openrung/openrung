@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/openrung/openrung/brokerapi"
 )
@@ -316,32 +317,39 @@ func revokeUserLeases(ctx context.Context, tx pgx.Tx, userID string, now time.Ti
 const leaseExpiryIndex = "access_leases_expires_at_idx"
 
 // ensureLeaseExpiryIndex builds leaseExpiryIndex unless a valid one exists.
-// It is not part of postgresSchema because it builds CONCURRENTLY, which
-// keeps lease writes flowing during the build but cannot run in the schema's
-// transaction. A concurrent build that was interrupted leaves an invalid
-// index that Postgres maintains and never uses, and IF NOT EXISTS would
-// accept it, so one found here is dropped and built again.
+// It is not part of postgresSchema because it builds CONCURRENTLY (see
+// ensureConcurrentIndex).
 func (s *PostgresStore) ensureLeaseExpiryIndex(ctx context.Context) error {
+	return ensureConcurrentIndex(ctx, s.pool, leaseExpiryIndex, `access_leases (expires_at)`)
+}
+
+// ensureConcurrentIndex builds the named index on `target` (a table and its
+// column list, both compile-time strings) unless a valid one exists. It builds
+// CONCURRENTLY, which keeps writes to the table flowing during the build but
+// cannot run inside a schema transaction. A concurrent build that was
+// interrupted leaves an invalid index that Postgres maintains and never uses,
+// and IF NOT EXISTS would accept it, so one found here is dropped and built
+// again.
+func ensureConcurrentIndex(ctx context.Context, pool *pgxpool.Pool, name, target string) error {
 	var valid bool
-	err := s.pool.QueryRow(ctx,
-		`SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, leaseExpiryIndex).Scan(&valid)
+	err := pool.QueryRow(ctx,
+		`SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, name).Scan(&valid)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 	case err != nil:
-		return fmt.Errorf("inspect lease expiry index: %w", err)
+		return fmt.Errorf("inspect index %s: %w", name, err)
 	case valid:
 		return nil
 	default:
-		if _, err := s.pool.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+leaseExpiryIndex); err != nil {
-			return fmt.Errorf("drop invalid lease expiry index: %w", err)
+		if _, err := pool.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+name); err != nil {
+			return fmt.Errorf("drop invalid index %s: %w", name, err)
 		}
 	}
 	started := time.Now()
-	if _, err := s.pool.Exec(ctx,
-		`CREATE INDEX CONCURRENTLY IF NOT EXISTS `+leaseExpiryIndex+` ON access_leases (expires_at)`); err != nil {
-		return fmt.Errorf("build lease expiry index: %w", err)
+	if _, err := pool.Exec(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS `+name+` ON `+target); err != nil {
+		return fmt.Errorf("build index %s: %w", name, err)
 	}
-	slog.Info("built lease expiry index", "index", leaseExpiryIndex, "elapsed", time.Since(started).Round(time.Millisecond).String())
+	slog.Info("built index", "index", name, "elapsed", time.Since(started).Round(time.Millisecond).String())
 	return nil
 }
 

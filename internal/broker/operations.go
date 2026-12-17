@@ -22,8 +22,9 @@ type OperationalTelemetryQuerier interface {
 
 // OperationalTelemetry returns the status counters for the window ending at
 // now, from the store itself when it can aggregate and otherwise from its
-// records. Both paths count the same things; BuildOperationalTelemetryStats
-// defines them.
+// records. BuildOperationalTelemetryStats defines what is counted; a store
+// that keeps heartbeat state per session rather than as records says where
+// its reading of that state differs (see telemetryOperationalStatsQueryFor).
 func OperationalTelemetry(reader TelemetryReader, now time.Time, window time.Duration) (OperationalTelemetryStats, error) {
 	if querier, ok := reader.(OperationalTelemetryQuerier); ok {
 		return querier.OperationalTelemetryStats(now, window)

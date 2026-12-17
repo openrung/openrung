@@ -140,7 +140,10 @@ durations. They bypass the durable client outbox so a delayed retry cannot make
 an ended session appear active. Each heartbeat request also carries queued
 ordinary telemetry when available. The broker considers a session active for
 150 seconds after its latest received heartbeat unless a terminal event has
-arrived.
+arrived. The Postgres telemetry store does not keep heartbeats as events: each
+one updates its session's row in the dashboard rollup (latest receipt,
+durations, traffic counters and attributes) and its relay's hourly counts, and
+is then dropped. The JSONL store keeps them like any other event.
 
 Clients that can measure tunneled traffic add cumulative `bytes_sent`
 (client-to-relay upload) and `bytes_received` (download) measurements to
@@ -337,7 +340,12 @@ GET /admin/api/dashboard/overview?window=24h
 ```
 
 Valid windows are `1h`, `24h`, `7d`, `14d`, and `31d`. The trend is bucketed by
-hour up to `7d` and by UTC day beyond. Raw events are kept for seven days, so
+hour up to `7d` and by UTC day beyond. On the Postgres telemetry store a
+session belongs to a window when its latest event or heartbeat does. The `1h`
+window counts attempts, successes, failures and the trend from the events
+inside the hour alone. The longer windows read the dashboard rollup, where a
+session carries everything it has reported and event counts start at the
+window's first UTC hour, taken whole. Raw events are kept for seven days, so
 only the Postgres telemetry store serves the two longer windows in full: its
 dashboard rollup (one row per session plus hourly event counts) is kept for 31
 days, and sessions older than seven days keep their counts but lose their

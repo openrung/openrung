@@ -1162,7 +1162,7 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 
 // Close stops the background work, writes what is still buffered and closes
 // the pool. An index build still running is cancelled; the next start
-// replaces the invalid index it leaves (see ensureLeaseExpiryIndex).
+// replaces the invalid index it leaves (see ensureConcurrentIndex).
 func (s *PostgresStore) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
