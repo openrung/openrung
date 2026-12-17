@@ -340,10 +340,12 @@ GET /admin/api/dashboard/overview?window=24h
 ```
 
 Valid windows are `1h`, `24h`, `7d`, `14d`, and `31d`. The trend is bucketed by
-hour up to `7d` and by UTC day beyond. The Postgres telemetry store answers
-every window from its dashboard rollup: a session belongs to a window when its
-latest event does, with everything it has reported, and event counts start at
-the window's first UTC hour, taken whole. Raw events are kept for seven days, so
+hour up to `7d` and by UTC day beyond. On the Postgres telemetry store a
+session belongs to a window when its latest event or heartbeat does. The `1h`
+window counts attempts, successes, failures and the trend from the events
+inside the hour alone. The longer windows read the dashboard rollup, where a
+session carries everything it has reported and event counts start at the
+window's first UTC hour, taken whole. Raw events are kept for seven days, so
 only the Postgres telemetry store serves the two longer windows in full: its
 dashboard rollup (one row per session plus hourly event counts) is kept for 31
 days, and sessions older than seven days keep their counts but lose their

@@ -9,17 +9,22 @@ import (
 )
 
 // The dashboard queries below reproduce buildTelemetryOverview in SQL. They
-// come in two flavours that share one panel-building body and differ only in
-// where the window's rows come from:
+// come in three flavours that share one panel-building body and differ only
+// in where the window's rows come from:
 //
 //   - The rollup path reads telemetry_sessions and telemetry_event_counts,
 //     which ingestion maintains incrementally (see telemetryRollupStatement),
 //     so a window costs one pass over its sessions rather than over every
 //     event. Window membership is per session (a session is in the window
 //     when its latest event is) and the event-grain edge is hour-granular,
-//     exactly like top_applications. It serves every window: the long ones
-//     scan telemetry_sessions, the 1h window finds its sessions through
-//     last_seen_hour (see telemetryRecentSessionsWhere).
+//     exactly like top_applications. It serves the 24h and longer windows.
+//   - The recent path (1h) takes its sessions from telemetry_sessions too,
+//     since only that table knows the heartbeats, finding them through
+//     last_seen_hour instead of a scan. Everything that counts connection
+//     events (attempts, successes, failures, the trend, the failure, access
+//     and relay panels) it counts from the window's stored events, so the
+//     edge is exact where an hour-granular one would be up to an hour wide of
+//     a one-hour window (see telemetryRecentPathCTEs).
 //   - The event path scans telemetry_events bounded by the window. Its
 //     `events` CTE extracts the payload fields the aggregator reads,
 //     `session_rows` groups them per session with the same semantics as
@@ -314,7 +319,10 @@ const (
 // receipt then occurrence, exactly the accumulator's latest-non-empty rule,
 // not by the hour an event claims to have occurred in.
 const telemetryEventCountsCTE = `
-event_counts AS (
+event_counts AS (` + telemetryEventCountsSelect + `
+)`
+
+const telemetryEventCountsSelect = `
 	SELECT ` + telemetryOccurredHour + ` AS hour, 'trend'::text AS kind, event AS k1, ''::text AS k2,
 		COUNT(*)::bigint AS n, 0::bigint AS s1, 0::bigint AS s2, NULL::timestamptz AS last_at, NULL::text AS v, NULL::timestamptz AS v_at, NULL::timestamptz AS v_occurred_at
 	FROM events WHERE event IN ('connection_attempted', 'connection_succeeded', 'connection_failed') GROUP BY 1, 3
@@ -339,8 +347,7 @@ event_counts AS (
 		(array_agg(relay_node_class ORDER BY received_at DESC, occurred_at DESC) FILTER (WHERE relay_node_class <> ''))[1],
 		MAX(received_at) FILTER (WHERE relay_node_class <> ''),
 		(array_agg(occurred_at ORDER BY received_at DESC, occurred_at DESC) FILTER (WHERE relay_node_class <> ''))[1]
-	FROM events WHERE relay_id <> '' GROUP BY 1, 3
-)`
+	FROM events WHERE relay_id <> '' GROUP BY 1, 3`
 
 // telemetryEventPathCTEs is the event path's preamble: everything the shared
 // bodies need, derived from the window's events.
@@ -382,6 +389,56 @@ event_counts AS (
 	SELECT hour, kind, k1, k2, n, s1, s2, last_at, v, v_at, v_occurred_at
 	FROM telemetry_event_counts
 	WHERE hour >= date_trunc('hour', $2::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND hour <= $3
+), ` + telemetrySessionsCTE
+}
+
+// telemetryRecentPathCTEs is the recent path's preamble, for a window short
+// enough that the rollup's hour-granular edge and whole-life session flags
+// would misstate it. The window's sessions, and with them the clients,
+// places and activity, come from telemetry_sessions under the given
+// membership predicate, because a running session may have sent nothing but
+// heartbeats in the window. What it counts of connections comes from the
+// window's stored events alone:
+//
+//   - a session attempted, succeeded or failed when an event in the window
+//     says so, not when it ever did, so nine sessions connected hours ago
+//     and one failure now read as one attempt that failed;
+//   - the event-grain counts are those of the window's events, edge exact.
+//
+// The one event-grain row heartbeats feed is relay_seen (a relay's latest
+// receipt and class), so that row still comes from the hourly rollup, kept
+// to the hours whose latest receipt is inside the window.
+func telemetryRecentPathCTEs(sessionsWhere string) string {
+	return `WITH ` + telemetryEventsCTE + `,
+window_flags AS (
+	SELECT session_id,
+		bool_or(event = 'connection_attempted') AS attempted,
+		bool_or(event = 'connection_succeeded') AS succeeded,
+		bool_or(event = 'connection_failed') AS failed
+	FROM events
+	GROUP BY session_id
+),
+session_rows AS (
+	SELECT client_id, client_ids, relay_id, operating_system,
+		country, city, organization, asn, isp, last_heartbeat_at,
+		COALESCE(w.attempted, false) AS attempted,
+		COALESCE(w.succeeded, false) AS succeeded,
+		COALESCE(w.failed, false) AS failed,
+		terminal
+	FROM telemetry_sessions
+	LEFT JOIN window_flags w USING (session_id)
+	` + sessionsWhere + `
+),
+stored_counts AS (` + telemetryEventCountsSelect + `
+),
+event_counts AS (
+	SELECT hour, kind, k1, k2, n, s1, s2, last_at, v, v_at, v_occurred_at
+	FROM stored_counts WHERE kind <> 'relay_seen'
+	UNION ALL
+	SELECT hour, kind, k1, k2, n, s1, s2, last_at, v, v_at, v_occurred_at
+	FROM telemetry_event_counts
+	WHERE kind = 'relay_seen' AND last_at >= $2
+		AND hour >= date_trunc('hour', $2::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND hour <= $3
 ), ` + telemetrySessionsCTE
 }
 
@@ -889,8 +946,8 @@ func (s *PostgresTelemetrySink) TelemetryOverview(now time.Time, window time.Dur
 	_, sessionArgs := telemetryWindowArgs(now, window)
 
 	query := telemetryOverviewEventsQuery
-	if where, ok := s.rollupSessionsWhere(now, window); ok {
-		query = telemetryRollupPathCTEs(where) + telemetryOverviewBody
+	if ctes, ok := s.rollupPathCTEs(now, window); ok {
+		query = ctes + telemetryOverviewBody
 	}
 	trend, counts, relayFailureReasons, relayClasses, err := s.queryTelemetryOverviewAggregates(ctx, query, sessionArgs, now, window)
 	if err != nil {
@@ -987,8 +1044,8 @@ func (s *PostgresTelemetrySink) TelemetryRelayStats(now time.Time, window time.D
 	}
 
 	query := telemetryRelayStatsEventsQuery
-	if where, ok := s.rollupSessionsWhere(now, window); ok {
-		query = telemetryRollupPathCTEs(where) + telemetryRelayStatsBody
+	if ctes, ok := s.rollupPathCTEs(now, window); ok {
+		query = ctes + telemetryRelayStatsBody
 	}
 	rows, err := s.pool.Query(ctx, query, append(append([]any{}, sessionArgs...), registeredIDs)...)
 	if err != nil {

@@ -348,16 +348,47 @@ automatically) instead of the JSONL file. It uses
 needs no extra configuration; the broker refuses to start if neither is set.
 In postgres mode the admin dashboard aggregates in SQL, bounded by the selected
 time window, so dashboard cost and broker memory stay flat as event history
-grows. Event partitions are dropped after 7 days. The dashboard rollup the
-24-hour and longer windows read (`telemetry_sessions`, one row per session, and
-`telemetry_event_counts`, hourly counts) is kept for 31 days so the 14- and
-31-day windows have history; the hourly prune blanks the client IP fields, city,
+grows. Event partitions are dropped after 7 days. The dashboard rollup
+(`telemetry_sessions`, one row per session, and `telemetry_event_counts`,
+hourly counts) is kept for 31 days so the 14- and 31-day windows have history;
+the hourly prune blanks the client IP fields, city,
 ISP, organization, and ASN on rollup sessions older than 7 days, so IP-level
 data is never kept longer than the raw events. A broker older than 0.9.3 prunes
 the rollup back to 7 days on its next maintenance pass, and the extra rows are
 harmless to it. Brokers 0.9.3 through 0.15.0 create a BRIN index on
 `telemetry_sessions.last_seen_at` at startup; later versions drop it, so
-rolling back to one of them only brings the index back. High-volume `application_connection` events
+rolling back to one of them only brings the index back.
+
+What each table holds, and for how long:
+
+| Table | Holds | Kept |
+| --- | --- | --- |
+| `telemetry_events` | One row per event, except heartbeats and `application_connection` | 7 days |
+| `telemetry_sessions` | One row per session: its latest state, including everything heartbeats report | 31 days (IP-level fields 7 days) |
+| `telemetry_event_counts` | Hourly counts per event kind and relay, heartbeats included | 31 days |
+| `telemetry_app_counts` | Hourly connection counts per application | 7 days |
+
+From 0.19.0, `session_heartbeat` events are not stored as rows. Each one
+updates its session's row (latest receipt, durations, traffic counters and
+attributes) and its relay's hourly counts, and is then dropped, so the
+heartbeat-by-heartbeat history of a session is not kept and the session row is
+the only record of it. Heartbeat rows written by earlier versions age out with
+their partitions. The 24-hour and longer dashboard windows read the rollup
+alone. The 1-hour window takes its sessions from `telemetry_sessions`, since
+only that table knows which are still running, and counts connection events
+from `telemetry_events`.
+
+To find recent sessions without reading the whole table, 0.19.0 adds a
+`last_seen_hour` column to `telemetry_sessions` and an index on it. The first
+start builds the index without blocking writes, and every start fills the
+column in on recently seen sessions that lack it; both run in the background
+and are logged. Rolling back to an earlier version is safe: it ignores the
+column, stores heartbeats as rows again, and the next start of 0.19.0 or later
+repairs the sessions written meanwhile. During such a rollback the 1-hour
+window and the status log undercount running sessions until an hour of
+heartbeat rows has built up again.
+
+High-volume `application_connection` events
 are not stored as rows in either store: ingestion folds them into an hourly
 per-application count (`telemetry_app_counts` in postgres mode), summing the
 bounded optional `measurements.connection_count` used by aggregating clients

@@ -44,9 +44,11 @@ const (
 	// in memory instead of spilling to disk (see newPostgresTelemetrySink).
 	telemetryDashboardWorkMem = "32MB"
 
-	// telemetryLongWindow is the shortest dashboard window that scans
-	// telemetry_sessions for its sessions. A shorter one (1h) holds few
-	// enough of the table's rows to find them through last_seen_hour.
+	// telemetryLongWindow is the shortest dashboard window served wholly from
+	// the rollup tables, by a scan of telemetry_sessions. A shorter one (1h)
+	// holds few enough of that table's rows to find them through
+	// last_seen_hour, and counts its connection events directly, where the
+	// rollup's hour-granular edge would be coarse.
 	telemetryLongWindow = 24 * time.Hour
 
 	// telemetryHeartbeatEvent is folded into its session's rollup row at
@@ -1049,6 +1051,21 @@ func (s *PostgresTelemetrySink) rollupSessionsWhere(now time.Time, window time.D
 		return telemetryRecentSessionsWhere, true
 	}
 	return telemetryRollupSessionsWhere, true
+}
+
+// rollupPathCTEs is the preamble the overview and relay statistics of a
+// window are aggregated under, when the rollup tables can serve it: the
+// recent path for a short window, the rollup path for a long one.
+func (s *PostgresTelemetrySink) rollupPathCTEs(now time.Time, window time.Duration) (ctes string, ok bool) {
+	where, ok := s.rollupSessionsWhere(now, window)
+	switch {
+	case !ok:
+		return "", false
+	case window < telemetryLongWindow:
+		return telemetryRecentPathCTEs(where), true
+	default:
+		return telemetryRollupPathCTEs(where), true
+	}
 }
 
 // sessionHourCovers reports whether sessions last seen after `since` can be

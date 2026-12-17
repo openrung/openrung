@@ -1084,8 +1084,9 @@ func recentWindowReferenceStore(t *testing.T, records []TelemetryRecord, now tim
 // fixture: its sessions are the ones whose latest event is in the window,
 // each with everything it ever reported (session-android is active on the
 // strength of one heartbeat, and keeps the attributes it sent before the
-// window opened), and its event-grain panels count from the window's
-// truncated start hour. It must also answer exactly as a scan of the table.
+// window opened), while everything that counts connection events counts the
+// window's own, edge exact. It must also answer exactly as a scan of the
+// table.
 func TestPostgresTelemetryRecentWindowMatchesReference(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -1117,19 +1118,24 @@ func TestPostgresTelemetryRecentWindowMatchesReference(t *testing.T) {
 		t.Fatalf("session-android in the 1h window = %+v", android)
 	}
 
-	// The session-grain panels read the window's sessions; the event-grain
-	// ones read every event from the window's truncated start hour on.
+	// Who is in the window (sessions, clients, places, activity) reads the
+	// window's sessions; what happened in it (attempts, successes, failures
+	// and every event-grain panel) reads the window's events alone, as the
+	// in-memory aggregation of the same hour does.
 	bySession, err := sessionReference.TelemetryOverview(now, telemetryRollupRetention)
 	if err != nil {
 		t.Fatalf("reference session overview: %v", err)
 	}
-	eventWindow := now.Sub(now.Add(-window).Truncate(time.Hour))
-	want, err := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)).TelemetryOverview(now, eventWindow)
+	memoryStore := &dashboardTelemetryStore{}
+	if err := memoryStore.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry to in-memory store: %v", err)
+	}
+	want, err := newTelemetryReaderQuerier(memoryStore).TelemetryOverview(now, window)
 	if err != nil {
 		t.Fatalf("reference event overview: %v", err)
 	}
-	want.Window = window.String()
-	want.Totals = bySession.Totals
+	want.Totals.Clients, want.Totals.Sessions = bySession.Totals.Clients, bySession.Totals.Sessions
+	want.Totals.ActiveClients, want.Totals.ActiveSessions = bySession.Totals.ActiveClients, bySession.Totals.ActiveSessions
 	want.TopCountries, want.TopCities, want.TopISPs = bySession.TopCountries, bySession.TopCities, bySession.TopISPs
 	want.ActiveRelays, want.ActiveCountries, want.ActiveCities = bySession.ActiveRelays, bySession.ActiveCountries, bySession.ActiveCities
 	want.ActiveISPs, want.ActiveOS = bySession.ActiveISPs, bySession.ActiveOS
@@ -1185,6 +1191,83 @@ func TestPostgresTelemetryRecentWindowMatchesReference(t *testing.T) {
 	assertSameJSON(t, "1h relay stats by scan", scanRelays, gotRelays)
 }
 
+// TestPostgresTelemetryRecentWindowCountsItsOwnConnections pins the 1h
+// window's connection statistics to the window: sessions that connected
+// hours ago and are still running belong to it and are active, but their old
+// successes are not this hour's, and an event earlier in the window's first
+// clock hour is not in the window at all.
+func TestPostgresTelemetryRecentWindowCountsItsOwnConnections(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	var records []TelemetryRecord
+	for i := 0; i < 9; i++ {
+		client, session := fmt.Sprintf("client-%d", i), fmt.Sprintf("session-%d", i)
+		records = append(records,
+			dashboardRecord(now.Add(-3*time.Hour), "try-"+session, "connection_attempted", client, session, "relay-1", nil, nil),
+			dashboardRecord(now.Add(-3*time.Hour), "ok-"+session, "connection_succeeded", client, session, "relay-1", nil, nil),
+			dashboardRecord(now.Add(-time.Minute), "hb-"+session, telemetryHeartbeatEvent, client, session, "relay-1", nil, nil))
+	}
+	records = append(records,
+		dashboardRecord(now.Add(-10*time.Minute), "try-new", "connection_attempted", "client-new", "session-new", "relay-1", nil, nil),
+		dashboardRecord(now.Add(-10*time.Minute), "fail-new", "connection_failed", "client-new", "session-new", "",
+			map[string]string{"failure_stage": "tcp_connect"}, nil),
+		// 11:15, in the window's first clock hour but before the window.
+		dashboardRecord(now.Add(-75*time.Minute), "try-early", "connection_attempted", "client-early", "session-early", "relay-1", nil, nil),
+		dashboardRecord(now.Add(-75*time.Minute), "fail-early", "connection_failed", "client-early", "session-early", "", nil, nil),
+		dashboardRecord(now.Add(-75*time.Minute), "relay-early", "relay_attempt_failed", "client-early", "session-early", "relay-1", nil, nil))
+	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+
+	check := func(path string) {
+		t.Helper()
+		overview, err := sink.TelemetryOverview(now, time.Hour)
+		if err != nil {
+			t.Fatalf("%s overview: %v", path, err)
+		}
+		want := overviewTotals{Clients: 10, Sessions: 10, Attempts: 1, Successes: 0, Failures: 1, ActiveClients: 9, ActiveSessions: 9}
+		if overview.Totals != want {
+			t.Fatalf("%s totals = %+v, want %+v", path, overview.Totals, want)
+		}
+		var trend trendPoint
+		for _, point := range overview.Trend {
+			trend.Attempts += point.Attempts
+			trend.Successes += point.Successes
+			trend.Failures += point.Failures
+		}
+		if trend.Attempts != 1 || trend.Successes != 0 || trend.Failures != 1 {
+			t.Fatalf("%s trend sums to %+v, want one attempt and one failure", path, trend)
+		}
+		if len(overview.FailureStages) != 1 || overview.FailureStages[0] != (countSummary{Name: "tcp_connect", Count: 1}) {
+			t.Fatalf("%s failure stages = %+v", path, overview.FailureStages)
+		}
+		if len(overview.TopRelays) != 0 {
+			t.Fatalf("%s top relays = %+v, want none: no relay outcome lies in the window", path, overview.TopRelays)
+		}
+		relays, err := sink.TelemetryRelayStats(now, time.Hour, []string{"relay-1"})
+		if err != nil {
+			t.Fatalf("%s relay stats: %v", path, err)
+		}
+		if len(relays.Relays) != 1 || relays.Relays[0].Failures != 0 || relays.Relays[0].ActiveSessions != 9 ||
+			!relays.Relays[0].LastSeenAt.Equal(now.Add(-time.Minute)) {
+			t.Fatalf("%s relay stats = %+v", path, relays)
+		}
+	}
+	check("hour index")
+	hourFrom := sink.sessionHourFrom.Swap(0)
+	defer sink.sessionHourFrom.Store(hourFrom)
+	check("scan")
+
+	// The longer windows keep the rollup's reading: every session's whole life.
+	overview, err := sink.TelemetryOverview(now, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("24h overview: %v", err)
+	}
+	if overview.Totals.Attempts != 11 || overview.Totals.Successes != 9 || overview.Totals.Failures != 2 {
+		t.Fatalf("24h totals = %+v", overview.Totals)
+	}
+}
+
 // TestPostgresTelemetryRecentQueriesUseHourIndex pins that the short-window
 // predicates can be answered from the last_seen_hour index: with sequential
 // scans priced out, every query that carries one plans an index scan on it.
@@ -1200,8 +1283,8 @@ func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		"overview":    {telemetryRollupPathCTEs(telemetryRecentSessionsWhere) + telemetryOverviewBody, sessionArgs},
-		"relay stats": {telemetryRollupPathCTEs(telemetryRecentSessionsWhere) + telemetryRelayStatsBody, relayArgs},
+		"overview":    {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryOverviewBody, sessionArgs},
+		"relay stats": {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryRelayStatsBody, relayArgs},
 		"sessions":    {telemetrySessionPageRollupQueryFor(telemetryRecentSessionsWhere, telemetrySessionDefaultOrder), pageArgs},
 		"status":      {telemetryOperationalStatsQueryFor(true), []any{since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout)}},
 	} {
