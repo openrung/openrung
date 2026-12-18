@@ -113,6 +113,25 @@ the bytes itself. The archives are assets of one release of the mobile app's rep
 
 The source is the `APP_BUNDLE_SOURCE` var when set, for tests and `wrangler dev`.
 
+## Update manifest (`GET /api/v1/app-manifest`)
+
+The apps learn of new versions, the supported-version floor, notices and UI bundles from one
+signed manifest. They ask their broker fronts for it at this path first, and its release URL
+after that.
+
+- The Worker fetches the manifest from that release URL, never from the broker origin, and
+  sends the source nothing the client sent.
+- It serves the bytes as fetched, as `application/json`, and stores them in the colo's Cache API
+  for 300 s (`Cache-Control: public, max-age=300`).
+- The apps verify the manifest's signature and never replace the manifest they hold with an
+  older one. So this front adds no trust and cannot roll a manifest back: it can only delay a
+  new one, by at most 300 s.
+- A body that is not a manifest envelope, or is over 1 MiB (the apps' limit), is `502` and is not
+  stored. A method other than `GET` is `405`. A missing manifest is `404`; any other source
+  failure is `502`. The apps treat every failure as "try the next source".
+
+The source is the `APP_MANIFEST_SOURCE` var when set, for tests and `wrangler dev`.
+
 ## Deploy
 
 From this directory, with wrangler authenticated against the `openrung.org` Cloudflare account.
@@ -132,6 +151,8 @@ Verify:
 ```bash
 curl -s "https://broker.openrung.org/api/v1/relays?limit=1" | head
 curl -s -o /dev/null -w '%{http_code}\n' "https://broker.openrung.org/healthz"
+# The update manifest: a JSON envelope with schema, payload_b64 and sig.
+curl -s "https://broker.openrung.org/api/v1/app-manifest" | head -c 120
 # A hash no archive has: 404 with a JSON body, answered by the Worker itself.
 curl -s -w ' %{http_code}\n' "https://broker.openrung.org/api/v1/app-bundle/$(printf '0%.0s' $(seq 64))"
 ```

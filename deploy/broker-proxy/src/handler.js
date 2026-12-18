@@ -15,6 +15,10 @@
 //     never from the broker origin, and served only if its bytes have that hash. A verified
 //     archive is kept in this colo's Cache API; an archive never changes, so it is kept for as
 //     long as the cache allows.
+//   - GET /api/v1/app-manifest: the apps' signed update manifest. It is fetched from the
+//     release that carries it, never from the broker origin, and kept in this colo's Cache API
+//     for 300 s. The apps verify its signature and refuse an older copy than the one they hold,
+//     so this front can only delay a new manifest, by at most that long.
 //   - Everything else: byte-for-byte passthrough with fetch-layer caching disabled and NO
 //     timeout (the speed-test endpoint deliberately holds the connection open).
 
@@ -46,6 +50,17 @@ export const APP_BUNDLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 const APP_BUNDLE_TIMEOUT_MS = 30_000;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
+// The apps' update manifest: a signed envelope the apps ask their broker fronts for before they
+// try its release URL themselves. The source is that release URL; overridable via the
+// APP_MANIFEST_SOURCE var (tests, wrangler dev). The apps read at most 1 MiB and give a front
+// 10 s, so the fetch here gives up sooner.
+const APP_MANIFEST_PATH = "/api/v1/app-manifest";
+export const DEFAULT_APP_MANIFEST_SOURCE =
+  "https://github.com/openrung/openrung-mobile-app/releases/latest/download/update-manifest.json";
+export const APP_MANIFEST_MAX_BYTES = 1024 * 1024;
+export const APP_MANIFEST_TTL_SECONDS = 300;
+const APP_MANIFEST_TIMEOUT_MS = 8_000;
+
 // How long a stale copy may be served after the last healthy 200. Every client validates relay
 // `expires_at` against the `server_time` carried in the SAME response body, so client-side
 // expiry checks are self-consistent and CANNOT bound edge staleness either way — the bound has
@@ -71,9 +86,13 @@ export function createHandler({ fetchImpl, cache }) {
     const originBase = env && env.ORIGIN ? env.ORIGIN : DEFAULT_ORIGIN;
     const url = new URL(request.url);
 
-    // Never proxied: the broker origin holds no archives, and this path must not load it.
+    // Never proxied: the broker origin holds no archives and no manifest, and these paths must
+    // not load it.
     if (url.pathname.startsWith(APP_BUNDLE_PREFIX)) {
       return appBundle(request, url, env, ctx, fetchImpl, cache);
+    }
+    if (url.pathname === APP_MANIFEST_PATH) {
+      return appManifest(request, url, env, ctx, fetchImpl, cache);
     }
 
     const proxied = buildProxiedRequest(request, url, originBase, env && env.ORIGIN_AUTH);
@@ -92,13 +111,78 @@ export function createHandler({ fetchImpl, cache }) {
   };
 }
 
+async function appManifest(request, url, env, ctx, fetchImpl, cache) {
+  if (request.method !== "GET") {
+    const refused = sourcedError(405, "method not allowed");
+    refused.headers.set("Allow", "GET");
+    return refused;
+  }
+
+  const cacheKey = new Request(`${url.origin}${APP_MANIFEST_PATH}`, { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const source = env && env.APP_MANIFEST_SOURCE ? env.APP_MANIFEST_SOURCE : DEFAULT_APP_MANIFEST_SOURCE;
+  let manifest;
+  try {
+    const upstream = await fetchImpl(new Request(source), {
+      cf: NO_FETCH_CACHE,
+      redirect: "follow",
+      signal: AbortSignal.timeout(APP_MANIFEST_TIMEOUT_MS),
+    });
+    if (upstream.status !== 200) {
+      await upstream.body?.cancel();
+      return upstream.status === 404
+        ? sourcedError(404, "no manifest")
+        : sourcedError(502, "manifest source failed");
+    }
+    manifest = await readAtMost(upstream, APP_MANIFEST_MAX_BYTES);
+  } catch {
+    return sourcedError(502, "manifest source unreachable");
+  }
+  // The signature is the apps' to check. This only keeps something that is plainly not a
+  // manifest envelope, an error page for instance, from being stored and served for 300 s.
+  if (manifest === null || !isManifestEnvelope(manifest)) {
+    return sourcedError(502, "manifest source returned something else");
+  }
+
+  // The bytes as fetched: nothing is parsed out and written again.
+  const response = new Response(manifest, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": String(manifest.byteLength),
+      "Cache-Control": `public, max-age=${APP_MANIFEST_TTL_SECONDS}`,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
+}
+
+function isManifestEnvelope(bytes) {
+  try {
+    const envelope = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return (
+      envelope !== null &&
+      typeof envelope === "object" &&
+      envelope.schema === 1 &&
+      typeof envelope.payload_b64 === "string"
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function appBundle(request, url, env, ctx, fetchImpl, cache) {
   const sha256 = url.pathname.slice(APP_BUNDLE_PREFIX.length);
   if (!SHA256_HEX.test(sha256)) {
-    return appBundleError(404, "no such bundle");
+    return sourcedError(404, "no such bundle");
   }
   if (request.method !== "GET") {
-    const refused = appBundleError(405, "method not allowed");
+    const refused = sourcedError(405, "method not allowed");
     refused.headers.set("Allow", "GET");
     return refused;
   }
@@ -124,15 +208,15 @@ async function appBundle(request, url, env, ctx, fetchImpl, cache) {
     if (upstream.status !== 200) {
       await upstream.body?.cancel();
       return upstream.status === 404
-        ? appBundleError(404, "no such bundle")
-        : appBundleError(502, "bundle source failed");
+        ? sourcedError(404, "no such bundle")
+        : sourcedError(502, "bundle source failed");
     }
     archive = await readAtMost(upstream, APP_BUNDLE_MAX_BYTES);
   } catch {
-    return appBundleError(502, "bundle source unreachable");
+    return sourcedError(502, "bundle source unreachable");
   }
   if (archive === null || (await sha256Hex(archive)) !== sha256) {
-    return appBundleError(502, "bundle source returned other bytes");
+    return sourcedError(502, "bundle source returned other bytes");
   }
 
   const response = new Response(archive, {
@@ -148,7 +232,8 @@ async function appBundle(request, url, env, ctx, fetchImpl, cache) {
   return response;
 }
 
-function appBundleError(status, message) {
+// An answer this Worker gives itself on a path it serves from a release. Never stored.
+function sourcedError(status, message) {
   return new Response(JSON.stringify({ error: message }), {
     status,
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
