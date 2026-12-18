@@ -93,30 +93,10 @@ Unit tests: `npm test` (Node's built-in runner) from this directory covers the f
 cold-cache, 4xx-unmasked, WSS-ticket timeout/redirect/cache behavior, and ordinary passthrough
 paths with injected fetch/cache fakes.
 
-## Bundle archives (`GET /api/v1/app-bundle/<sha256>`)
-
-The mobile app can take a new UI bundle without a store release. A signed descriptor names the
-bundle's archive by the SHA-256 of its bytes, and the app downloads it from this path and checks
-the bytes itself. The archives are assets of one release of the mobile app's repository, named
-`ota-<sha256>.tar.gz`.
-
-- The Worker fetches the asset from that release, never from the broker origin, and sends the
-  source nothing the client sent.
-- It serves the body only if its SHA-256 is the one in the path and it is at most 8 MiB, the
-  app's own limit. The app does not depend on this check; it keeps a wrong body out of the cache.
-- A verified archive is stored in the colo's Cache API with `Cache-Control: public,
-  max-age=31536000, immutable`. An archive never changes, so there is nothing to revalidate. The
-  cache key is the path without its query string.
-- A path that is not 64 lowercase hex characters is `404` and a method other than `GET` is
-  `405`, both without a fetch. A missing asset is `404`. Any other source failure is `502`. No
-  error is stored.
-
-The source is the `APP_BUNDLE_SOURCE` var when set, for tests and `wrangler dev`.
-
 ## Update manifest (`GET /api/v1/app-manifest`)
 
-The apps learn of new versions, the supported-version floor, notices and UI bundles from one
-signed manifest. They ask their broker fronts for it at this path first, and its release URL
+The apps learn of new versions, the supported-version floor and notices from one signed
+manifest. They ask their broker fronts for it at this path first, and its release URL
 after that.
 
 - The Worker fetches the manifest from that release URL, never from the broker origin, and
@@ -153,8 +133,6 @@ curl -s "https://broker.openrung.org/api/v1/relays?limit=1" | head
 curl -s -o /dev/null -w '%{http_code}\n' "https://broker.openrung.org/healthz"
 # The update manifest: a JSON envelope with schema, payload_b64 and sig.
 curl -s "https://broker.openrung.org/api/v1/app-manifest" | head -c 120
-# A hash no archive has: 404 with a JSON body, answered by the Worker itself.
-curl -s -w ' %{http_code}\n' "https://broker.openrung.org/api/v1/app-bundle/$(printf '0%.0s' $(seq 64))"
 ```
 
 Logs: `wrangler tail openrung-broker-proxy`.

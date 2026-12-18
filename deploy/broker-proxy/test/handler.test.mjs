@@ -4,15 +4,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createHash, randomBytes } from "node:crypto";
-
 import {
-  APP_BUNDLE_CACHE_CONTROL,
-  APP_BUNDLE_MAX_BYTES,
   APP_MANIFEST_MAX_BYTES,
   APP_MANIFEST_TTL_SECONDS,
   createHandler,
-  DEFAULT_APP_BUNDLE_SOURCE,
   DEFAULT_APP_MANIFEST_SOURCE,
   DEFAULT_ORIGIN,
   ORIGIN_AUTH_HEADER,
@@ -490,125 +485,6 @@ test("non-GET on /api/v1/relays: passthrough, no timeout, cache never touched", 
   assert.equal(cache.matchCalls, 0);
   assert.equal(cache.putCalls.length, 0);
   assert.equal(ctx.pending.length, 0);
-});
-
-// --- Over-the-air bundle archives -------------------------------------------------------------
-
-const ARCHIVE = new TextEncoder().encode("an archive of the mobile app's UI bundle");
-const ARCHIVE_SHA = createHash("sha256").update(ARCHIVE).digest("hex");
-const BUNDLE_URL = `${EDGE}/api/v1/app-bundle/${ARCHIVE_SHA}`;
-const archiveResponse = (bytes = ARCHIVE, headers = {}) =>
-  new Response(bytes, { status: 200, headers: { "Content-Type": "application/gzip", "Set-Cookie": "a=b", ...headers } });
-
-test("app bundle: fetched from the release, checked, served and stored; then served from the cache", async () => {
-  const { handler, cache, ctx, fetchImpl } = setup(() => archiveResponse());
-  const request = new Request(`${BUNDLE_URL}?x=1`, {
-    headers: { "CF-Connecting-IP": "203.0.113.7", Authorization: "Bearer client", Cookie: "c=d" },
-  });
-  const response = await handler(request, { ORIGIN_AUTH: "o".repeat(32) }, ctx);
-
-  assert.equal(response.status, 200);
-  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), ARCHIVE);
-  assert.equal(response.headers.get("Content-Type"), "application/octet-stream");
-  assert.equal(response.headers.get("Content-Length"), String(ARCHIVE.byteLength));
-  assert.equal(response.headers.get("Cache-Control"), APP_BUNDLE_CACHE_CONTROL);
-  // Nothing of the source's own headers reaches the client.
-  assert.equal(response.headers.get("Set-Cookie"), null);
-
-  // One request, to the release and not to the broker origin, carrying nothing of the client's
-  // and no origin credential.
-  assert.equal(fetchImpl.calls.length, 1);
-  const { request: upstream, init } = fetchImpl.calls[0];
-  assert.equal(upstream.url, `${DEFAULT_APP_BUNDLE_SOURCE}ota-${ARCHIVE_SHA}.tar.gz`);
-  assert.equal(upstream.method, "GET");
-  assert.deepEqual([...upstream.headers.keys()], []);
-  assert.ok(init.signal instanceof AbortSignal);
-  assert.equal(init.redirect, "follow");
-
-  // Stored under the path alone: a query string neither splits the cache nor misses it.
-  await ctx.settle();
-  assert.equal(cache.putCalls.length, 1);
-  assert.equal(cache.putCalls[0].url, BUNDLE_URL);
-  assert.equal(cache.putCalls[0].headers.get("Cache-Control"), APP_BUNDLE_CACHE_CONTROL);
-
-  const again = await handler(new Request(`${BUNDLE_URL}?y=2`), undefined, ctx);
-  assert.equal(again.status, 200);
-  assert.deepEqual(new Uint8Array(await again.arrayBuffer()), ARCHIVE);
-  assert.equal(fetchImpl.calls.length, 1, "a stored archive is not fetched again");
-});
-
-test("app bundle: the source can be set, for tests and local runs", async () => {
-  const { handler, ctx, fetchImpl } = setup(() => archiveResponse());
-  const response = await handler(new Request(BUNDLE_URL), { APP_BUNDLE_SOURCE: "http://127.0.0.1:9/a/" }, ctx);
-  assert.equal(response.status, 200);
-  assert.equal(fetchImpl.calls[0].request.url, `http://127.0.0.1:9/a/ota-${ARCHIVE_SHA}.tar.gz`);
-});
-
-test("app bundle: bytes with another hash are never served or stored", async () => {
-  const { handler, cache, ctx } = setup(() => archiveResponse(new TextEncoder().encode("something else")));
-  const response = await handler(new Request(BUNDLE_URL), undefined, ctx);
-  assert.equal(response.status, 502);
-  assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await response.json(), { error: "bundle source returned other bytes" });
-  await ctx.settle();
-  assert.equal(cache.putCalls.length, 0);
-});
-
-test("app bundle: an archive over the limit is refused, whatever length the source declares", async () => {
-  const big = randomBytes(APP_BUNDLE_MAX_BYTES + 1);
-  const bigSha = createHash("sha256").update(big).digest("hex");
-  for (const headers of [{ "Content-Length": String(big.byteLength) }, {}]) {
-    const { handler, cache, ctx } = setup(() => {
-      // Without a declared length the body arrives as a stream of unknown size.
-      const body = headers["Content-Length"] ? big : new Blob([big]).stream();
-      return new Response(body, { status: 200, headers });
-    });
-    const response = await handler(new Request(`${EDGE}/api/v1/app-bundle/${bigSha}`), undefined, ctx);
-    assert.equal(response.status, 502);
-    await ctx.settle();
-    assert.equal(cache.putCalls.length, 0);
-  }
-});
-
-test("app bundle: a missing archive is 404 and other source failures are 502, none stored", async () => {
-  for (const [responder, status, error] of [
-    [() => new Response("Not Found", { status: 404 }), 404, "no such bundle"],
-    [() => new Response("oops", { status: 500 }), 502, "bundle source failed"],
-    [() => new Response(null, { status: 302, headers: { Location: "https://example.invalid/" } }), 502, "bundle source failed"],
-    [() => new Response(ARCHIVE.slice(0, 4), { status: 206 }), 502, "bundle source failed"],
-    [() => { throw new TypeError("network"); }, 502, "bundle source unreachable"],
-  ]) {
-    const { handler, cache, ctx } = setup(responder);
-    const response = await handler(new Request(BUNDLE_URL), undefined, ctx);
-    assert.equal(response.status, status);
-    assert.equal(response.headers.get("Cache-Control"), "no-store");
-    assert.deepEqual(await response.json(), { error });
-    await ctx.settle();
-    assert.equal(cache.putCalls.length, 0);
-  }
-});
-
-test("app bundle: anything but a GET of a 64-character lowercase hash touches neither source nor origin", async () => {
-  for (const path of [
-    "/api/v1/app-bundle/",
-    `/api/v1/app-bundle/${ARCHIVE_SHA.toUpperCase()}`,
-    `/api/v1/app-bundle/${ARCHIVE_SHA.slice(1)}`,
-    `/api/v1/app-bundle/${ARCHIVE_SHA}/extra`,
-    `/api/v1/app-bundle/${ARCHIVE_SHA}.tar.gz`,
-    "/api/v1/app-bundle/..%2F..%2Fsecret",
-  ]) {
-    const { handler, ctx, fetchImpl } = setup(() => archiveResponse());
-    const response = await handler(new Request(`${EDGE}${path}`), undefined, ctx);
-    assert.equal(response.status, 404, path);
-    assert.equal(fetchImpl.calls.length, 0, path);
-  }
-  for (const method of ["POST", "HEAD", "PUT", "DELETE"]) {
-    const { handler, ctx, fetchImpl } = setup(() => archiveResponse());
-    const response = await handler(new Request(BUNDLE_URL, { method }), undefined, ctx);
-    assert.equal(response.status, 405, method);
-    assert.equal(response.headers.get("Allow"), "GET");
-    assert.equal(fetchImpl.calls.length, 0, method);
-  }
 });
 
 // --- The apps' update manifest ----------------------------------------------------------------
