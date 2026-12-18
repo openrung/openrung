@@ -5,7 +5,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  APP_MANIFEST_MAX_BYTES,
+  APP_MANIFEST_TTL_SECONDS,
   createHandler,
+  DEFAULT_APP_MANIFEST_SOURCE,
   DEFAULT_ORIGIN,
   ORIGIN_AUTH_HEADER,
   STALE_TTL_SECONDS,
@@ -482,4 +485,100 @@ test("non-GET on /api/v1/relays: passthrough, no timeout, cache never touched", 
   assert.equal(cache.matchCalls, 0);
   assert.equal(cache.putCalls.length, 0);
   assert.equal(ctx.pending.length, 0);
+});
+
+// --- The apps' update manifest ----------------------------------------------------------------
+
+const MANIFEST_URL = `${EDGE}/api/v1/app-manifest`;
+// Spacing and key order as a publisher might write them: the front must not rewrite a byte.
+const MANIFEST = `{\n  "schema": 1,\n  "payload_b64": "eyJzY2hlbWEiOjF9",\n  "sig": "ed25519;0011223344556677;c2ln"\n}\n`;
+const manifestResponse = (body = MANIFEST, headers = {}) =>
+  new Response(body, { status: 200, headers: { "Content-Type": "application/octet-stream", "Set-Cookie": "a=b", ...headers } });
+
+test("app manifest: fetched from the release, served byte for byte and stored for its lifetime only", async () => {
+  let now = 0;
+  const { handler, cache, ctx, fetchImpl } = setup(() => manifestResponse(), { clock: () => now });
+  const request = new Request(`${MANIFEST_URL}?x=1`, {
+    headers: { "CF-Connecting-IP": "203.0.113.7", Authorization: "Bearer client" },
+  });
+  const response = await handler(request, { ORIGIN_AUTH: "o".repeat(32) }, ctx);
+
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), MANIFEST);
+  assert.equal(response.headers.get("Content-Type"), "application/json");
+  assert.equal(response.headers.get("Cache-Control"), `public, max-age=${APP_MANIFEST_TTL_SECONDS}`);
+  assert.equal(response.headers.get("Set-Cookie"), null);
+
+  assert.equal(fetchImpl.calls.length, 1);
+  const { request: upstream, init } = fetchImpl.calls[0];
+  assert.equal(upstream.url, DEFAULT_APP_MANIFEST_SOURCE);
+  assert.deepEqual([...upstream.headers.keys()], []);
+  assert.ok(init.signal instanceof AbortSignal);
+
+  await ctx.settle();
+  assert.equal(cache.putCalls.length, 1);
+  assert.equal(cache.putCalls[0].url, MANIFEST_URL);
+
+  // Within its lifetime the stored copy answers; after it, the release is asked again.
+  now = (APP_MANIFEST_TTL_SECONDS - 1) * 1000;
+  assert.equal(await (await handler(new Request(MANIFEST_URL), undefined, ctx)).text(), MANIFEST);
+  assert.equal(fetchImpl.calls.length, 1);
+  now = (APP_MANIFEST_TTL_SECONDS + 1) * 1000;
+  assert.equal((await handler(new Request(MANIFEST_URL), undefined, ctx)).status, 200);
+  assert.equal(fetchImpl.calls.length, 2);
+});
+
+test("app manifest: the source can be set, for tests and local runs", async () => {
+  const { handler, ctx, fetchImpl } = setup(() => manifestResponse());
+  const response = await handler(new Request(MANIFEST_URL), { APP_MANIFEST_SOURCE: "http://127.0.0.1:9/m.json" }, ctx);
+  assert.equal(response.status, 200);
+  assert.equal(fetchImpl.calls[0].request.url, "http://127.0.0.1:9/m.json");
+});
+
+test("app manifest: a body that is not a manifest envelope is never served or stored", async () => {
+  for (const body of [
+    "<html>Service unavailable</html>",
+    "[]",
+    "null",
+    JSON.stringify({ schema: 2, payload_b64: "e30=" }),
+    JSON.stringify({ schema: 1 }),
+    new Uint8Array([0x7b, 0xff, 0x7d]),
+    "x".repeat(APP_MANIFEST_MAX_BYTES + 1),
+  ]) {
+    const { handler, cache, ctx } = setup(() => manifestResponse(body));
+    const response = await handler(new Request(MANIFEST_URL), undefined, ctx);
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await response.json(), { error: "manifest source returned something else" });
+    await ctx.settle();
+    assert.equal(cache.putCalls.length, 0);
+  }
+});
+
+test("app manifest: source failures are answered and not stored; only GET is served", async () => {
+  for (const [responder, status, error] of [
+    [() => new Response("Not Found", { status: 404 }), 404, "no manifest"],
+    [() => new Response("oops", { status: 503 }), 502, "manifest source failed"],
+    [() => { throw new TypeError("network"); }, 502, "manifest source unreachable"],
+  ]) {
+    const { handler, cache, ctx } = setup(responder);
+    const response = await handler(new Request(MANIFEST_URL), undefined, ctx);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.deepEqual(await response.json(), { error });
+    await ctx.settle();
+    assert.equal(cache.putCalls.length, 0);
+  }
+  const { handler, ctx, fetchImpl } = setup(() => manifestResponse());
+  const refused = await handler(new Request(MANIFEST_URL, { method: "POST" }), undefined, ctx);
+  assert.equal(refused.status, 405);
+  assert.equal(refused.headers.get("Allow"), "GET");
+  assert.equal(fetchImpl.calls.length, 0);
+});
+
+test("app manifest: only the exact path is served here; a longer one is proxied as before", async () => {
+  const { handler, ctx, fetchImpl } = setup(() => new Response("origin", { status: 404 }));
+  const response = await handler(new Request(`${MANIFEST_URL}/extra`), undefined, ctx);
+  assert.equal(response.status, 404);
+  assert.equal(new URL(fetchImpl.calls[0].request.url).hostname, new URL(DEFAULT_ORIGIN).hostname);
 });

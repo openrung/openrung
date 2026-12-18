@@ -93,6 +93,31 @@ Unit tests: `npm test` (Node's built-in runner) from this directory covers the f
 cold-cache, 4xx-unmasked, WSS-ticket timeout/redirect/cache behavior, and ordinary passthrough
 paths with injected fetch/cache fakes.
 
+## Update manifest (`GET /api/v1/app-manifest`)
+
+The apps learn of new versions, the supported-version floor and notices from one signed
+manifest. They ask their broker fronts for it at this path first, and its release URL
+after that.
+
+- The Worker fetches the manifest from that release URL, never from the broker origin, and
+  sends the source nothing the client sent.
+- It serves the bytes as fetched, as `application/json`, and stores them in the colo's Cache API
+  for 300 s (`Cache-Control: public, max-age=300`).
+- The apps verify the manifest's signature and never replace the manifest they hold with an
+  older one. So this front adds no trust and cannot roll a manifest back: it can only delay a
+  new one.
+- The delay is not bounded by 300 s. For 300 s after a publish, this front may still answer
+  with the previous manifest. An app that already holds that one takes the answer as a
+  successful check and does not ask again until its next check, which can be hours later
+  (the mobile apps wait six hours between successful checks, and check at a cold start or a
+  return to the foreground once that interval has passed). A change that must reach the apps
+  sooner does not get there faster through this front.
+- A body that is not a manifest envelope, or is over 1 MiB (the apps' limit), is `502` and is not
+  stored. A method other than `GET` is `405`. A missing manifest is `404`; any other source
+  failure is `502`. The apps treat every failure as "try the next source".
+
+The source is the `APP_MANIFEST_SOURCE` var when set, for tests and `wrangler dev`.
+
 ## Deploy
 
 From this directory, with wrangler authenticated against the `openrung.org` Cloudflare account.
@@ -112,6 +137,8 @@ Verify:
 ```bash
 curl -s "https://broker.openrung.org/api/v1/relays?limit=1" | head
 curl -s -o /dev/null -w '%{http_code}\n' "https://broker.openrung.org/healthz"
+# The update manifest: a JSON envelope with schema, payload_b64 and sig.
+curl -s "https://broker.openrung.org/api/v1/app-manifest" | head -c 120
 ```
 
 Logs: `wrangler tail openrung-broker-proxy`.

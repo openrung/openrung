@@ -10,6 +10,12 @@
 //     responses (404, 429 back-pressure) are semantic answers and pass through unmasked, never
 //     stored. A network error with a cold cache returns a JSON 502 (previously the exception
 //     bubbled up as an opaque Cloudflare error page).
+//   - GET /api/v1/app-manifest: the apps' signed update manifest. It is fetched from the
+//     release that carries it, never from the broker origin, and kept in this colo's Cache API
+//     for 300 s. The apps verify its signature and refuse an older copy than the one they hold,
+//     so this front can only delay a new manifest. An app that checks while the colo still holds
+//     the previous one counts the check as done and waits for its next one, so the delay for
+//     that app is up to its check interval, not 300 s.
 //   - Everything else: byte-for-byte passthrough with fetch-layer caching disabled and NO
 //     timeout (the speed-test endpoint deliberately holds the connection open).
 
@@ -27,6 +33,17 @@ const RELAYS_PATH = "/api/v1/relays";
 const WSS_TICKETS_PATH = "/api/v1/wss/tickets";
 const ORIGIN_TIMEOUT_MS = 10_000;
 const WSS_TICKET_TIMEOUT_MS = 10_000;
+
+// The apps' update manifest: a signed envelope the apps ask their broker fronts for before they
+// try its release URL themselves. The source is that release URL; overridable via the
+// APP_MANIFEST_SOURCE var (tests, wrangler dev). The apps read at most 1 MiB and give a front
+// 10 s, so the fetch here gives up sooner.
+const APP_MANIFEST_PATH = "/api/v1/app-manifest";
+export const DEFAULT_APP_MANIFEST_SOURCE =
+  "https://github.com/openrung/openrung-mobile-app/releases/latest/download/update-manifest.json";
+export const APP_MANIFEST_MAX_BYTES = 1024 * 1024;
+export const APP_MANIFEST_TTL_SECONDS = 300;
+const APP_MANIFEST_TIMEOUT_MS = 8_000;
 
 // How long a stale copy may be served after the last healthy 200. Every client validates relay
 // `expires_at` against the `server_time` carried in the SAME response body, so client-side
@@ -52,6 +69,12 @@ export function createHandler({ fetchImpl, cache }) {
   return async function handle(request, env, ctx) {
     const originBase = env && env.ORIGIN ? env.ORIGIN : DEFAULT_ORIGIN;
     const url = new URL(request.url);
+
+    // Never proxied: the broker origin holds no manifest, and this path must not load it.
+    if (url.pathname === APP_MANIFEST_PATH) {
+      return appManifest(request, url, env, ctx, fetchImpl, cache);
+    }
+
     const proxied = buildProxiedRequest(request, url, originBase, env && env.ORIGIN_AUTH);
 
     if (request.method === "GET" && url.pathname === RELAYS_PATH) {
@@ -66,6 +89,109 @@ export function createHandler({ fetchImpl, cache }) {
     // endpoint is long-lived by design.
     return fetchImpl(proxied, { cf: NO_FETCH_CACHE });
   };
+}
+
+async function appManifest(request, url, env, ctx, fetchImpl, cache) {
+  if (request.method !== "GET") {
+    const refused = sourcedError(405, "method not allowed");
+    refused.headers.set("Allow", "GET");
+    return refused;
+  }
+
+  const cacheKey = new Request(`${url.origin}${APP_MANIFEST_PATH}`, { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const source = env && env.APP_MANIFEST_SOURCE ? env.APP_MANIFEST_SOURCE : DEFAULT_APP_MANIFEST_SOURCE;
+  let manifest;
+  try {
+    const upstream = await fetchImpl(new Request(source), {
+      cf: NO_FETCH_CACHE,
+      redirect: "follow",
+      signal: AbortSignal.timeout(APP_MANIFEST_TIMEOUT_MS),
+    });
+    if (upstream.status !== 200) {
+      await upstream.body?.cancel();
+      return upstream.status === 404
+        ? sourcedError(404, "no manifest")
+        : sourcedError(502, "manifest source failed");
+    }
+    manifest = await readAtMost(upstream, APP_MANIFEST_MAX_BYTES);
+  } catch {
+    return sourcedError(502, "manifest source unreachable");
+  }
+  // The signature is the apps' to check. This only keeps something that is plainly not a
+  // manifest envelope, an error page for instance, from being stored and served for 300 s.
+  if (manifest === null || !isManifestEnvelope(manifest)) {
+    return sourcedError(502, "manifest source returned something else");
+  }
+
+  // The bytes as fetched: nothing is parsed out and written again.
+  const response = new Response(manifest, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": String(manifest.byteLength),
+      "Cache-Control": `public, max-age=${APP_MANIFEST_TTL_SECONDS}`,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
+}
+
+function isManifestEnvelope(bytes) {
+  try {
+    const envelope = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return (
+      envelope !== null &&
+      typeof envelope === "object" &&
+      envelope.schema === 1 &&
+      typeof envelope.payload_b64 === "string"
+    );
+  } catch {
+    return false;
+  }
+}
+
+// An answer this Worker gives itself on a path it serves from a release. Never stored.
+function sourcedError(status, message) {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+// The whole body, or null once it is longer than `limit`. The declared length is only a hint.
+async function readAtMost(response, limit) {
+  if (Number(response.headers.get("Content-Length")) > limit) {
+    await response.body?.cancel();
+    return null;
+  }
+  const chunks = [];
+  let length = 0;
+  const reader = response.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 async function wssTicketPassthrough(proxied, fetchImpl) {
