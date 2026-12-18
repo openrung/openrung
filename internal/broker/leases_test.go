@@ -42,6 +42,11 @@ func TestLeaseStoreConcurrency(t *testing.T) {
 	t.Run("postgres", func(t *testing.T) { leaseStoreConcurrency(t, newTestPostgresStore(t)) })
 }
 
+func TestLeaseStoreDeltas(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { leaseStoreDeltas(t, NewStore()) })
+	t.Run("postgres", func(t *testing.T) { leaseStoreDeltas(t, newTestPostgresStore(t)) })
+}
+
 func TestLeaseStoreDeadlockFreedom(t *testing.T) {
 	t.Run("memory", func(t *testing.T) { leaseStoreDeadlockFreedom(t, NewStore()) })
 	t.Run("postgres", func(t *testing.T) { leaseStoreDeadlockFreedom(t, newTestPostgresStore(t)) })
@@ -58,16 +63,47 @@ func registerLeaseRelay(t *testing.T, store RelayStore, seed byte, host string, 
 	t.Helper()
 	req := signedIdentityRequest(t, identitySeed(seed), func(r *relay.RegisterRequest) {
 		r.PublicHost = host
-		r.AccessLeases = true
+		r.LeaseSync = relay.LeaseSyncVersion
 	}, now)
 	desc, err := store.Register(req, now, 3*time.Minute)
 	if err != nil {
 		t.Fatalf("register relay %s: %v", host, err)
 	}
 	if desc.LeaseToken == "" || !desc.LeaseCapable {
-		t.Fatalf("identity registration with access_leases: token %q, lease_capable %v", desc.LeaseToken, desc.LeaseCapable)
+		t.Fatalf("identity registration with lease_sync: token %q, lease_capable %v", desc.LeaseToken, desc.LeaseCapable)
 	}
 	return desc
+}
+
+// testLeaseSet is a relay's whole live set with its revision and applied
+// revision, as the tests below inspect it.
+type testLeaseSet struct {
+	Revision        int64
+	AppliedRevision int64
+	Leases          []Lease
+}
+
+// readLeaseSet reads the relay's snapshot (the whole live set) and its
+// applied revision.
+func readLeaseSet(store AccessStore, ctx context.Context, relayID, leaseToken string, now time.Time) (testLeaseSet, error) {
+	changes, err := store.RelayLeaseChanges(ctx, relayID, leaseToken, -1, 1, now)
+	if err != nil {
+		return testLeaseSet{}, err
+	}
+	if !changes.Snapshot || len(changes.Removed) != 0 {
+		return testLeaseSet{}, fmt.Errorf("a cursorless read was not a snapshot: %+v", changes)
+	}
+	applied, err := store.AppliedLeaseRevisions(ctx, []string{relayID})
+	if err != nil {
+		return testLeaseSet{}, err
+	}
+	return testLeaseSet{Revision: changes.Revision, AppliedRevision: applied[relayID], Leases: changes.Leases}, nil
+}
+
+// recordApplied records a poll cursor and drops the revision it returns.
+func recordApplied(store AccessStore, ctx context.Context, relayID, leaseToken string, applied int64, now time.Time) error {
+	_, _, err := store.RecordLeaseApplied(ctx, relayID, leaseToken, applied, now)
+	return err
 }
 
 func enrollLeaseUser(t *testing.T, store AccessStore, now time.Time) User {
@@ -113,17 +149,17 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 
 	// A fresh relay has an empty set at revision 0; the guard refuses wrong
 	// tokens and legacy rows alike with ErrRelayNotFound.
-	set, err := store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, now)
+	set, err := readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, now)
 	if err != nil || set.Revision != 0 || set.AppliedRevision != 0 || len(set.Leases) != 0 {
 		t.Fatalf("fresh set = %+v, %v", set, err)
 	}
-	if _, err := store.RelayLeaseSet(ctx, relayA.ID, "lease_wrong", now); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := readLeaseSet(store, ctx, relayA.ID, "lease_wrong", now); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("wrong token: %v", err)
 	}
-	if _, err := store.RelayLeaseSet(ctx, legacy.ID, "", now); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := readLeaseSet(store, ctx, legacy.ID, "", now); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("legacy row: %v", err)
 	}
-	if _, err := store.RelayLeaseSet(ctx, "relay_"+strings.Repeat("0", 32), relayA.LeaseToken, now); !errors.Is(err, ErrRelayNotFound) {
+	if _, err := readLeaseSet(store, ctx, "relay_"+strings.Repeat("0", 32), relayA.LeaseToken, now); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("unknown relay: %v", err)
 	}
 
@@ -148,7 +184,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 			t.Fatalf("lease stamps = %+v", lease)
 		}
 	}
-	set, err = store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, now)
+	set, err = readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, now)
 	if err != nil || set.Revision != 1 || len(set.Leases) != 1 || set.Leases[0].ID != byRelay[relayA.ID].ID {
 		t.Fatalf("relay A set = %+v, %v", set, err)
 	}
@@ -163,7 +199,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 	if got, want := renewed.Leases[0], byRelay[relayA.ID]; got.ID != want.ID || got.Credential != want.Credential || !got.ExpiresAt.Equal(later.Add(ttl)) || !got.RenewedAt.Equal(later) || !got.CreatedAt.Equal(now) || got.Revision != 2 {
 		t.Fatalf("renewed lease = %+v, original %+v", got, want)
 	}
-	set, _ = store.RelayLeaseSet(ctx, relayB.ID, relayB.LeaseToken, later)
+	set, _ = readLeaseSet(store, ctx, relayB.ID, relayB.LeaseToken, later)
 	if set.Revision != 1 {
 		t.Fatalf("relay B revision after renewing A = %d, want 1", set.Revision)
 	}
@@ -183,7 +219,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 	if err != nil || !evicted.RevokedAt.Equal(later.Add(time.Minute)) || evicted.Revision != 2 {
 		t.Fatalf("evicted lease = %+v, %v", evicted, err)
 	}
-	set, _ = store.RelayLeaseSet(ctx, relayB.ID, relayB.LeaseToken, later.Add(time.Minute))
+	set, _ = readLeaseSet(store, ctx, relayB.ID, relayB.LeaseToken, later.Add(time.Minute))
 	if set.Revision != 2 || len(set.Leases) != 0 {
 		t.Fatalf("relay B after eviction = %+v", set)
 	}
@@ -197,12 +233,12 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 
 	// Per-relay cap: a relay at its cap is skipped, with no revision change.
 	other := enrollLeaseUser(t, store, now)
-	before, _ := store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, later)
+	before, _ := readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, later)
 	full, err := issue(other.ID, []string{relayA.ID}, later, 10, 1)
 	if err != nil || len(full.Leases) != 0 || len(full.ChangedRelayIDs) != 0 {
 		t.Fatalf("issue on a full relay = %+v, %v", full, err)
 	}
-	after, _ := store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, later)
+	after, _ := readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, later)
 	if after.Revision != before.Revision {
 		t.Fatalf("a skipped relay advanced from %d to %d", before.Revision, after.Revision)
 	}
@@ -241,24 +277,24 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 		t.Fatalf("mixed changed relays = %v", mixed.ChangedRelayIDs)
 	}
 
-	// Acks only rise and share the guard.
-	if err := store.AckLeaseRevision(ctx, relayA.ID, relayA.LeaseToken, 2, later); err != nil {
-		t.Fatalf("ack: %v", err)
+	// Recorded cursors only rise and share the guard.
+	if err := recordApplied(store, ctx, relayA.ID, relayA.LeaseToken, 2, later); err != nil {
+		t.Fatalf("record applied: %v", err)
 	}
-	if err := store.AckLeaseRevision(ctx, relayA.ID, relayA.LeaseToken, 1, later); err != nil {
-		t.Fatalf("lower ack: %v", err)
+	if err := recordApplied(store, ctx, relayA.ID, relayA.LeaseToken, 1, later); err != nil {
+		t.Fatalf("lower cursor: %v", err)
 	}
-	if err := store.AckLeaseRevision(ctx, relayA.ID, "lease_wrong", 3, later); !errors.Is(err, ErrRelayNotFound) {
-		t.Fatalf("ack with wrong token: %v", err)
+	if err := recordApplied(store, ctx, relayA.ID, "lease_wrong", 3, later); !errors.Is(err, ErrRelayNotFound) {
+		t.Fatalf("cursor with wrong token: %v", err)
 	}
-	if err := store.AckLeaseRevision(ctx, legacy.ID, "", 1, later); !errors.Is(err, ErrRelayNotFound) {
-		t.Fatalf("ack on legacy row: %v", err)
+	if err := recordApplied(store, ctx, legacy.ID, "", 1, later); !errors.Is(err, ErrRelayNotFound) {
+		t.Fatalf("cursor on legacy row: %v", err)
 	}
 	applied, err := store.AppliedLeaseRevisions(ctx, []string{relayA.ID, relayB.ID, "relay_" + strings.Repeat("9", 32)})
 	if err != nil || applied[relayA.ID] != 2 || applied[relayB.ID] != 0 || applied["relay_"+strings.Repeat("9", 32)] != 0 || len(applied) != 3 {
 		t.Fatalf("applied = %v, %v", applied, err)
 	}
-	set, _ = store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, later)
+	set, _ = readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, later)
 	if set.AppliedRevision != 2 {
 		t.Fatalf("set applied = %d, want 2", set.AppliedRevision)
 	}
@@ -273,7 +309,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 	if err != nil || !equalStrings(changed, sortedUnique([]string{relayA.ID, relayC, relayD})) {
 		t.Fatalf("disable changed = %v, %v", changed, err)
 	}
-	set, _ = store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, disabledAt)
+	set, _ = readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, disabledAt)
 	if set.Revision != 3 || len(set.Leases) != 0 {
 		t.Fatalf("relay A after disable = %+v", set)
 	}
@@ -299,7 +335,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 		t.Fatalf("issue after enable = %+v, %v", expired, err)
 	}
 	pastExpiry := disabledAt.Add(2*time.Minute + ttl + time.Second)
-	set, _ = store.RelayLeaseSet(ctx, relayA.ID, relayA.LeaseToken, pastExpiry)
+	set, _ = readLeaseSet(store, ctx, relayA.ID, relayA.LeaseToken, pastExpiry)
 	if set.Revision != 4 || len(set.Leases) != 0 {
 		t.Fatalf("relay A after expiry = %+v", set)
 	}
@@ -317,7 +353,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 	}
 	// The relay re-registers after that prune and finds its revision intact.
 	again := registerLeaseRelay(t, store, 'A', "a.example.com", pastExpiry.Add(leaseRetention))
-	set, err = store.RelayLeaseSet(ctx, relayA.ID, again.LeaseToken, pastExpiry.Add(leaseRetention))
+	set, err = readLeaseSet(store, ctx, relayA.ID, again.LeaseToken, pastExpiry.Add(leaseRetention))
 	if err != nil || set.Revision != 4 || set.AppliedRevision != 0 {
 		t.Fatalf("state after prune and re-registration = %+v, %v", set, err)
 	}
@@ -327,7 +363,7 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 // of the same identity, an endpoint move, and Prune of an expired descriptor
 // — leaves relay_lease_state and the live leases intact and resets
 // applied_revision to 0, so the relay's first poll after it re-installs the
-// surviving leases and nothing is released against the stale ack.
+// surviving leases and nothing is released against the stale cursor.
 func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 	t.Helper()
 	ctx := context.Background()
@@ -352,7 +388,7 @@ func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 			if moved.ID != desc.ID {
 				t.Fatalf("moved relay changed ID: %s → %s", desc.ID, moved.ID)
 			}
-			if _, err := store.RelayLeaseSet(ctx, desc.ID, desc.LeaseToken, at); !errors.Is(err, ErrRelayNotFound) {
+			if _, err := readLeaseSet(store, ctx, desc.ID, desc.LeaseToken, at); !errors.Is(err, ErrRelayNotFound) {
 				t.Fatalf("old token after the move: %v", err)
 			}
 			return moved, at
@@ -370,7 +406,7 @@ func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 			if !found {
 				t.Fatalf("Prune did not drop the expired descriptor %s", desc.ID)
 			}
-			if _, err := store.RelayLeaseSet(ctx, desc.ID, desc.LeaseToken, at); !errors.Is(err, ErrRelayNotFound) {
+			if _, err := readLeaseSet(store, ctx, desc.ID, desc.LeaseToken, at); !errors.Is(err, ErrRelayNotFound) {
 				t.Fatalf("pruned relay still readable: %v", err)
 			}
 			return registerLeaseRelay(t, store, 'G', "g.example.com", at), at
@@ -383,10 +419,10 @@ func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 			if err != nil || len(issued.Leases) != 1 {
 				t.Fatalf("issue: %+v, %v", issued, err)
 			}
-			if err := store.AckLeaseRevision(ctx, desc.ID, desc.LeaseToken, 1, now); err != nil {
+			if err := recordApplied(store, ctx, desc.ID, desc.LeaseToken, 1, now); err != nil {
 				t.Fatal(err)
 			}
-			set, _ := store.RelayLeaseSet(ctx, desc.ID, desc.LeaseToken, now)
+			set, _ := readLeaseSet(store, ctx, desc.ID, desc.LeaseToken, now)
 			if set.Revision != 1 || set.AppliedRevision != 1 {
 				t.Fatalf("before disruption = %+v", set)
 			}
@@ -395,7 +431,7 @@ func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 			if again.LeaseToken == desc.LeaseToken {
 				t.Fatal("re-registration kept the lease token")
 			}
-			set, err = store.RelayLeaseSet(ctx, desc.ID, again.LeaseToken, at)
+			set, err = readLeaseSet(store, ctx, desc.ID, again.LeaseToken, at)
 			if err != nil {
 				t.Fatalf("set after %s: %v", path.name, err)
 			}
@@ -409,9 +445,9 @@ func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 			if applied[desc.ID] != 0 {
 				t.Fatalf("applied after %s = %d", path.name, applied[desc.ID])
 			}
-			// The stale session's ack no longer counts.
-			if err := store.AckLeaseRevision(ctx, desc.ID, desc.LeaseToken, 1, at); !errors.Is(err, ErrRelayNotFound) {
-				t.Fatalf("stale ack after %s: %v", path.name, err)
+			// The stale session's cursor no longer counts.
+			if err := recordApplied(store, ctx, desc.ID, desc.LeaseToken, 1, at); !errors.Is(err, ErrRelayNotFound) {
+				t.Fatalf("stale cursor after %s: %v", path.name, err)
 			}
 		})
 	}
@@ -419,9 +455,10 @@ func leaseStateSurvivesDescriptorDeletion(t *testing.T, store leaseTestStore) {
 
 // Parallel issuance for one (user, relay) yields one lease; parallel
 // issuance and revocation on one relay yield strictly increasing revisions,
-// and every snapshot a relay reads is consistent with the final state of
-// every lease stamped at or below the snapshot's revision — the property an
-// ack of N relies on.
+// and a reader that follows the relay's changes the way a relay does —
+// applying deltas after its cursor — holds, at every revision it reaches, a
+// set consistent with the final state of every lease stamped at or below
+// that revision: the property a cursor of N acknowledges.
 func leaseStoreConcurrency(t *testing.T, store leaseTestStore) {
 	t.Helper()
 	ctx := context.Background()
@@ -445,13 +482,15 @@ func leaseStoreConcurrency(t *testing.T, store leaseTestStore) {
 			t.Fatalf("parallel issue %d = %+v, %v", i, results[i], errs[i])
 		}
 	}
-	set, _ := store.RelayLeaseSet(ctx, target.ID, target.LeaseToken, now)
+	set, _ := readLeaseSet(store, ctx, target.ID, target.LeaseToken, now)
 	if len(set.Leases) != 1 || set.Revision != 8 {
 		t.Fatalf("after parallel issue for one user: %d leases at revision %d", len(set.Leases), set.Revision)
 	}
 
-	// Writers: 12 users each issue then get disabled; a reader polls the set
-	// and acks like a relay would. Every change is one revision step.
+	// Writers: 12 users each issue then get disabled; a reader follows the
+	// changes and records cursors like a relay would, with a delta limit
+	// small enough that some answers fall back to a snapshot. Every change
+	// is one revision step.
 	const writers = 12
 	users := make([]User, writers)
 	for i := range users {
@@ -465,30 +504,48 @@ func leaseStoreConcurrency(t *testing.T, store leaseTestStore) {
 	stopReader := make(chan struct{})
 	readerDone := make(chan error, 1)
 	go func() {
-		var lastAcked int64
+		cursor := int64(-1)
+		local := map[string]struct{}{}
 		for {
+			// The writers are done once stopReader closes: one more round
+			// catches up, and the set it reaches must be the final snapshot.
+			stop := false
 			select {
 			case <-stopReader:
-				readerDone <- nil
-				return
+				stop = true
 			default:
 			}
-			set, err := store.RelayLeaseSet(ctx, target.ID, target.LeaseToken, now)
+			changes, err := store.RelayLeaseChanges(ctx, target.ID, target.LeaseToken, cursor, 3, now)
 			if err != nil {
 				readerDone <- err
 				return
 			}
-			ids := make(map[string]struct{}, len(set.Leases))
-			for _, lease := range set.Leases {
-				ids[lease.ID] = struct{}{}
+			if changes.Snapshot {
+				local = map[string]struct{}{}
 			}
-			snapshots = append(snapshots, snapshot{revision: set.Revision, ids: ids})
-			if set.Revision > lastAcked {
-				if err := store.AckLeaseRevision(ctx, target.ID, target.LeaseToken, set.Revision, now); err != nil {
-					readerDone <- err
-					return
+			for _, lease := range changes.Leases {
+				local[lease.ID] = struct{}{}
+			}
+			for _, id := range changes.Removed {
+				delete(local, id)
+			}
+			ids := make(map[string]struct{}, len(local))
+			for id := range local {
+				ids[id] = struct{}{}
+			}
+			snapshots = append(snapshots, snapshot{revision: changes.Revision, ids: ids})
+			cursor = changes.Revision
+			if err := recordApplied(store, ctx, target.ID, target.LeaseToken, cursor, now); err != nil {
+				readerDone <- err
+				return
+			}
+			if stop {
+				final, err := readLeaseSet(store, ctx, target.ID, target.LeaseToken, now)
+				if err == nil && (final.Revision != cursor || !equalStrings(leaseIDs(final.Leases), sortedKeys(local))) {
+					err = fmt.Errorf("deltas reached %v at revision %d, the final snapshot is %v at %d", sortedKeys(local), cursor, leaseIDs(final.Leases), final.Revision)
 				}
-				lastAcked = set.Revision
+				readerDone <- err
+				return
 			}
 		}
 	}()
@@ -540,7 +597,7 @@ func leaseStoreConcurrency(t *testing.T, store leaseTestStore) {
 			t.Fatalf("revisions %v are not the consecutive steps after 8", revisions)
 		}
 	}
-	final, _ := store.RelayLeaseSet(ctx, target.ID, target.LeaseToken, now)
+	final, _ := readLeaseSet(store, ctx, target.ID, target.LeaseToken, now)
 	if final.Revision != 8+int64(len(revisions)) || final.AppliedRevision > final.Revision {
 		t.Fatalf("final state = revision %d applied %d, want %d", final.Revision, final.AppliedRevision, 8+len(revisions))
 	}
@@ -565,6 +622,159 @@ func leaseStoreConcurrency(t *testing.T, store leaseTestStore) {
 				t.Fatalf("snapshot at revision %d has lease %s present=%v, but its final state (revision %d) is live=%v", snap.revision, id, present, lease.Revision, live)
 			}
 		}
+	}
+}
+
+// leaseStoreDeltas pins what a poll answer carries: a snapshot without a
+// cursor; after a cursor only the leases stamped since, live ones to install
+// and revoked, evicted or expired ones to remove; a snapshot when the cursor
+// is ahead of the revision or the changes exceed the limit. Recording a
+// cursor only ever raises applied_revision, never past the revision, and
+// reports whether it wrote. Registrations that did not declare this lease
+// sync protocol are refused like unknown relays.
+func leaseStoreDeltas(t *testing.T, store leaseTestStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	later := now.Add(10 * time.Minute)
+	target := registerLeaseRelay(t, store, 'D', "d.example.com", now)
+	changes := func(after int64, limit int, at time.Time) RelayLeaseChanges {
+		t.Helper()
+		c, err := store.RelayLeaseChanges(ctx, target.ID, target.LeaseToken, after, limit, at)
+		if err != nil {
+			t.Fatalf("changes after %d: %v", after, err)
+		}
+		return c
+	}
+	issue := func(user User, at time.Time, maxPerUser int, relayID string) Lease {
+		t.Helper()
+		result, err := store.IssueLeases(ctx, LeaseIssueRequest{UserID: user.ID, RelayIDs: []string{relayID}, TTL: time.Hour, MaxPerUser: maxPerUser}, at)
+		if err != nil || len(result.Leases) != 1 {
+			t.Fatalf("issue: %+v, %v", result, err)
+		}
+		return result.Leases[0]
+	}
+
+	if c := changes(-1, 10, now); !c.Snapshot || c.Revision != 0 || len(c.Leases) != 0 || len(c.Removed) != 0 {
+		t.Fatalf("fresh snapshot = %+v", c)
+	}
+	if c := changes(0, 10, now); c.Snapshot || c.Revision != 0 || len(c.Leases) != 0 || len(c.Removed) != 0 {
+		t.Fatalf("delta at the current revision = %+v", c)
+	}
+
+	u1, u2, u3 := enrollLeaseUser(t, store, now), enrollLeaseUser(t, store, now), enrollLeaseUser(t, store, now)
+	l1 := issue(u1, now, 10, target.ID) // revision 1
+	l2 := issue(u2, now, 10, target.ID) // revision 2
+	if c := changes(1, 10, now); c.Snapshot || c.Revision != 2 || !equalStrings(leaseIDs(c.Leases), []string{l2.ID}) || len(c.Removed) != 0 {
+		t.Fatalf("delta after 1 = %+v, want only %s", c, l2.ID)
+	} else if got := c.Leases[0]; got.Credential != l2.Credential || !got.ExpiresAt.Equal(l2.ExpiresAt) {
+		t.Fatalf("delta lease = %+v, want %+v", got, l2)
+	}
+
+	// A renewal is a change: the extended lease, same credential.
+	issue(u1, later, 10, target.ID) // revision 3
+	if c := changes(2, 10, later); c.Revision != 3 || len(c.Leases) != 1 || c.Leases[0].ID != l1.ID || c.Leases[0].Credential != l1.Credential || !c.Leases[0].ExpiresAt.Equal(later.Add(time.Hour)) || len(c.Removed) != 0 {
+		t.Fatalf("delta after a renewal = %+v", c)
+	}
+	// A revocation (the user disabled) arrives as a removal.
+	if _, _, err := store.SetUserStatus(ctx, u2.ID, brokerapi.UserStatusDisabled, "test", later); err != nil { // revision 4
+		t.Fatal(err)
+	}
+	if c := changes(3, 10, later); c.Revision != 4 || len(c.Leases) != 0 || !equalStrings(c.Removed, []string{l2.ID}) {
+		t.Fatalf("delta after a revocation = %+v", c)
+	}
+	// So does a cap eviction: u1 at a cap of one takes a lease elsewhere.
+	issue(u1, later, 1, "relay_"+strings.Repeat("e", 32)) // revision 5 here
+	if c := changes(4, 10, later); c.Revision != 5 || len(c.Leases) != 0 || !equalStrings(c.Removed, []string{l1.ID}) {
+		t.Fatalf("delta after an eviction = %+v", c)
+	}
+	// A lease that expired before the delta was read is a removal too.
+	l3 := issue(u3, later, 10, target.ID) // revision 6
+	if c := changes(5, 10, later.Add(time.Hour+time.Second)); c.Revision != 6 || len(c.Leases) != 0 || !equalStrings(c.Removed, []string{l3.ID}) {
+		t.Fatalf("delta read after the lease expired = %+v", c)
+	}
+	// Everything since 0: the live lease and both tombstones, sorted.
+	if c := changes(0, 10, later); c.Snapshot || c.Revision != 6 || !equalStrings(leaseIDs(c.Leases), []string{l3.ID}) || !equalStrings(c.Removed, sortedUnique([]string{l1.ID, l2.ID})) {
+		t.Fatalf("delta after 0 = %+v", c)
+	}
+	// The snapshot holds the live set only.
+	if c := changes(-1, 10, later); !c.Snapshot || c.Revision != 6 || !equalStrings(leaseIDs(c.Leases), []string{l3.ID}) || len(c.Removed) != 0 {
+		t.Fatalf("snapshot = %+v", c)
+	}
+	// A cursor ahead of the revision (a restored backup) gets a snapshot.
+	if c := changes(99, 10, later); !c.Snapshot || c.Revision != 6 || !equalStrings(leaseIDs(c.Leases), []string{l3.ID}) {
+		t.Fatalf("cursor ahead of the revision = %+v", c)
+	}
+	// Three leases changed since 0: a limit of 2 overflows into a snapshot,
+	// a limit of 3 does not.
+	if c := changes(0, 2, later); !c.Snapshot || !equalStrings(leaseIDs(c.Leases), []string{l3.ID}) || len(c.Removed) != 0 {
+		t.Fatalf("overflowing delta = %+v", c)
+	}
+	if c := changes(0, 3, later); c.Snapshot || len(c.Removed) != 2 {
+		t.Fatalf("delta at the limit = %+v", c)
+	}
+
+	// Recording cursors.
+	record := func(applied int64) (int64, bool) {
+		t.Helper()
+		revision, raised, err := store.RecordLeaseApplied(ctx, target.ID, target.LeaseToken, applied, later)
+		if err != nil {
+			t.Fatalf("record %d: %v", applied, err)
+		}
+		return revision, raised
+	}
+	appliedNow := func() int64 {
+		t.Helper()
+		applied, err := store.AppliedLeaseRevisions(ctx, []string{target.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applied[target.ID]
+	}
+	if revision, raised := record(3); revision != 6 || !raised || appliedNow() != 3 {
+		t.Fatalf("record 3: revision %d raised %v applied %d", revision, raised, appliedNow())
+	}
+	for _, cursor := range []int64{3, 2, 0, 7, 99} {
+		if revision, raised := record(cursor); revision != 6 || raised || appliedNow() != 3 {
+			t.Fatalf("record %d: revision %d raised %v applied %d, want no write", cursor, revision, raised, appliedNow())
+		}
+	}
+	if _, raised := record(6); !raised || appliedNow() != 6 {
+		t.Fatalf("record 6: raised %v applied %d", raised, appliedNow())
+	}
+	if revision, err := store.RelayLeaseRevision(ctx, target.ID, target.LeaseToken); err != nil || revision != 6 {
+		t.Fatalf("revision = %d, %v", revision, err)
+	}
+
+	// The guard: identity-bearing registrations that declared no lease sync
+	// protocol, or another version of it, get a lease token but no access.
+	for i, version := range []int{0, relay.LeaseSyncVersion - 1, relay.LeaseSyncVersion + 1} {
+		req := signedIdentityRequest(t, identitySeed(byte('V'+i)), func(r *relay.RegisterRequest) {
+			r.PublicHost = fmt.Sprintf("v%d.example.com", i)
+			r.LeaseSync = version
+		}, now)
+		desc, err := store.Register(req, now, 3*time.Minute)
+		if err != nil || desc.LeaseToken == "" || desc.LeaseCapable {
+			t.Fatalf("lease_sync %d registration: token %q capable %v, %v", version, desc.LeaseToken, desc.LeaseCapable, err)
+		}
+		if _, err := store.RelayLeaseChanges(ctx, desc.ID, desc.LeaseToken, -1, 10, now); !errors.Is(err, ErrRelayNotFound) {
+			t.Fatalf("lease_sync %d changes: %v", version, err)
+		}
+		if _, err := store.RelayLeaseRevision(ctx, desc.ID, desc.LeaseToken); !errors.Is(err, ErrRelayNotFound) {
+			t.Fatalf("lease_sync %d revision: %v", version, err)
+		}
+		if _, _, err := store.RecordLeaseApplied(ctx, desc.ID, desc.LeaseToken, 0, now); !errors.Is(err, ErrRelayNotFound) {
+			t.Fatalf("lease_sync %d record: %v", version, err)
+		}
+	}
+	// Re-registering the relay without the capability withdraws access.
+	plain := signedIdentityRequest(t, identitySeed('D'), func(r *relay.RegisterRequest) { r.PublicHost = "d.example.com" }, later)
+	again, err := store.Register(plain, later, 3*time.Minute)
+	if err != nil || again.LeaseCapable {
+		t.Fatalf("re-registration without lease_sync: capable %v, %v", again.LeaseCapable, err)
+	}
+	if _, err := store.RelayLeaseRevision(ctx, again.ID, again.LeaseToken); !errors.Is(err, ErrRelayNotFound) {
+		t.Fatalf("revision after the capability was withdrawn: %v", err)
 	}
 }
 
@@ -627,6 +837,15 @@ func leaseStoreDeadlockFreedom(t *testing.T, store leaseTestStore) {
 	case <-time.After(60 * time.Second):
 		t.Fatal("overlapping issuance deadlocked")
 	}
+}
+
+func sortedKeys(set map[string]struct{}) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func equalStrings(a, b []string) bool {

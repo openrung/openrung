@@ -168,7 +168,7 @@ func (s *Store) Register(req relay.RegisterRequest, now time.Time, ttl time.Dura
 		ID:                id,
 		IdentityPublicKey: req.IdentityPublicKey,
 		LeaseToken:        leaseToken,
-		LeaseCapable:      req.AccessLeases && identityKey != nil,
+		LeaseCapable:      req.LeaseSync == relay.LeaseSyncVersion && identityKey != nil,
 		Label:             req.Label,
 		OperatorContact:   req.OperatorContact,
 		NodeClass:         normalizeNodeClass(req.NodeClass),

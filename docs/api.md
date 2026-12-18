@@ -755,7 +755,7 @@ Request:
   "relay_version": "relay/0.1.0",
   "transport": "direct",
   "node_class": "volunteer",
-  "access_leases": true,
+  "lease_sync": 2,
   "operator_contact": "ops@example.org",
   "access_host": "2001:db8:1::10"
 }
@@ -791,16 +791,23 @@ access address. The reference relay sends it (`OPENRUNG_ACCESS_HOST`) only after
 confirming the address is configured on a host interface and that the host
 never uses it as the source of outgoing traffic; see `deploy/relay/README.md`.
 
-`access_leases` (optional, default `false`) declares that the relay installs
-broker-issued per-client credentials through the [relay lease
-sync](#relay-lease-sync) endpoints. It is a registration-time capability
-only — heartbeats never carry it and the identity statement does not bind it
-— and it is honoured only for identity-bearing registrations, because the sync
-endpoints authenticate with the registration's `lease_token`. The response
-echoes the recorded value as `access_leases` (absent when `false`); a relay
-starts its lease syncer only when the echo is present, so a broker that
-predates leases leaves the relay serving the shared credential alone. The
-capability is private registration state and never appears in relay lists.
+`lease_sync` (optional, default `0`) declares that the relay installs
+broker-issued per-client credentials through [relay lease
+sync](#relay-lease-sync) and names the protocol version it speaks; the
+current version is `2`. It is a registration-time capability only —
+heartbeats never carry it and the identity statement does not bind it — and
+it is honoured only for identity-bearing registrations that declare exactly
+the version the broker serves, because the sync endpoint authenticates with
+the registration's `lease_token`. The response echoes the accepted version as
+`lease_sync` (absent when not accepted); a relay starts its lease syncer only
+when the echo names its own version, so a broker that speaks another version
+leaves the relay serving the shared credential alone. The retired
+`access_leases` flag (version 1: the whole set on every answer and a separate
+acknowledgement) is ignored: a relay that sends only it registers without the
+capability. A registration recorded under it loses its lease token when the
+broker first speaks version 2, so its next heartbeat is refused and the relay
+registers again. The capability is private registration state
+and never appears in relay lists.
 
 ### Relay usage page
 
@@ -1143,7 +1150,7 @@ Response:
 {
   "id": "relay_...",
   "lease_token": "lease_<opaque random token>",
-  "access_leases": true,
+  "lease_sync": 2,
   "public_host": "2001:db8::1",
   "public_port": 443,
   "city": "Tokyo",
@@ -1249,26 +1256,41 @@ client-visible revocation mechanism.
 ```http
 GET /api/v1/relays/{id}/leases
 GET /api/v1/relays/{id}/leases?after=<revision>
-POST /api/v1/relays/{id}/leases/ack
 Authorization: Bearer <lease_token from registration>
 ```
 
 Access leases are broker-issued, short-lived VLESS credentials for one client
 installation on one relay (ADR-006). A relay that registered with
-`access_leases` keeps its xray in step with the broker's desired set through
-these two endpoints. Both authenticate with the registration's `lease_token`
-— not the registration token — and both answer `404 relay not found` for a
-missing or superseded token, an unknown relay, or a legacy identityless
-registration, so the relay's ordinary heartbeat re-registration path takes
-over and the next poll uses the new token.
+`lease_sync` keeps its xray in step with the broker's desired set through this
+one long poll. It authenticates with the registration's `lease_token` — not
+the registration token — and answers `404 relay not found` for a missing or
+superseded token, an unknown relay, a legacy identityless registration, or a
+registration that did not declare the broker's lease sync version, so the
+relay's ordinary heartbeat re-registration path takes over and the next poll
+uses the new token.
 
-The poll returns the relay's **full** desired set and its revision in one
-consistent snapshot:
+`revision` is a per-relay counter that advances by one on every change to the
+set — a lease issued, renewed, revoked or evicted — and every lease, revoked
+ones included, carries the revision of its last change. Every answer is read
+in one consistent snapshot with the revision, so a relay that applied an
+answer at revision *N* has applied every change stamped at or before *N*.
+Leases never carry user identity; relays only ever see the lease ID, which
+they use as the xray user label `lease-<id>`. Expiry is relative: a relay
+removes a lease at `now + (expires_at − server_time)` on its own clock, so a
+clock offset between broker and relay never shifts the window, and a lease the
+broker never revoked still ends on time through a broker outage. Expiry is not
+a revision change.
+
+Without `after` the relay has nothing applied — the first poll of a session,
+the first after a re-registration, or one after an apply that failed — and
+the broker answers immediately with a **snapshot**: the whole live set,
+marked `"snapshot": true`, even when empty at revision `0`.
 
 ```json
 {
   "server_time": "2026-10-16T12:00:00Z",
   "revision": 42,
+  "snapshot": true,
   "leases": [
     {
       "id": "0123456789abcdef0123456789abcdef",
@@ -1279,34 +1301,54 @@ consistent snapshot:
 }
 ```
 
-`revision` is a per-relay counter that advances by one on every change to the
-set — a lease issued, renewed, revoked or evicted — and every lease carries
-the revision of its last change, so a set served at revision *N* contains
-exactly the live leases changed at or before *N*. Leases never carry user
-identity; relays only ever see the lease ID, which they use as the xray user
-label `lease-<id>`. Expiry is relative: a relay removes a lease at
-`now + (expires_at − server_time)` on its own clock, so a clock offset between
-broker and relay never shifts the window, and a lease the broker never revoked
-still ends on time through a broker outage.
+The relay installs every listed lease and removes every installed lease not
+listed. With `after=N` the relay says it has applied revision *N*, and the
+cursor is its acknowledgement: the broker records *N* as the relay's applied
+revision (it only ever rises, and a cursor above the broker's revision is not
+recorded) before anything else. It then holds the request for up to 20 s until
+its revision moves past *N* and answers with a **delta**, the changes after
+*N*:
 
-Without `after` the broker answers immediately, even with an empty set at
-revision `0` — the first poll of a session, which the relay acknowledges
-before it goes online so nothing is ever released against a set it has not
-installed. With `after=N` (the revision the relay last applied) the broker
-holds the request for up to 20 s until its revision exceeds *N*, then answers;
-when nothing changes within the hold it answers with the unchanged set and the
-relay simply polls again, so an idle relay never busy-loops. `after` must be a
-non-negative integer (`400` otherwise).
+```json
+{
+  "server_time": "2026-10-16T12:05:00Z",
+  "revision": 44,
+  "leases": [
+    {
+      "id": "89abcdef0123456789abcdef01234567",
+      "credential": "7d4b2a91-3c1e-4f0a-9b8d-5e6f7a8b9c0d",
+      "expires_at": "2026-10-16T13:05:00Z"
+    }
+  ],
+  "removed": ["0123456789abcdef0123456789abcdef"]
+}
+```
 
-The ack body is `{"revision": 42}` and the response is `204`. A relay
-acknowledges a revision only after every xray add and remove for that set
-succeeded; a partial result is retried with a fresh full poll instead. The
-broker records the highest acknowledged revision per relay and only ever
-raises it. A registration that mints a new `lease_token` (first registration,
-endpoint move, re-registration after the lease expired) resets the
-acknowledged revision to `0` while keeping the revision counter, so the
-relay's next full poll re-installs every live lease — leases outlive relay
-descriptors, and so does the per-relay revision state.
+`leases` are the leases changed after *N* that are live — new, or renewed
+with a later `expires_at` and the same credential — and `removed` (absent
+when empty) the IDs of those changed after *N* that are no longer live:
+revoked, evicted, or expired before the answer was read. The relay installs
+the first, removes the second, and leaves every other installed lease as it
+is. When nothing changes within the hold the broker answers `204 No Content`
+and the relay polls again with the same cursor, so an idle relay never
+busy-loops. Instead of a delta the broker answers with a snapshot when *N* is
+ahead of its revision (its state went back, as after a restored backup) or
+when more leases changed than a snapshot could hold
+(`OPENRUNG_MAX_LEASES_PER_RELAY`). `after` must be a non-negative integer
+(`400` otherwise).
+
+A relay advances its cursor only after every xray add and remove of an answer
+succeeded; after a partial result it drops the cursor, and its next poll takes
+a snapshot. Roughly once an hour, jittered, it also drops the cursor and takes
+a snapshot with nothing failing, which repairs any drift between its xray and
+the broker's set. A registration that mints a new `lease_token` (first
+registration, endpoint move, re-registration after the lease expired) resets
+the applied revision to `0` while keeping the revision counter, so the new
+session's snapshot re-installs every live lease before any is relied upon —
+leases outlive relay descriptors, and so does the per-relay revision state.
+Revoked leases stay in the store for seven days past their expiry, far longer
+than any relay keeps a lease, so a delta never misses a removal a relay still
+needs.
 
 Issuance is bounded: a user holds at most `OPENRUNG_MAX_LEASES_PER_USER`
 (default 10) live leases — at the cap the least recently renewed leases
@@ -1693,7 +1735,7 @@ direct-transport registrations whose latest [inbound reachability
 probe](#inbound-reachability-probe) did not fail), narrows them to the target, reserves the WSS
 slot like the public list, and then issues or extends one lease per relay. It
 waits up to five seconds for each relay to acknowledge the lease through its
-[lease sync](#relay-lease-sync) and answers with the relays that did.
+[lease sync](#relay-lease-sync) cursor and answers with the relays that did.
 
 **Acknowledgement.** The answer is whatever subset acknowledged in time: a
 relay that stays silent beside one that acknowledged is simply left out. When

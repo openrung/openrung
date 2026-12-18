@@ -4,6 +4,7 @@ package engine
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -13,31 +14,39 @@ import (
 
 // Access-lease synchronisation for one direct-mode session (ADR-006).
 //
-// The relay long-polls the broker for the full set of per-client credentials
-// it must accept, reconciles its Xray users to that set, and acknowledges the
-// set's revision only once every Xray call succeeded — the broker releases a
-// lease to a client only after the relay that must accept it has acked a
-// revision covering it. The syncer runs in its own goroutine because the poll
-// blocks for up to the broker's hold; the heartbeat loop never waits on it.
-// Lease users are labelled relay.LeaseEmailPrefix+id, disjoint from the
-// rotating shared credentials' "cred-" labels, so credentialRotation.retire
-// and the reconcile below never touch each other's users.
+// The relay long-polls the broker with a cursor — the revision it has fully
+// applied — and applies each answer to its Xray users: a snapshot replaces
+// the installed set, a delta installs and removes only what changed. The
+// cursor advances only once every Xray call of an answer succeeded, and the
+// next poll carries it, which is how the broker learns the relay applied the
+// set (it releases a lease to a client only after the relay that must accept
+// it has acknowledged a revision covering it). The syncer runs in its own
+// goroutine because the poll blocks for up to the broker's hold; the
+// heartbeat loop never waits on it. Lease users are labelled
+// relay.LeaseEmailPrefix+id, disjoint from the rotating shared credentials'
+// "cred-" labels, so credentialRotation.retire and the reconcile below never
+// touch each other's users.
 
 var (
 	// leaseSyncMinBackoff and leaseSyncMaxBackoff bound the retry delay after a
-	// failed poll, reconcile or ack. Variables so tests can shorten them.
+	// failed poll or apply. Variables so tests can shorten them.
 	leaseSyncMinBackoff = time.Second
 	leaseSyncMaxBackoff = 30 * time.Second
 	// leaseExpiryInterval is how often locally expired leases are removed
 	// without broker contact — the broker-outage behaviour.
 	leaseExpiryInterval = 30 * time.Second
+	// leaseSnapshotInterval is roughly how often the syncer drops its cursor
+	// and takes a whole-set snapshot even though every delta applied: an
+	// anti-entropy pass that repairs any drift between Xray and the broker's
+	// set. Each interval is jittered by up to a quarter either way.
+	leaseSnapshotInterval = time.Hour
 )
 
 // leaseSession is the mutex-guarded (relay ID, lease token) the syncer
 // authenticates with. sendHeartbeat updates it after a re-registration, and
 // the syncer re-reads it on every cycle: a new token is a new broker-side
 // session whose applied revision the broker reset, so the syncer starts that
-// session with a full fetch and ack whether or not it ever saw a 404. The
+// session with a snapshot whether or not it ever saw a 404. The
 // generation counter is how it notices the change; changed is closed (and
 // replaced) on every change, so a poll or wait that holds the old token ends
 // as soon as a re-registration mints a new one.
@@ -98,24 +107,21 @@ type leaseSync struct {
 	// re-register and refresh the session token.
 	heartbeatInterval time.Duration
 	logf              func(string, ...any)
-	// onApplied runs after the first successful ack of a session (the point
-	// at which the relay is fully online for lease holders).
+	// onApplied runs after the first answer the syncer applied successfully
+	// (the point at which the relay is fully online for lease holders: its
+	// next poll acknowledges that set).
 	onApplied func()
 	now       func() time.Time
 
 	mu        sync.Mutex
 	installed map[string]installedLease // by lease ID
-	// applied is the revision of the set the relay has fully installed;
-	// pendingAck is set from the moment a set is installed until the broker
-	// has confirmed the ack for it, so a failed ack is retried before the
-	// next poll no matter which path produced it.
-	applied    int64
-	pendingAck bool
-	// full asks the next poll for the whole set with no hold: at session
-	// start, after a re-registration, or after a reconcile that failed. A
-	// full fetch is always acked, even at an unchanged revision — that is
-	// how a new broker-side session learns the set is installed.
-	full bool
+	// cursor is the revision of the set the relay has fully installed, sent
+	// as the next poll's after; negative means none, so the next poll asks
+	// for a snapshot: at session start, after a re-registration, after an
+	// apply that failed, and when the anti-entropy snapshot is due.
+	cursor int64
+	// snapshotDue is when the next anti-entropy snapshot replaces a delta.
+	snapshotDue time.Time
 	// generation is the leaseSession generation this state belongs to.
 	generation uint64
 	// announced records that onApplied has run.
@@ -138,21 +144,20 @@ func newLeaseSync(broker *relayruntime.BrokerClient, session *leaseSession, user
 		logf:              logf,
 		now:               time.Now,
 		installed:         map[string]installedLease{},
-		full:              true,
+		cursor:            -1,
 		activate:          make(chan struct{}, 1),
 	}
 }
 
 // setActive turns synchronisation on (the broker echoed the capability) or
-// off (it stopped). Turning it on starts the next cycle with a full fetch;
+// off (it stopped). Turning it on starts the next cycle with a snapshot;
 // turning it off switches the loop to draining.
 func (l *leaseSync) setActive(active bool) {
 	l.mu.Lock()
 	changed := l.active != active
 	l.active = active
 	if active {
-		l.full = true
-		l.pendingAck = false
+		l.cursor = -1
 	}
 	l.mu.Unlock()
 	if changed {
@@ -177,13 +182,20 @@ func (l *leaseSync) isActive() bool {
 	return l.active
 }
 
-// run is the session's lease worker. While active it polls, reconciles and
-// acks; while inactive it drains — retrying the removal of every installed
-// lease with backoff until none is left, then waiting for activation. When
-// ctx ends it makes one best-effort removal pass (the session's xray is
-// about to be stopped anyway). The expiry sweep runs on its own ticker for
-// as long as the worker lives, so an unreachable broker (a poll blocked in
-// backoff) or a failed removal never delays local expiry.
+// dropCursor makes the next poll ask for a snapshot.
+func (l *leaseSync) dropCursor() {
+	l.mu.Lock()
+	l.cursor = -1
+	l.mu.Unlock()
+}
+
+// run is the session's lease worker. While active it polls and applies;
+// while inactive it drains — retrying the removal of every installed lease
+// with backoff until none is left, then waiting for activation. When ctx
+// ends it makes one best-effort removal pass (the session's xray is about to
+// be stopped anyway). The expiry sweep runs on its own ticker for as long as
+// the worker lives, so an unreachable broker (a poll blocked in backoff) or
+// a failed removal never delays local expiry.
 func (l *leaseSync) run(ctx context.Context) {
 	expiry := time.NewTicker(leaseExpiryInterval)
 	defer expiry.Stop()
@@ -263,20 +275,17 @@ func (l *leaseSync) run(ctx context.Context) {
 	}
 }
 
-// step performs one poll → reconcile → ack cycle and reports whether it
-// completed without error. A pending ack is retried before polling again, so
-// a lost ack never leaves the broker waiting on a set the relay already
-// installed, and the relay's own online transition never depends on which
-// attempt finally succeeded.
+// step performs one poll → apply cycle and reports whether it completed
+// without error.
 func (l *leaseSync) step(ctx context.Context) bool {
 	id, token, generation, changed := l.session.get()
 	if id == "" || token == "" {
 		return false
 	}
-	// Every broker call of this cycle holds this session's token: a
-	// re-registration that mints a new one cancels them (a long poll would
-	// otherwise sit out its hold on a dead token), and the cycle reports
-	// success so the loop starts over at once with the new session.
+	// The poll holds this session's token: a re-registration that mints a
+	// new one cancels it (it would otherwise sit out its hold on a dead
+	// token), and the cycle reports success so the loop starts over at once
+	// with the new session.
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -298,68 +307,61 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 	l.mu.Lock()
 	if generation != l.generation {
 		// A new registration session: the broker reset its applied revision
-		// when it minted this token, so start over with a full fetch and ack.
-		// The installed users stay — the full set reconciles them.
+		// when it minted this token, so start over with a snapshot. The
+		// installed users stay — the snapshot reconciles them.
 		l.generation = generation
-		l.full = true
-		l.pendingAck = false
+		l.cursor = -1
 	}
-	full, applied, pending := l.full, l.applied, l.pendingAck
+	if l.cursor >= 0 && !l.now().Before(l.snapshotDue) {
+		l.cursor = -1
+	}
+	after := l.cursor
 	l.mu.Unlock()
 
-	if pending && !full {
-		if !l.ack(ctx, id, token, applied, changed) {
-			return false
-		}
-	}
-
-	after := int64(-1)
-	if !full {
-		after = applied
-	}
-	resp, err := l.broker.PollLeases(ctx, id, token, after)
+	resp, updated, err := l.broker.PollLeases(ctx, id, token, after)
 	if err != nil {
 		return l.handleBrokerError(ctx, "poll", err, changed)
 	}
+	if !updated {
+		if after < 0 {
+			// A snapshot request is always answered with a snapshot; "no
+			// change" is an answer this relay does not understand, and
+			// retrying it at once would spin.
+			l.logf("lease poll: the broker answered a snapshot request with no content; retrying")
+			return false
+		}
+		// The hold elapsed with nothing changed; the cursor stands.
+		return true
+	}
 	now := l.now()
-	if !l.reconcile(ctx, resp, now) {
-		// Retry with a full, immediate poll rather than holding for a change
-		// that may never come while a user is missing.
-		l.mu.Lock()
-		l.full = true
-		l.mu.Unlock()
+	var ok bool
+	switch {
+	case resp.Snapshot:
+		if after >= 0 && resp.Revision < after {
+			// A broker rolled back to an older state (restored backup);
+			// its snapshot is authoritative and counting starts from it.
+			l.logf("lease revision went backwards (%d → %d); following the broker", after, resp.Revision)
+		}
+		ok = l.reconcile(ctx, resp, now)
+	case after < 0:
+		// Only a snapshot can answer a poll without a cursor; anything else
+		// is a broker this relay does not understand.
+		l.logf("lease poll: the broker answered a snapshot request with changes; retrying")
+		return false
+	default:
+		ok = l.applyDelta(ctx, resp, now)
+	}
+	if !ok {
+		// Never advance past a partial apply: the next poll takes a
+		// snapshot, immediately, rather than waiting for a change that may
+		// never come while a user is missing or an extra one installed.
+		l.dropCursor()
 		return false
 	}
-	if resp.Revision < applied && !full {
-		// A broker rolled back to an older state (restored backup); treat the
-		// served set as authoritative and start counting from it.
-		l.logf("lease revision went backwards (%d → %d); following the broker", applied, resp.Revision)
-	}
 	l.mu.Lock()
-	revisionChanged := resp.Revision != l.applied
-	l.applied = resp.Revision
-	if full || revisionChanged || l.pendingAck {
-		l.pendingAck = true
-	}
-	l.full = false
-	pending = l.pendingAck
-	l.mu.Unlock()
-	if pending {
-		return l.ack(ctx, id, token, resp.Revision, changed)
-	}
-	return true
-}
-
-// ack confirms revision to the broker and, on success, clears the pending
-// ack and fires onApplied once per syncer. Every ack — first attempt or
-// retry — goes through here so the online transition cannot be skipped.
-func (l *leaseSync) ack(ctx context.Context, id, token string, revision int64, changed <-chan struct{}) bool {
-	if err := l.broker.AckLeases(ctx, id, token, revision); err != nil {
-		return l.handleBrokerError(ctx, "ack", err, changed)
-	}
-	l.mu.Lock()
-	if l.applied == revision {
-		l.pendingAck = false
+	l.cursor = resp.Revision
+	if resp.Snapshot {
+		l.snapshotDue = now.Add(jitteredSnapshotInterval())
 	}
 	announce := !l.announced && l.onApplied != nil
 	l.announced = true
@@ -370,21 +372,29 @@ func (l *leaseSync) ack(ctx context.Context, id, token string, revision int64, c
 	return true
 }
 
+// jitteredSnapshotInterval is leaseSnapshotInterval ± up to a quarter, so
+// relays that started together do not snapshot together.
+func jitteredSnapshotInterval() time.Duration {
+	quarter := int64(leaseSnapshotInterval / 4)
+	if quarter <= 0 {
+		return leaseSnapshotInterval
+	}
+	return leaseSnapshotInterval - time.Duration(quarter) + time.Duration(rand.Int64N(2*quarter+1))
+}
+
 // handleBrokerError logs a failed broker call. A 404 means this session's
-// token no longer names a live registration: the session re-registers (the
-// heartbeat after an expired lease, or an access-host change) and publishes
-// the new token through the session, so wait for that — at most one
-// heartbeat — and start over with a full poll (the broker reset the applied
-// revision when it minted the token). A token that was replaced while the
-// call was in flight ends the wait at once.
+// token no longer names a live, lease-capable registration: the session
+// re-registers (the heartbeat after an expired lease, or an access-host
+// change) and publishes the new token through the session, so wait for that
+// — at most one heartbeat — and start over with a snapshot (the broker reset
+// the applied revision when it minted the token). A token that was replaced
+// while the call was in flight ends the wait at once.
 func (l *leaseSync) handleBrokerError(ctx context.Context, what string, err error, changed <-chan struct{}) bool {
 	if ctx.Err() != nil {
 		return false
 	}
 	if relayruntime.IsRelayNotFound(err) {
-		l.mu.Lock()
-		l.full = true
-		l.mu.Unlock()
+		l.dropCursor()
 		select {
 		case <-changed:
 			return false // a newer session exists; step retries at once
@@ -402,9 +412,10 @@ func (l *leaseSync) handleBrokerError(ctx context.Context, what string, err erro
 	return false
 }
 
-// reconcile makes Xray accept exactly resp's leases. Expiry-only changes
-// update the local expiry without an Xray call; it returns true only when
-// every needed Xray call succeeded, so a partial result is never acked.
+// reconcile makes Xray accept exactly a snapshot's leases. Expiry-only
+// changes update the local expiry without an Xray call; it returns true only
+// when every needed Xray call succeeded, so a partial result never advances
+// the cursor.
 //
 // The mutex is held per operation, never across the batch: each lease is
 // re-evaluated against the installed set under the lock, acted on, and
@@ -430,6 +441,33 @@ func (l *leaseSync) reconcile(ctx context.Context, resp relay.LeaseSyncResponse,
 		if _, keep := desired[id]; keep {
 			continue
 		}
+		if !l.remove(ctx, id, "removed", nil) {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// applyDelta applies the changes after the cursor: install (or extend) the
+// listed leases, remove the removed ones, and leave every other installed
+// lease alone — its expiry is local. A listed lease already expired by the
+// broker's clock is removed rather than installed. Same per-operation
+// locking and all-or-nothing result as reconcile.
+func (l *leaseSync) applyDelta(ctx context.Context, resp relay.LeaseSyncResponse, now time.Time) bool {
+	ok := true
+	for _, entry := range resp.Leases {
+		remaining := entry.ExpiresAt.Sub(resp.ServerTime)
+		if remaining <= 0 {
+			if !l.remove(ctx, entry.ID, "expired", nil) {
+				ok = false
+			}
+			continue
+		}
+		if !l.install(ctx, entry, now.Add(remaining)) {
+			ok = false
+		}
+	}
+	for _, id := range resp.Removed {
 		if !l.remove(ctx, id, "removed", nil) {
 			ok = false
 		}
