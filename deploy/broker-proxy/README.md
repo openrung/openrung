@@ -105,7 +105,13 @@ after that.
   for 300 s (`Cache-Control: public, max-age=300`).
 - The apps verify the manifest's signature and never replace the manifest they hold with an
   older one. So this front adds no trust and cannot roll a manifest back: it can only delay a
-  new one, by at most 300 s.
+  new one.
+- The delay is not bounded by 300 s. For 300 s after a publish, this front may still answer
+  with the previous manifest. An app that already holds that one takes the answer as a
+  successful check and does not ask again until its next check, which can be hours later
+  (the mobile apps wait six hours between successful checks, and check at a cold start or a
+  return to the foreground once that interval has passed). A change that must reach the apps
+  sooner does not get there faster through this front.
 - A body that is not a manifest envelope, or is over 1 MiB (the apps' limit), is `502` and is not
   stored. A method other than `GET` is `405`. A missing manifest is `404`; any other source
   failure is `502`. The apps treat every failure as "try the next source".

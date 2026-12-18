@@ -13,7 +13,9 @@
 //   - GET /api/v1/app-manifest: the apps' signed update manifest. It is fetched from the
 //     release that carries it, never from the broker origin, and kept in this colo's Cache API
 //     for 300 s. The apps verify its signature and refuse an older copy than the one they hold,
-//     so this front can only delay a new manifest, by at most that long.
+//     so this front can only delay a new manifest. An app that checks while the colo still holds
+//     the previous one counts the check as done and waits for its next one, so the delay for
+//     that app is up to its check interval, not 300 s.
 //   - Everything else: byte-for-byte passthrough with fetch-layer caching disabled and NO
 //     timeout (the speed-test endpoint deliberately holds the connection open).
 
