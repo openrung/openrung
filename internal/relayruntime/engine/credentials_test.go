@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,8 @@ type recordingUsers struct {
 	adds     []string
 	removes  []string
 	failAdds bool
+	// failAddsPrefix makes AddUser fail for labels with this prefix only.
+	failAddsPrefix string
 	// failRemoves makes every RemoveUser fail (the user stays accepted).
 	failRemoves bool
 	// removeAttempts counts every RemoveUser call, failed ones included.
@@ -41,7 +44,7 @@ func (r *recordingUsers) AddUser(_ context.Context, credential relayruntime.Cred
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.failAdds {
+	if r.failAdds || (r.failAddsPrefix != "" && strings.HasPrefix(credential.Email, r.failAddsPrefix)) {
 		return errors.New("management API unavailable")
 	}
 	r.accepted[credential.Email] = credential

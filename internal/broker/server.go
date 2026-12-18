@@ -209,13 +209,11 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 	mux.HandleFunc("POST /api/v1/relays/", heartbeatRelay)
 	// Relay lease synchronisation authenticates with the registration's lease
 	// token, not the registration bearer, so it needs no token configuration;
-	// it exists whenever the store can hold leases. The ack pattern is more
-	// specific than the heartbeat prefix pattern above, so ServeMux routes it
-	// here rather than to the heartbeat handler.
+	// it exists whenever the store can hold leases. The poll's cursor is its
+	// acknowledgement, so there is no separate ack route.
 	access := newAccessService(store, cfg)
 	if access != nil {
 		mux.HandleFunc("GET /api/v1/relays/{id}/leases", rateLimited(relayRegistrationLimiter, clientIP, 10, access.leasePollHandler()))
-		mux.HandleFunc("POST /api/v1/relays/{id}/leases/ack", rateLimited(relayRegistrationLimiter, clientIP, 10, access.leaseAckHandler()))
 	}
 	mux.HandleFunc("GET /api/v1/relays", rateLimited(relayListLimiter, clientIP, 10, listRelaysHandler(store, cfg.TelemetrySink, clientIP, clientSeen, relaySigner, cfg.RelayProber != nil, cfg.RelayListDefaultLimit, cfg.RelayListMaxLimit)))
 	if wssIssuer != nil {

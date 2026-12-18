@@ -505,16 +505,15 @@ func brokerJSONResponse(req *http.Request, status int, body string) *http.Respon
 }
 
 // Lease synchronisation authenticates with the registration's lease token,
-// never the registration token: the poll is a GET that omits `after` on a
-// full fetch and sends it otherwise, the ack posts the revision, and the
+// never the registration token: the poll is a GET that omits `after` for a
+// snapshot and sends the cursor otherwise, a 204 is "no update", and the
 // broker's 404 keeps the shape IsRelayNotFound recognizes.
 func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 	t.Parallel()
 	serverTime := time.Date(2026, time.October, 16, 12, 0, 0, 0, time.UTC)
 	var (
-		mu    sync.Mutex
-		seen  []string
-		acked []int64
+		mu   sync.Mutex
+		seen []string
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -528,16 +527,14 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 			if r.Header.Get("Content-Type") != "" || r.ContentLength != 0 {
 				t.Errorf("poll sent a body: %q %d", r.Header.Get("Content-Type"), r.ContentLength)
 			}
-			writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{ServerTime: serverTime, Revision: 7, Leases: []relay.LeaseEntry{{ID: "abc", Credential: "uuid", ExpiresAt: serverTime.Add(time.Hour)}}})
-		case r.Method == http.MethodPost && r.URL.Path == relayHeartbeatPathBase+"relay_canonical/leases/ack":
-			var ack relay.LeaseAckRequest
-			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
-				t.Errorf("decode ack: %v", err)
+			switch r.URL.Query().Get("after") {
+			case "":
+				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{ServerTime: serverTime, Revision: 7, Snapshot: true, Leases: []relay.LeaseEntry{{ID: "abc", Credential: "uuid", ExpiresAt: serverTime.Add(time.Hour)}}})
+			case "7":
+				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{ServerTime: serverTime, Revision: 8, Leases: []relay.LeaseEntry{}, Removed: []string{"abc"}})
+			default:
+				w.WriteHeader(http.StatusNoContent)
 			}
-			mu.Lock()
-			acked = append(acked, ack.Revision)
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == relayHeartbeatPathBase+"relay_gone/leases":
 			writeBrokerJSON(w, http.StatusNotFound, relay.ErrorResponse{Error: "relay not found"})
 		default:
@@ -548,17 +545,19 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := &BrokerClient{BaseURL: server.URL, Token: "relay-token", HTTPClient: server.Client()}
-	full, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", -1)
-	if err != nil || full.Revision != 7 || len(full.Leases) != 1 || full.Leases[0].ID != "abc" || !full.ServerTime.Equal(serverTime) {
-		t.Fatalf("full poll = %+v, %v", full, err)
+	snapshot, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", -1)
+	if err != nil || !changed || !snapshot.Snapshot || snapshot.Revision != 7 || len(snapshot.Leases) != 1 || snapshot.Leases[0].ID != "abc" || !snapshot.ServerTime.Equal(serverTime) {
+		t.Fatalf("snapshot poll = %+v, %v, %v", snapshot, changed, err)
 	}
-	if _, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 7); err != nil {
-		t.Fatalf("held poll: %v", err)
+	delta, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 7)
+	if err != nil || !changed || delta.Snapshot || delta.Revision != 8 || len(delta.Leases) != 0 || !reflect.DeepEqual(delta.Removed, []string{"abc"}) {
+		t.Fatalf("delta poll = %+v, %v, %v", delta, changed, err)
 	}
-	if err := client.AckLeases(context.Background(), "relay_canonical", "lease_canonical", 7); err != nil {
-		t.Fatalf("ack: %v", err)
+	idle, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 8)
+	if err != nil || changed || idle.Revision != 0 || idle.Leases != nil {
+		t.Fatalf("idle poll = %+v, %v, %v", idle, changed, err)
 	}
-	_, err = client.PollLeases(context.Background(), "relay_gone", "lease_canonical", 3)
+	_, _, err = client.PollLeases(context.Background(), "relay_gone", "lease_canonical", 3)
 	if !IsRelayNotFound(err) {
 		t.Fatalf("pruned relay poll error = %v, want IsRelayNotFound", err)
 	}
@@ -572,13 +571,10 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 	want := []string{
 		"GET /api/v1/relays/relay_canonical/leases",
 		"GET /api/v1/relays/relay_canonical/leases?after=7",
-		"POST /api/v1/relays/relay_canonical/leases/ack",
+		"GET /api/v1/relays/relay_canonical/leases?after=8",
 		"GET /api/v1/relays/relay_gone/leases?after=3",
 	}
 	if !reflect.DeepEqual(seen, want) {
 		t.Fatalf("requests = %q, want %q", seen, want)
-	}
-	if !reflect.DeepEqual(acked, []int64{7}) {
-		t.Fatalf("acked = %v", acked)
 	}
 }

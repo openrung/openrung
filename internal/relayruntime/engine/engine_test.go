@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,25 +66,31 @@ type fakeBroker struct {
 	failRegisters  bool
 
 	// Lease synchronisation. leaseCapable makes registration echo the
-	// access_leases capability (a broker that understands leases); the set
-	// and revision are what GET …/leases serves, leaseWake is closed and
-	// replaced on every change so a held poll wakes, and acks records every
-	// acknowledged revision. failLeasePolls answers every poll 503;
-	// leaseNotFoundOnce answers the next poll 404 then clears. Every lease
-	// request's bearer is appended to leaseBearers.
+	// lease_sync capability (a broker that speaks this protocol). setLeases
+	// replaces the desired set and advances the revision; leaseHistory keeps
+	// the set at every revision so a poll with a cursor gets the delta from
+	// the set at that revision, as the broker computes it from its stamped
+	// rows. leaseWake is closed and replaced on every change so a held poll
+	// wakes. A poll's cursor is its acknowledgement: leaseApplied records the
+	// broker-side applied revision as the broker would (only rising, reset to
+	// 0 by a registration). failLeasePolls answers every poll 503;
+	// leaseNotFoundOnce answers the next poll 404 then clears. Every poll's
+	// bearer is appended to leaseBearers.
 	leaseCapable      bool
 	leaseRevision     int64
 	leaseSet          []relay.LeaseEntry
+	leaseHistory      map[int64][]relay.LeaseEntry
 	leaseWake         chan struct{}
-	leaseAcks         []int64
+	leaseApplied      int64
 	leasePolls        int
 	leaseBearers      []string
 	failLeasePolls    bool
-	failLeaseAcks     bool
 	leaseNotFoundOnce bool
-	// leaseAfters records each poll's `after` (-1 when omitted).
-	leaseAfters []int64
-	// rejectStaleLeaseTokens answers lease calls that present any token but
+	// leaseAfters records each poll's `after` (-1 when omitted), and
+	// leaseAnswers what each poll got: "snapshot", "delta" or "none" (204).
+	leaseAfters  []int64
+	leaseAnswers []string
+	// rejectStaleLeaseTokens answers lease polls that present any token but
 	// the latest registration's with 404, as the broker does; leaseHold
 	// overrides fakeLeaseHold for polls with a current `after`.
 	rejectStaleLeaseTokens bool
@@ -105,6 +112,10 @@ func (f *fakeBroker) setLeases(entries ...relay.LeaseEntry) int64 {
 	defer f.mu.Unlock()
 	f.leaseSet = append([]relay.LeaseEntry(nil), entries...)
 	f.leaseRevision++
+	if f.leaseHistory == nil {
+		f.leaseHistory = map[int64][]relay.LeaseEntry{}
+	}
+	f.leaseHistory[f.leaseRevision] = f.leaseSet
 	if f.leaseWake != nil {
 		close(f.leaseWake)
 		f.leaseWake = nil
@@ -112,18 +123,83 @@ func (f *fakeBroker) setLeases(entries ...relay.LeaseEntry) int64 {
 	return f.leaseRevision
 }
 
-func (f *fakeBroker) ackedRevisions() []int64 {
+// driftLeases replaces the served set without a revision change: state the
+// relay can only learn from a snapshot.
+func (f *fakeBroker) driftLeases(entries ...relay.LeaseEntry) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]int64(nil), f.leaseAcks...)
+	f.leaseSet = append([]relay.LeaseEntry(nil), entries...)
+	if f.leaseHistory == nil {
+		f.leaseHistory = map[int64][]relay.LeaseEntry{}
+	}
+	f.leaseHistory[f.leaseRevision] = f.leaseSet
 }
 
-func (f *fakeBroker) lastAcked() (int64, bool) {
-	acks := f.ackedRevisions()
-	if len(acks) == 0 {
+// leaseAnswerLocked builds the answer to a poll with cursor after: the delta
+// from the set at after to the current set, or a snapshot without a cursor
+// or with one ahead of the revision.
+func (f *fakeBroker) leaseAnswerLocked(after int64) relay.LeaseSyncResponse {
+	resp := relay.LeaseSyncResponse{ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: []relay.LeaseEntry{}}
+	if after < 0 || after > f.leaseRevision {
+		resp.Snapshot = true
+		resp.Leases = append(resp.Leases, f.leaseSet...)
+		return resp
+	}
+	before := map[string]relay.LeaseEntry{}
+	for _, entry := range f.leaseHistory[after] {
+		before[entry.ID] = entry
+	}
+	current := map[string]struct{}{}
+	for _, entry := range f.leaseSet {
+		current[entry.ID] = struct{}{}
+		if old, ok := before[entry.ID]; !ok || old.Credential != entry.Credential || !old.ExpiresAt.Equal(entry.ExpiresAt) {
+			resp.Leases = append(resp.Leases, entry)
+		}
+	}
+	for id := range before {
+		if _, ok := current[id]; !ok {
+			resp.Removed = append(resp.Removed, id)
+		}
+	}
+	sort.Strings(resp.Removed)
+	return resp
+}
+
+// applied returns the broker-side applied revision.
+func (f *fakeBroker) applied() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.leaseApplied
+}
+
+// cursors returns every cursor polled with, in order (snapshot polls left
+// out).
+func (f *fakeBroker) cursors() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var cursors []int64
+	for _, after := range f.leaseAfters {
+		if after >= 0 {
+			cursors = append(cursors, after)
+		}
+	}
+	return cursors
+}
+
+// lastCursor is the latest cursor polled with: the revision the relay most
+// recently told the broker it applied.
+func (f *fakeBroker) lastCursor() (int64, bool) {
+	cursors := f.cursors()
+	if len(cursors) == 0 {
 		return 0, false
 	}
-	return acks[len(acks)-1], true
+	return cursors[len(cursors)-1], true
+}
+
+// acknowledged reports whether the relay's latest cursor is revision.
+func (f *fakeBroker) acknowledged(revision int64) bool {
+	cursor, ok := f.lastCursor()
+	return ok && cursor == revision
 }
 
 func (f *fakeBroker) leaseStats() (polls int, bearers []string) {
@@ -138,17 +214,23 @@ func (f *fakeBroker) pollAfters() []int64 {
 	return append([]int64(nil), f.leaseAfters...)
 }
 
+func (f *fakeBroker) answers() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.leaseAnswers...)
+}
+
 func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/relays/{id}/leases", func(w http.ResponseWriter, r *http.Request) {
 		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		after, hasAfter := int64(-1), false
+		after := int64(-1)
 		if raw := r.URL.Query().Get("after"); raw != "" {
 			parsed, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil {
+			if err != nil || parsed < 0 {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			after, hasAfter = parsed, true
+			after = parsed
 		}
 		f.mu.Lock()
 		f.leasePolls++
@@ -157,6 +239,9 @@ func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 		notFound := f.leaseNotFoundOnce || (f.rejectStaleLeaseTokens && bearer != f.currentLeaseToken())
 		f.leaseNotFoundOnce = false
 		failing := f.failLeasePolls
+		if !notFound && !failing && after > f.leaseApplied && after <= f.leaseRevision {
+			f.leaseApplied = after
+		}
 		if f.leaseWake == nil {
 			f.leaseWake = make(chan struct{})
 		}
@@ -177,7 +262,7 @@ func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 			_, _ = w.Write([]byte(`{"error":"relay not found"}`))
 			return
 		}
-		if hasAfter && revision <= after {
+		if after >= 0 && revision == after {
 			select {
 			case <-wake:
 			case <-time.After(hold):
@@ -186,33 +271,20 @@ func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 			}
 		}
 		f.mu.Lock()
-		resp := relay.LeaseSyncResponse{ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: append([]relay.LeaseEntry{}, f.leaseSet...)}
+		if after >= 0 && f.leaseRevision == after {
+			f.leaseAnswers = append(f.leaseAnswers, "none")
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		resp := f.leaseAnswerLocked(after)
+		if resp.Snapshot {
+			f.leaseAnswers = append(f.leaseAnswers, "snapshot")
+		} else {
+			f.leaseAnswers = append(f.leaseAnswers, "delta")
+		}
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(resp)
-	})
-	mux.HandleFunc("POST /api/v1/relays/{id}/leases/ack", func(w http.ResponseWriter, r *http.Request) {
-		var ack relay.LeaseAckRequest
-		_ = json.NewDecoder(r.Body).Decode(&ack)
-		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		f.mu.Lock()
-		f.leaseBearers = append(f.leaseBearers, bearer)
-		if f.rejectStaleLeaseTokens && bearer != f.currentLeaseToken() {
-			f.mu.Unlock()
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":"relay not found"}`))
-			return
-		}
-		failing := f.failLeaseAcks
-		if !failing {
-			f.leaseAcks = append(f.leaseAcks, ack.Revision)
-		}
-		f.mu.Unlock()
-		if failing {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"error":"broker unavailable"}`))
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
 	})
 }
 
@@ -233,7 +305,9 @@ func (f *fakeBroker) handler() http.Handler {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		f.lastRegister = req
 		f.servedClientID = req.ClientID
-		leaseCapable := req.AccessLeases && f.leaseCapable
+		leaseCapable := req.LeaseSync == relay.LeaseSyncVersion && f.leaseCapable
+		// A new lease token is a new session that has applied nothing.
+		f.leaseApplied = 0
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(relay.RegisterResponse{Descriptor: relay.Descriptor{

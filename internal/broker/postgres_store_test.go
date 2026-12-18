@@ -849,6 +849,46 @@ func TestPostgresStoreSchemaDropsRelaySessionsIndex(t *testing.T) {
 	}
 }
 
+// The schema retires the first lease sync protocol's lease_capable column:
+// a registration recorded under it (lease_capable set, no lease_sync) ends up
+// without the capability, so its relay cannot poll and is handed no leases
+// until it registers again declaring the current protocol.
+func TestPostgresStoreSchemaRetiresLeaseCapableColumn(t *testing.T) {
+	store := newTestPostgresStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	desc := registerLeaseRelay(t, store, 'R', "r.example.com", now)
+	if _, err := store.pool.Exec(ctx, `ALTER TABLE relay_descriptors ADD COLUMN lease_capable boolean NOT NULL DEFAULT false`); err != nil {
+		t.Fatalf("restore the retired column: %v", err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE relay_descriptors SET lease_capable = true, lease_sync = 0 WHERE id = $1`, desc.ID); err != nil {
+		t.Fatalf("model a registration recorded under the retired protocol: %v", err)
+	}
+	if err := store.migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var columns int
+	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'relay_descriptors' AND column_name = 'lease_capable'`).Scan(&columns); err != nil || columns != 0 {
+		t.Fatalf("lease_capable columns after migrate = %d, %v", columns, err)
+	}
+	if _, err := store.RelayLeaseRevision(ctx, desc.ID, desc.LeaseToken); !errors.Is(err, ErrRelayNotFound) {
+		t.Fatalf("a retired-protocol registration polled: %v", err)
+	}
+	listed, err := store.List(now, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range listed {
+		if d.ID == desc.ID && d.LeaseCapable {
+			t.Fatal("a retired-protocol registration is still lease-capable")
+		}
+	}
+	again := registerLeaseRelay(t, store, 'R', "r.example.com", now.Add(time.Second))
+	if _, err := store.RelayLeaseRevision(ctx, again.ID, again.LeaseToken); err != nil {
+		t.Fatalf("re-registration with lease_sync: %v", err)
+	}
+}
+
 func TestPostgresStoreDuplicateEndpointReplacesOldDescriptor(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
 	store := newTestPostgresStore(t)

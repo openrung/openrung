@@ -83,7 +83,6 @@ func newUserTestHarness(t *testing.T, store RelayStore, cfg Config) *userTestHar
 	mux.HandleFunc("POST /api/v1/users/challenge", h.users.challengeHandler())
 	mux.HandleFunc("POST /api/v1/users/auth", h.users.authHandler())
 	mux.HandleFunc("GET /api/v1/relays/{id}/leases", h.access.leasePollHandler())
-	mux.HandleFunc("POST /api/v1/relays/{id}/leases/ack", h.access.leaseAckHandler())
 	mux.HandleFunc("/admin/api/users/{id}", adminUserHandler(h.users.store, cfg.APIToken))
 	mux.HandleFunc("/admin/api/users/{id}/status", adminUserStatusHandler(h.access.setUserStatus, cfg.APIToken, func(*http.Request) string { return "test" }))
 	mux.HandleFunc("/admin/api/leases/{id}", h.access.adminLeaseHandler(cfg.APIToken))

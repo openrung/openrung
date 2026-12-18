@@ -56,7 +56,7 @@ func (h *accessHarness) addRelayTTL(name string, seed byte, country string, ttl 
 	h.t.Helper()
 	req := signedIdentityRequest(h.t, identitySeed(seed), func(r *relay.RegisterRequest) {
 		r.PublicHost = name + ".example.com"
-		r.AccessLeases = true
+		r.LeaseSync = relay.LeaseSyncVersion
 		if mutate != nil {
 			mutate(r)
 		}
@@ -85,9 +85,9 @@ func (h *accessHarness) autoAck(desc relay.Descriptor) {
 		defer wg.Done()
 		for {
 			sub := h.access.notifier.changedC(desc.ID)
-			set, err := h.store.RelayLeaseSet(context.Background(), desc.ID, desc.LeaseToken, h.now())
+			revision, err := h.store.RelayLeaseRevision(context.Background(), desc.ID, desc.LeaseToken)
 			if err == nil {
-				if err := h.store.AckLeaseRevision(context.Background(), desc.ID, desc.LeaseToken, set.Revision, h.now()); err == nil {
+				if _, _, err := h.store.RecordLeaseApplied(context.Background(), desc.ID, desc.LeaseToken, revision, h.now()); err == nil {
 					h.access.notifier.notifyApplied(desc.ID)
 				}
 			}
@@ -182,11 +182,11 @@ func TestAccessIssuesSignedLeasesOnEligibleRelays(t *testing.T) {
 	h.autoAck(b)
 	// Not lease-capable, tunnel-transport and identityless relays are never
 	// handed out on the access channel.
-	h.addRelay("incapable", 'c', "JP", func(r *relay.RegisterRequest) { r.AccessLeases = false })
+	h.addRelay("incapable", 'c', "JP", func(r *relay.RegisterRequest) { r.LeaseSync = 0 })
 	h.addRelay("tunnel", 'd', "JP", func(r *relay.RegisterRequest) { r.Transport = relay.TransportTunnel; r.ExitHost = "198.51.100.7" })
 	legacy := validRegisterRequest()
 	legacy.PublicHost = "legacy.example.com"
-	legacy.AccessLeases = true
+	legacy.LeaseSync = relay.LeaseSyncVersion
 	if _, err := h.store.Register(legacy, h.now(), 24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -379,12 +379,12 @@ func (s *accessStats) snapshot() accessCounts {
 // ackOnce plays a relay that applies the current desired set exactly once,
 // now: the manual counterpart of autoAck for tests that time the ack.
 func (h *accessHarness) ackOnce(desc relay.Descriptor) {
-	set, err := h.store.RelayLeaseSet(context.Background(), desc.ID, desc.LeaseToken, h.now())
+	revision, err := h.store.RelayLeaseRevision(context.Background(), desc.ID, desc.LeaseToken)
 	if err != nil {
 		h.t.Error(err)
 		return
 	}
-	if err := h.store.AckLeaseRevision(context.Background(), desc.ID, desc.LeaseToken, set.Revision, h.now()); err != nil {
+	if _, _, err := h.store.RecordLeaseApplied(context.Background(), desc.ID, desc.LeaseToken, revision, h.now()); err != nil {
 		h.t.Error(err)
 		return
 	}

@@ -107,15 +107,19 @@ type RegisterRequest struct {
 	IdentityPublicKey string `json:"identity_public_key,omitempty"`
 	IdentityProof     string `json:"identity_proof,omitempty"`
 	IdentityExpiresAt string `json:"identity_expires_at,omitempty"`
-	// AccessLeases declares that this relay installs broker-issued per-client
-	// credentials (access leases) through its lease sync endpoints. It is a
-	// registration-time capability only: heartbeats do not carry it, the
-	// identity statement does not bind it, and the broker echoes the value
-	// it recorded in the registration response (access_leases) so the relay
-	// starts its syncer only against a broker that understands leases. Only
-	// identity-bearing registrations can be lease-capable, because the sync
-	// endpoints authenticate with the registration's lease token.
-	AccessLeases bool `json:"access_leases,omitempty"`
+	// LeaseSync declares that this relay installs broker-issued per-client
+	// credentials (access leases) and names the lease sync protocol it
+	// speaks: LeaseSyncVersion, or 0 for none. It is a registration-time
+	// capability only: heartbeats do not carry it, the identity statement
+	// does not bind it, and the broker echoes the version it accepted in the
+	// registration response (lease_sync) so the relay starts its syncer only
+	// against a broker that speaks the same protocol. A broker accepts only
+	// its own version, so a relay declaring another one (or the retired
+	// access_leases flag, which brokers now ignore) registers without the
+	// capability. Only identity-bearing registrations can be lease-capable,
+	// because the sync endpoint authenticates with the registration's lease
+	// token.
+	LeaseSync int `json:"lease_sync,omitempty"`
 	// AccessHost is an optional IPv4 or IPv6 literal, distinct from
 	// PublicHost, that the relay serves on the same listener and that the
 	// broker may hand out in place of PublicHost in its access answer
@@ -207,10 +211,11 @@ type Descriptor struct {
 	// keep a newer session's endpoint alive. The token is returned only by the
 	// registration endpoint and is never included in public relay lists.
 	LeaseToken string `json:"-"`
-	// LeaseCapable records that the registration declared AccessLeases and
-	// the broker accepted it (identity-bearing registration). It is private
-	// registration state: echoed to the registering relay, used by the
-	// broker to pick relays that can install per-client credentials, never
+	// LeaseCapable records that the registration declared LeaseSyncVersion
+	// and the broker accepted it (identity-bearing registration). It is
+	// private registration state: echoed to the registering relay as
+	// lease_sync, used by the broker to pick relays that can install
+	// per-client credentials and to authorize the lease sync endpoint, never
 	// serialized into the public directory.
 	LeaseCapable bool `json:"-"`
 	// DashboardURL is the relay operator's private usage page on the broker
@@ -290,11 +295,15 @@ func (r RegisterResponse) MarshalJSON() ([]byte, error) {
 		value := r.Descriptor.AccessReachable
 		accessReachable = &value
 	}
+	leaseSync := 0
+	if r.Descriptor.LeaseCapable {
+		leaseSync = LeaseSyncVersion
+	}
 	return json.Marshal(struct {
 		descriptorAlias
 		VolunteerVersion string `json:"volunteer_version"`
 		LeaseToken       string `json:"lease_token,omitempty"`
-		AccessLeases     bool   `json:"access_leases,omitempty"`
+		LeaseSync        int    `json:"lease_sync,omitempty"`
 		DashboardURL     string `json:"dashboard_url,omitempty"`
 		Reachable        *bool  `json:"reachable,omitempty"`
 		AccessReachable  *bool  `json:"access_reachable,omitempty"`
@@ -302,7 +311,7 @@ func (r RegisterResponse) MarshalJSON() ([]byte, error) {
 		descriptorAlias:  descriptorAlias(r.Descriptor),
 		VolunteerVersion: r.Descriptor.RelayVersion,
 		LeaseToken:       r.Descriptor.LeaseToken,
-		AccessLeases:     r.Descriptor.LeaseCapable,
+		LeaseSync:        leaseSync,
 		DashboardURL:     r.Descriptor.DashboardURL,
 		Reachable:        reachable,
 		AccessReachable:  accessReachable,
@@ -316,14 +325,16 @@ func (r *RegisterResponse) UnmarshalJSON(data []byte) error {
 	}
 	var private struct {
 		LeaseToken   string `json:"lease_token"`
-		AccessLeases bool   `json:"access_leases"`
+		LeaseSync    int    `json:"lease_sync"`
 		DashboardURL string `json:"dashboard_url"`
 	}
 	if err := json.Unmarshal(data, &private); err != nil {
 		return err
 	}
 	desc.LeaseToken = private.LeaseToken
-	desc.LeaseCapable = private.AccessLeases
+	// Only the protocol this code speaks counts: a broker echoing another
+	// version leaves the relay without the capability.
+	desc.LeaseCapable = private.LeaseSync == LeaseSyncVersion
 	desc.DashboardURL = private.DashboardURL
 	r.Descriptor = desc
 	return nil
@@ -453,19 +464,37 @@ type HeartbeatResponse struct {
 	ClientID string `json:"client_id,omitempty"`
 }
 
-// LeaseSyncResponse is the full set of access leases a relay must currently
-// accept, as served by GET /api/v1/relays/{id}/leases. Revision is the
-// relay's per-relay change counter: every change to the set (issue, renewal,
-// revocation) advances it, and the set and the revision are read in one
-// snapshot, so acknowledging Revision tells the broker that every lease
-// changed at or before it has been applied. A relay keys its local expiry
-// off ServerTime (local expiry = now + (expires_at − server_time)) so a clock
-// offset between relay and broker never shortens or extends a lease.
-// Leases carry no user identity: relays only ever see the lease label.
+// LeaseSyncVersion is the lease sync protocol this code speaks, declared
+// and echoed as lease_sync at registration. Version 2 is a single long poll,
+// GET /api/v1/relays/{id}/leases[?after=N], whose cursor N doubles as the
+// acknowledgement of the revision the relay applied and whose answers are
+// changes since that cursor (LeaseSyncResponse). Version 1, the
+// access_leases flag (the whole set on every answer plus a separate
+// acknowledgement), is retired.
+const LeaseSyncVersion = 2
+
+// LeaseSyncResponse is one answer of GET /api/v1/relays/{id}/leases.
+// Revision is the relay's per-relay change counter: every change to its set
+// (issue, renewal, revocation, eviction) advances it and stamps the leases it
+// touched, and the answer is read in one snapshot with it, so a relay that
+// applied an answer has applied every change up to Revision and polls next
+// with after=Revision.
+//
+// With Snapshot set, Leases is the relay's whole live set: install them and
+// remove every lease not listed. Otherwise the answer holds only the changes
+// after the poll's cursor: install Leases (new or extended) and remove
+// Removed (revoked, evicted or expired since the cursor), leaving every other
+// installed lease as it is. A relay keys its local expiry off ServerTime
+// (local expiry = now + (expires_at − server_time)) so a clock offset between
+// relay and broker never shortens or extends a lease. Leases carry no user
+// identity: relays only ever see the lease label.
 type LeaseSyncResponse struct {
 	ServerTime time.Time    `json:"server_time"`
 	Revision   int64        `json:"revision"`
+	Snapshot   bool         `json:"snapshot,omitempty"`
 	Leases     []LeaseEntry `json:"leases"`
+	// Removed lists lease IDs; always absent from a snapshot.
+	Removed []string `json:"removed,omitempty"`
 }
 
 // LeaseEntry is one per-client VLESS credential a relay installs. The Xray
@@ -481,12 +510,6 @@ type LeaseEntry struct {
 // from the rotating shared credentials' "cred-" labels, so lease reconciliation
 // and credential retirement never touch each other's users.
 const LeaseEmailPrefix = "lease-"
-
-// LeaseAckRequest is the body of POST /api/v1/relays/{id}/leases/ack: the
-// highest revision whose set the relay has fully applied to its Xray.
-type LeaseAckRequest struct {
-	Revision int64 `json:"revision"`
-}
 
 // WSSSessionTicketRequest asks for one short-lived, single-use ticket bound to
 // an exact relay and one of that relay's currently advertised CDN fronts. It

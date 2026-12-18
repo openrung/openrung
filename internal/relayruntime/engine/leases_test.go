@@ -4,9 +4,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,10 +62,11 @@ func leaseEntry(id, credential string, expiresIn time.Duration) relay.LeaseEntry
 	return relay.LeaseEntry{ID: id, Credential: credential, ExpiresAt: time.Now().UTC().Add(expiresIn)}
 }
 
-// A lease-capable session declares the capability, installs the broker's
-// set under lease-<id> labels, acknowledges each revision only after xray
-// accepted it, and is online only once the first (empty) set is acked.
-func TestDirectSessionInstallsAndAcksLeases(t *testing.T) {
+// A lease-capable session declares lease_sync, starts with a snapshot,
+// installs the broker's leases under lease-<id> labels, acknowledges each
+// applied revision with its next poll's cursor, and is online once the first
+// (empty) set is applied.
+func TestDirectSessionInstallsLeasesAndAcknowledgesWithItsCursor(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
 	broker := &fakeBroker{leaseCapable: true}
@@ -69,23 +75,30 @@ func TestDirectSessionInstallsAndAcksLeases(t *testing.T) {
 
 	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 	_, _, registered := broker.stats()
-	if !registered.AccessLeases {
-		t.Fatal("a rotating session did not declare access_leases at registration")
+	if registered.LeaseSync != relay.LeaseSyncVersion {
+		t.Fatalf("a rotating session declared lease_sync %d, want %d", registered.LeaseSync, relay.LeaseSyncVersion)
 	}
-	if acked, ok := broker.lastAcked(); !ok || acked != 0 {
-		t.Fatalf("online before the first ack: acks %v", broker.ackedRevisions())
+	if afters := broker.pollAfters(); len(afters) == 0 || afters[0] != -1 {
+		t.Fatalf("the first poll of a session must ask for a snapshot: afters %v", afters)
 	}
+	eventually(t, 3*time.Second, "the empty set acknowledged", func() bool { return broker.acknowledged(0) })
 	if len(users.leaseEmails()) != 0 {
 		t.Fatalf("leases installed from an empty set: %v", users.leaseEmails())
 	}
 
 	revision := broker.setLeases(leaseEntry("aaaa", "11111111-2222-4333-8444-555555555551", time.Hour))
-	eventually(t, 3*time.Second, "lease installed and acked", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
+	eventually(t, 3*time.Second, "lease installed and acknowledged", func() bool {
+		return broker.acknowledged(revision) && broker.applied() == revision
 	})
 	if !users.has("11111111-2222-4333-8444-555555555551") || len(users.leaseEmails()) != 1 || users.leaseEmails()[0] != "lease-aaaa" {
 		t.Fatalf("accepted after install: %v / %v", users.acceptedIDs(), users.leaseEmails())
+	}
+	// After the first snapshot the session follows deltas: never another
+	// snapshot while every apply succeeds.
+	for i, answer := range broker.answers() {
+		if answer == "snapshot" && i > 0 {
+			t.Fatalf("answers %v: a snapshot after the first with nothing failing", broker.answers())
+		}
 	}
 	// The shared rotating credentials are untouched by lease traffic.
 	if _, removes := users.count("cred-"); removes != 0 {
@@ -93,9 +106,10 @@ func TestDirectSessionInstallsAndAcksLeases(t *testing.T) {
 	}
 }
 
-// Revocation (a lease absent from the next set) removes exactly that user;
-// an expiry-only change updates the local window with no xray call.
-func TestDirectSessionReconcilesRevocationsAndExpiryOnlyChanges(t *testing.T) {
+// Deltas touch only what changed: a revocation removes exactly that user,
+// an expiry-only change updates the local window with no xray call, and a
+// lease the delta does not mention stays installed.
+func TestDirectSessionAppliesDeltas(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
 	broker := &fakeBroker{leaseCapable: true}
@@ -106,32 +120,23 @@ func TestDirectSessionReconcilesRevocationsAndExpiryOnlyChanges(t *testing.T) {
 	a := leaseEntry("aaaa", "11111111-2222-4333-8444-555555555551", time.Hour)
 	b := leaseEntry("bbbb", "11111111-2222-4333-8444-555555555552", time.Hour)
 	revision := broker.setLeases(a, b)
-	eventually(t, 3*time.Second, "both installed", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
-	})
+	eventually(t, 3*time.Second, "both installed", func() bool { return broker.acknowledged(revision) })
 	if adds, _ := users.count("lease-"); adds != 2 {
 		t.Fatalf("lease adds = %d, want 2", adds)
 	}
 
-	// Expiry-only change: same credentials, later expiry.
+	// Expiry-only change of a: the delta carries a alone, b stays.
 	a2 := a
 	a2.ExpiresAt = a.ExpiresAt.Add(time.Hour)
 	revision = broker.setLeases(a2, b)
-	eventually(t, 3*time.Second, "extension acked", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
-	})
-	if adds, removes := users.count("lease-"); adds != 2 || removes != 0 {
-		t.Fatalf("an expiry-only change touched xray: adds %d removes %d", adds, removes)
+	eventually(t, 3*time.Second, "extension acknowledged", func() bool { return broker.acknowledged(revision) })
+	if adds, removes := users.count("lease-"); adds != 2 || removes != 0 || !users.has(b.Credential) {
+		t.Fatalf("an expiry-only change touched xray: adds %d removes %d, b installed %v", adds, removes, users.has(b.Credential))
 	}
 
 	// Revocation of b.
 	revision = broker.setLeases(a2)
-	eventually(t, 3*time.Second, "revocation acked", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
-	})
+	eventually(t, 3*time.Second, "revocation acknowledged", func() bool { return broker.acknowledged(revision) })
 	emails := users.leaseEmails()
 	if len(emails) != 1 || emails[0] != "lease-aaaa" || users.has(b.Credential) {
 		t.Fatalf("after revocation xray accepts %v", users.acceptedIDs())
@@ -139,11 +144,16 @@ func TestDirectSessionReconcilesRevocationsAndExpiryOnlyChanges(t *testing.T) {
 	if adds, removes := users.count("lease-"); adds != 2 || removes != 1 {
 		t.Fatalf("revocation adds %d removes %d, want 2 / 1", adds, removes)
 	}
-	// Acks are monotonic and each revision was acked at most once.
-	acks := broker.ackedRevisions()
-	for i := 1; i < len(acks); i++ {
-		if acks[i] <= acks[i-1] {
-			t.Fatalf("acks not strictly increasing: %v", acks)
+	// Cursors never go backwards.
+	cursors := broker.cursors()
+	for i := 1; i < len(cursors); i++ {
+		if cursors[i] < cursors[i-1] {
+			t.Fatalf("cursors went backwards: %v", cursors)
+		}
+	}
+	for _, answer := range broker.answers()[1:] {
+		if answer == "snapshot" {
+			t.Fatalf("answers %v: a snapshot after the first with nothing failing", broker.answers())
 		}
 	}
 }
@@ -165,10 +175,7 @@ func TestDirectSessionExpiresLeasesLocallyDuringOutage(t *testing.T) {
 	short := leaseEntry("cccc", "11111111-2222-4333-8444-555555555553", 400*time.Millisecond)
 	long := leaseEntry("dddd", "11111111-2222-4333-8444-555555555554", time.Hour)
 	revision := broker.setLeases(short, long)
-	eventually(t, 3*time.Second, "installed", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
-	})
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
 	broker.mu.Lock()
 	broker.failLeasePolls = true
 	broker.failHeartbeats = true
@@ -177,14 +184,14 @@ func TestDirectSessionExpiresLeasesLocallyDuringOutage(t *testing.T) {
 	if !users.has(long.Credential) {
 		t.Fatal("the long lease was removed with it")
 	}
-	if acked, _ := broker.lastAcked(); acked != revision {
-		t.Fatalf("local expiry produced an ack: %v", broker.ackedRevisions())
+	if cursor, _ := broker.lastCursor(); cursor != revision {
+		t.Fatalf("local expiry moved the cursor: %v", broker.cursors())
 	}
 }
 
 // A 404 on the lease channel means the registration is gone: the syncer
 // waits for the heartbeat to re-register and continues with the new lease
-// token, re-fetching the full set and re-acking it.
+// token, starting with a snapshot and acknowledging it.
 func TestDirectSessionLeaseSyncFollowsReRegistration(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
@@ -193,24 +200,22 @@ func TestDirectSessionLeaseSyncFollowsReRegistration(t *testing.T) {
 	eng, _ := startRotatingSession(t, broker, users)
 	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 	revision := broker.setLeases(leaseEntry("eeee", "11111111-2222-4333-8444-555555555555", time.Hour))
-	eventually(t, 3*time.Second, "installed", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
-	})
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
+	pollsBefore := len(broker.pollAfters())
 
 	broker.mu.Lock()
 	broker.notFoundOnce = true
 	broker.leaseNotFoundOnce = true
 	broker.mu.Unlock()
 	eventually(t, 5*time.Second, "re-registration", func() bool { return eng.Status().RelayID == "relay_2" })
-	eventually(t, 5*time.Second, "lease sync on the new token", func() bool {
+	eventually(t, 5*time.Second, "snapshot and acknowledgement on the new token", func() bool {
 		_, bearers := broker.leaseStats()
-		return len(bearers) > 0 && bearers[len(bearers)-1] == "lease_relay_2"
-	})
-	// The full set is re-fetched (no `after`) and re-acked on the new session.
-	eventually(t, 5*time.Second, "re-ack after re-registration", func() bool {
-		acks := broker.ackedRevisions()
-		return len(acks) >= 2 && acks[len(acks)-1] == revision
+		afters := broker.pollAfters()
+		snapshot := false
+		for _, after := range afters[pollsBefore:] {
+			snapshot = snapshot || after < 0
+		}
+		return snapshot && broker.applied() == revision && bearers[len(bearers)-1] == "lease_relay_2"
 	})
 	if !users.has("11111111-2222-4333-8444-555555555555") {
 		t.Fatalf("lease dropped across re-registration: %v", users.acceptedIDs())
@@ -228,7 +233,7 @@ func TestDirectSessionSkipsLeasesWithoutCapability(t *testing.T) {
 		eng, _ := startRotatingSession(t, broker, users)
 		eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 		_, _, registered := broker.stats()
-		if !registered.AccessLeases {
+		if registered.LeaseSync != relay.LeaseSyncVersion {
 			t.Fatal("the session did not offer the capability")
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -253,7 +258,7 @@ func TestDirectSessionSkipsLeasesWithoutCapability(t *testing.T) {
 		t.Cleanup(func() { cancel(); <-done })
 		eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 		_, _, registered := broker.stats()
-		if registered.AccessLeases {
+		if registered.LeaseSync != 0 {
 			t.Fatal("a session with leases disabled declared the capability")
 		}
 		if polls, _ := broker.leaseStats(); polls != 0 {
@@ -275,7 +280,7 @@ func TestDirectSessionSkipsLeasesWithoutCapability(t *testing.T) {
 		t.Cleanup(func() { cancel(); <-done })
 		eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 		_, _, registered := broker.stats()
-		if registered.AccessLeases {
+		if registered.LeaseSync != 0 {
 			t.Fatal("a static session declared the capability it cannot honour")
 		}
 	})
@@ -291,82 +296,86 @@ func TestDirectSessionRemovesLeasesOnStop(t *testing.T) {
 	eng, cancel := startRotatingSession(t, broker, users)
 	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 	revision := broker.setLeases(leaseEntry("ffff", "11111111-2222-4333-8444-555555555556", time.Hour))
-	eventually(t, 3*time.Second, "installed", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision
-	})
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
 	cancel()
 	eventually(t, 3*time.Second, "lease removed at stop", func() bool { return len(users.leaseEmails()) == 0 })
 }
 
-// A partial xray failure is never acked: the syncer retries with a full poll
-// until every user is installed, then acks once.
-func TestDirectSessionDoesNotAckPartialInstalls(t *testing.T) {
+// A partial xray failure never advances the cursor: the syncer drops it,
+// retries with snapshots until every user is installed, and only then
+// acknowledges the revision.
+func TestDirectSessionNeverAcknowledgesPartialInstalls(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
 	broker := &fakeBroker{leaseCapable: true}
 	users := newRecordingUsers()
 	eng, _ := startRotatingSession(t, broker, users)
 	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
+	eventually(t, 3*time.Second, "the empty set acknowledged", func() bool { return broker.acknowledged(0) })
+	pollsBefore := len(broker.pollAfters())
 
 	users.mu.Lock()
-	users.failAdds = true
+	users.failAddsPrefix = relay.LeaseEmailPrefix
 	users.mu.Unlock()
 	revision := broker.setLeases(leaseEntry("gggg", "11111111-2222-4333-8444-555555555557", time.Hour))
-	time.Sleep(300 * time.Millisecond)
-	if acked, _ := broker.lastAcked(); acked == revision {
-		t.Fatal("a revision was acked while xray refused the install")
+	eventually(t, 3*time.Second, "a snapshot retry after the failed delta", func() bool {
+		afters := broker.pollAfters()
+		for _, after := range afters[pollsBefore:] {
+			if after < 0 {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(200 * time.Millisecond)
+	for _, cursor := range broker.cursors() {
+		if cursor == revision {
+			t.Fatal("a revision was acknowledged while xray refused the install")
+		}
+	}
+	if broker.applied() == revision {
+		t.Fatal("the broker recorded a revision the relay never applied")
 	}
 	users.mu.Lock()
-	users.failAdds = false
+	users.failAddsPrefix = ""
 	users.mu.Unlock()
-	eventually(t, 3*time.Second, "install retried and acked", func() bool {
-		acked, ok := broker.lastAcked()
-		return ok && acked == revision && users.has("11111111-2222-4333-8444-555555555557")
+	eventually(t, 3*time.Second, "install retried and acknowledged", func() bool {
+		return broker.acknowledged(revision) && users.has("11111111-2222-4333-8444-555555555557")
 	})
 }
 
-// A failed first ack is retried until it succeeds, and the relay goes online
-// on the retry that lands — never earlier, never not at all.
-func TestDirectSessionRetriesFailedFirstAckBeforeGoingOnline(t *testing.T) {
+// The session goes online only once its first set is applied: while xray
+// refuses the first snapshot's lease it stays offline and keeps retrying,
+// and it goes online on the apply that succeeds.
+func TestDirectSessionGoesOnlineOnlyAfterTheFirstApply(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
-	broker := &fakeBroker{leaseCapable: true, failLeaseAcks: true}
+	broker := &fakeBroker{leaseCapable: true}
+	revision := broker.setLeases(leaseEntry("hhhh", "11111111-2222-4333-8444-555555555558", time.Hour))
 	users := newRecordingUsers()
+	users.failAddsPrefix = relay.LeaseEmailPrefix
 	eng, _ := startRotatingSession(t, broker, users)
 
-	eventually(t, 5*time.Second, "first poll", func() bool { polls, _ := broker.leaseStats(); return polls >= 1 })
-	time.Sleep(300 * time.Millisecond)
+	eventually(t, 5*time.Second, "two snapshot attempts", func() bool { polls, _ := broker.leaseStats(); return polls >= 2 })
 	if eng.Status().Phase == PhaseOnline {
-		t.Fatal("online while every ack fails")
+		t.Fatal("online while the first set could not be applied")
 	}
-	broker.mu.Lock()
-	broker.failLeaseAcks = false
-	broker.mu.Unlock()
-	eventually(t, 5*time.Second, "online after the retried ack", func() bool { return eng.Status().Phase == PhaseOnline })
-	if acked, ok := broker.lastAcked(); !ok || acked != 0 {
-		t.Fatalf("acks = %v", broker.ackedRevisions())
+	if cursors := broker.cursors(); len(cursors) != 0 {
+		t.Fatalf("acknowledged %v without applying anything", cursors)
 	}
-
-	// The same holds at a higher revision: a set installed under failing
-	// acks is acked once acks work again, with no further set change.
-	broker.mu.Lock()
-	broker.failLeaseAcks = true
-	broker.mu.Unlock()
-	revision := broker.setLeases(leaseEntry("hhhh", "11111111-2222-4333-8444-555555555558", time.Hour))
-	eventually(t, 3*time.Second, "installed", func() bool { return users.has("11111111-2222-4333-8444-555555555558") })
-	time.Sleep(200 * time.Millisecond)
-	broker.mu.Lock()
-	broker.failLeaseAcks = false
-	broker.mu.Unlock()
-	eventually(t, 5*time.Second, "retried ack", func() bool { acked, _ := broker.lastAcked(); return acked == revision })
+	users.mu.Lock()
+	users.failAddsPrefix = ""
+	users.mu.Unlock()
+	eventually(t, 5*time.Second, "online after the first apply", func() bool { return eng.Status().Phase == PhaseOnline })
+	eventually(t, 3*time.Second, "acknowledged", func() bool { return broker.acknowledged(revision) })
 }
 
 // A re-registration the lease channel never saw as a 404 (the heartbeat
 // re-registered between polls) still restarts synchronisation on the new
-// token: the next poll is a full fetch and its set is acked again, so the
-// broker's reset applied revision is covered even at an unchanged revision.
-func TestDirectSessionReRegistrationWithoutLease404RefetchesAndReacks(t *testing.T) {
+// token: the next poll is a snapshot and the cursor after it acknowledges
+// the set again, so the broker's reset applied revision is covered even at
+// an unchanged revision.
+func TestDirectSessionReRegistrationWithoutLease404TakesASnapshot(t *testing.T) {
 	shortRotation(t, time.Hour)
 	shortLeaseTiming(t)
 	broker := &fakeBroker{leaseCapable: true}
@@ -374,8 +383,7 @@ func TestDirectSessionReRegistrationWithoutLease404RefetchesAndReacks(t *testing
 	eng, _ := startRotatingSession(t, broker, users)
 	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
 	revision := broker.setLeases(leaseEntry("iiii", "11111111-2222-4333-8444-555555555559", time.Hour))
-	eventually(t, 3*time.Second, "installed", func() bool { acked, _ := broker.lastAcked(); return acked == revision })
-	acksBefore := len(broker.ackedRevisions())
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) && broker.applied() == revision })
 	pollsBefore := len(broker.pollAfters())
 
 	// Only the heartbeat sees the 404; lease polls keep succeeding.
@@ -383,15 +391,50 @@ func TestDirectSessionReRegistrationWithoutLease404RefetchesAndReacks(t *testing
 	broker.notFoundOnce = true
 	broker.mu.Unlock()
 	eventually(t, 5*time.Second, "re-registration", func() bool { return eng.Status().RelayID == "relay_2" })
-	eventually(t, 5*time.Second, "full poll and ack on the new token", func() bool {
-		afters, acks := broker.pollAfters(), broker.ackedRevisions()
+	eventually(t, 5*time.Second, "snapshot and acknowledgement on the new token", func() bool {
+		afters := broker.pollAfters()
 		_, bearers := broker.leaseStats()
-		fullOnNew := false
-		for _, after := range afters[pollsBefore:] {
-			fullOnNew = fullOnNew || after < 0
+		snapshotOnNew := false
+		for i, after := range afters[pollsBefore:] {
+			snapshotOnNew = snapshotOnNew || (after < 0 && bearers[pollsBefore+i] == "lease_relay_2")
 		}
-		return fullOnNew && len(acks) > acksBefore && acks[len(acks)-1] == revision && bearers[len(bearers)-1] == "lease_relay_2"
+		return snapshotOnNew && broker.applied() == revision && bearers[len(bearers)-1] == "lease_relay_2"
 	})
+}
+
+// Roughly once per leaseSnapshotInterval the syncer takes a snapshot even
+// though every delta applied, which repairs drift no delta would mention: a
+// lease the broker dropped without a revision step is removed.
+func TestDirectSessionTakesAnAntiEntropySnapshot(t *testing.T) {
+	shortRotation(t, time.Hour)
+	shortLeaseTiming(t)
+	previous := leaseSnapshotInterval
+	leaseSnapshotInterval = 400 * time.Millisecond
+	t.Cleanup(func() { leaseSnapshotInterval = previous })
+	broker := &fakeBroker{leaseCapable: true}
+	users := newRecordingUsers()
+	eng, _ := startRotatingSession(t, broker, users)
+	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
+	keep := leaseEntry("nnnn", "11111111-2222-4333-8444-555555555590", time.Hour)
+	stray := leaseEntry("oooo", "11111111-2222-4333-8444-555555555591", time.Hour)
+	revision := broker.setLeases(keep, stray)
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
+
+	broker.driftLeases(keep)
+	eventually(t, 3*time.Second, "the snapshot removed the stray lease", func() bool { return !users.has(stray.Credential) })
+	if !users.has(keep.Credential) {
+		t.Fatal("the snapshot removed a lease the broker still lists")
+	}
+	snapshots := 0
+	for _, answer := range broker.answers() {
+		if answer == "snapshot" {
+			snapshots++
+		}
+	}
+	_, bearers := broker.leaseStats()
+	if snapshots < 2 || eng.Status().RelayID != "relay_1" || bearers[len(bearers)-1] != "lease_relay_1" {
+		t.Fatalf("%d snapshots on relay %s: the drift was repaired some other way", snapshots, eng.Status().RelayID)
+	}
 }
 
 // Local expiry is not held up by a slow reconcile: with a management API
@@ -414,7 +457,7 @@ func TestDirectSessionExpiresLeasesBetweenSlowReconcileOperations(t *testing.T) 
 		installed = append(installed, leaseEntry(fmt.Sprintf("l%03d", i), fmt.Sprintf("11111111-2222-4333-8444-5555555556%02d", i), time.Hour))
 	}
 	revision := broker.setLeases(installed...)
-	eventually(t, 3*time.Second, "short lease installed", func() bool { acked, _ := broker.lastAcked(); return acked == revision })
+	eventually(t, 3*time.Second, "short lease installed", func() bool { return broker.acknowledged(revision) })
 
 	users.mu.Lock()
 	users.addDelay = 150 * time.Millisecond
@@ -445,7 +488,7 @@ func TestDirectSessionDrainsWithRetriesWhenCapabilityWithdrawn(t *testing.T) {
 	long := leaseEntry("kkkk", "11111111-2222-4333-8444-555555555580", time.Hour)
 	short := leaseEntry("mmmm", "11111111-2222-4333-8444-555555555581", 400*time.Millisecond)
 	revision := broker.setLeases(long, short)
-	eventually(t, 3*time.Second, "installed", func() bool { acked, _ := broker.lastAcked(); return acked == revision })
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
 
 	users.mu.Lock()
 	users.failRemoves = true
@@ -470,15 +513,15 @@ func TestDirectSessionDrainsWithRetriesWhenCapabilityWithdrawn(t *testing.T) {
 		t.Fatalf("drain mode polled the broker (%d → %d)", polls, after)
 	}
 
-	// Re-confirmation resumes: a full fetch on the new token, acked.
-	acksBefore := len(broker.ackedRevisions())
+	// Re-confirmation resumes: a snapshot on the new token, acknowledged.
+	cursorsBefore := len(broker.cursors())
 	broker.mu.Lock()
 	broker.leaseCapable = true
 	broker.notFoundOnce = true
 	broker.mu.Unlock()
 	eventually(t, 5*time.Second, "resumed on relay_3", func() bool {
 		_, bearers := broker.leaseStats()
-		return eng.Status().RelayID == "relay_3" && len(broker.ackedRevisions()) > acksBefore && bearers[len(bearers)-1] == "lease_relay_3"
+		return eng.Status().RelayID == "relay_3" && len(broker.cursors()) > cursorsBefore && bearers[len(bearers)-1] == "lease_relay_3"
 	})
 	eventually(t, 3*time.Second, "set re-installed", func() bool { return users.has(long.Credential) })
 }
@@ -505,13 +548,11 @@ func TestDirectSessionStartsLeaseSyncWhenReRegistrationGainsCapability(t *testin
 	eventually(t, 5*time.Second, "re-registration", func() bool { return eng.Status().RelayID == "relay_2" })
 	eventually(t, 5*time.Second, "lease sync started on the new session", func() bool {
 		_, bearers := broker.leaseStats()
-		acked, ok := broker.lastAcked()
-		return ok && acked == 0 && len(bearers) > 0 && bearers[0] == "lease_relay_2"
+		return broker.acknowledged(0) && len(bearers) > 0 && bearers[0] == "lease_relay_2"
 	})
 	revision := broker.setLeases(leaseEntry("jjjj", "11111111-2222-4333-8444-555555555570", time.Hour))
 	eventually(t, 3*time.Second, "lease installed", func() bool {
-		acked, _ := broker.lastAcked()
-		return acked == revision && users.has("11111111-2222-4333-8444-555555555570")
+		return broker.acknowledged(revision) && users.has("11111111-2222-4333-8444-555555555570")
 	})
 	if eng.Status().StartedAtMs != onlineAt {
 		t.Fatal("a later syncer start reset the online time")
@@ -566,5 +607,110 @@ func TestFailingDrainKeepsItsBackoffAcrossSessionChanges(t *testing.T) {
 	}
 	if attempts == 0 {
 		t.Fatal("the drain never tried to remove the lease")
+	}
+}
+
+// The cursor moves only with an answer that applied in full: a 204 leaves
+// it, a delta advances it, a delta whose apply failed drops it so the next
+// poll asks for a snapshot, and an answer to a snapshot request that is not
+// a snapshot is refused. A delta installs and removes only what it lists
+// (an entry already expired by the broker's clock counts as a removal), and
+// onApplied fires once, after the first apply.
+func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
+	at := time.Now().UTC()
+	entry := func(id, credential string, expiresIn time.Duration) relay.LeaseEntry {
+		return relay.LeaseEntry{ID: id, Credential: credential, ExpiresAt: at.Add(expiresIn)}
+	}
+	a := entry("aaaa", "11111111-2222-4333-8444-5555555555a1", time.Hour)
+	b := entry("bbbb", "11111111-2222-4333-8444-5555555555a2", time.Hour)
+	c := entry("cccc", "11111111-2222-4333-8444-5555555555a3", time.Hour)
+	d := entry("dddd", "11111111-2222-4333-8444-5555555555a4", time.Hour)
+	e := entry("eeee", "11111111-2222-4333-8444-5555555555a5", time.Hour)
+	expiredD := d
+	expiredD.ExpiresAt = at.Add(-time.Second)
+	script := []*relay.LeaseSyncResponse{
+		{ServerTime: at, Revision: 3, Snapshot: true, Leases: []relay.LeaseEntry{a, b, d}},
+		nil, // 204
+		{ServerTime: at, Revision: 5, Leases: []relay.LeaseEntry{c, expiredD}, Removed: []string{a.ID}},
+		{ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{e}},
+		{ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{b, c, e}},
+		{ServerTime: at, Revision: 6, Snapshot: true, Leases: []relay.LeaseEntry{b, c, e}},
+	}
+	var mu sync.Mutex
+	var afters []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		afters = append(afters, r.URL.Query().Get("after"))
+		next := script[0]
+		script = script[1:]
+		mu.Unlock()
+		if next == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(next)
+	}))
+	t.Cleanup(server.Close)
+
+	users := newRecordingUsers()
+	session := &leaseSession{}
+	session.set("relay_1", "lease_relay_1")
+	syncer := newLeaseSync(&relayruntime.BrokerClient{BaseURL: server.URL}, session, users, time.Hour, func(string, ...any) {})
+	announced := 0
+	syncer.onApplied = func() { announced++ }
+	installed := func() []string {
+		emails := users.leaseEmails()
+		sort.Strings(emails)
+		return emails
+	}
+	ctx := context.Background()
+
+	if !syncer.step(ctx) || !reflect.DeepEqual(installed(), []string{"lease-aaaa", "lease-bbbb", "lease-dddd"}) || announced != 1 {
+		t.Fatalf("snapshot: installed %v, announced %d", installed(), announced)
+	}
+	if !syncer.step(ctx) {
+		t.Fatal("a 204 counted as a failure")
+	}
+	if !syncer.step(ctx) || !reflect.DeepEqual(installed(), []string{"lease-bbbb", "lease-cccc"}) {
+		t.Fatalf("delta: installed %v, want b kept, c added, a and the expired d removed", installed())
+	}
+	users.mu.Lock()
+	users.failAdds = true
+	users.mu.Unlock()
+	if syncer.step(ctx) {
+		t.Fatal("a delta that could not be installed counted as applied")
+	}
+	users.mu.Lock()
+	users.failAdds = false
+	users.mu.Unlock()
+	if syncer.step(ctx) {
+		t.Fatal("a delta answering a snapshot request was applied")
+	}
+	if !syncer.step(ctx) || !reflect.DeepEqual(installed(), []string{"lease-bbbb", "lease-cccc", "lease-eeee"}) {
+		t.Fatalf("snapshot after the failures: installed %v", installed())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"", "3", "3", "5", "", ""}; !reflect.DeepEqual(afters, want) {
+		t.Fatalf("cursors sent = %q, want %q", afters, want)
+	}
+	if announced != 1 {
+		t.Fatalf("onApplied ran %d times", announced)
+	}
+}
+
+// The anti-entropy interval is jittered by up to a quarter either way.
+func TestJitteredSnapshotIntervalStaysWithinAQuarter(t *testing.T) {
+	low, high := leaseSnapshotInterval*3/4, leaseSnapshotInterval*5/4
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		got := jitteredSnapshotInterval()
+		if got < low || got > high {
+			t.Fatalf("interval %s outside [%s, %s]", got, low, high)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 2 {
+		t.Fatal("the interval is not jittered")
 	}
 }

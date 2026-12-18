@@ -2,8 +2,10 @@ package relay
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRegisterRequestRelayVersionJSONMigration(t *testing.T) {
@@ -147,7 +149,7 @@ func TestLeaseCapabilityIsPrivateToRegisterResponse(t *testing.T) {
 	if err := json.Unmarshal(descriptorJSON, &publicFields); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"access_leases", "lease_capable"} {
+	for _, key := range []string{"access_leases", "lease_sync", "lease_capable"} {
 		if _, ok := publicFields[key]; ok {
 			t.Fatalf("public descriptor leaked %s: %s", key, descriptorJSON)
 		}
@@ -160,8 +162,11 @@ func TestLeaseCapabilityIsPrivateToRegisterResponse(t *testing.T) {
 	if err := json.Unmarshal(registrationJSON, &privateFields); err != nil {
 		t.Fatal(err)
 	}
-	if privateFields["access_leases"] != true {
-		t.Fatalf("registration response access_leases = %#v, want true: %s", privateFields["access_leases"], registrationJSON)
+	if privateFields["lease_sync"] != float64(LeaseSyncVersion) {
+		t.Fatalf("registration response lease_sync = %#v, want %d: %s", privateFields["lease_sync"], LeaseSyncVersion, registrationJSON)
+	}
+	if _, ok := privateFields["access_leases"]; ok {
+		t.Fatalf("registration response carries the retired access_leases: %s", registrationJSON)
 	}
 	var decoded RegisterResponse
 	if err := json.Unmarshal(registrationJSON, &decoded); err != nil {
@@ -170,24 +175,46 @@ func TestLeaseCapabilityIsPrivateToRegisterResponse(t *testing.T) {
 	if !decoded.Descriptor.LeaseCapable || decoded.Descriptor.LeaseToken != "lease_secret" {
 		t.Fatalf("decoded registration = %+v", decoded.Descriptor)
 	}
-	// A broker that predates leases never emits the key, and a relay reads
-	// that as "not confirmed".
+	// A broker that does not confirm the capability never emits the key, and
+	// a relay reads that as "not confirmed"; so it reads the retired flag and
+	// any lease_sync version other than its own.
 	legacy, _ := json.Marshal(RegisterResponse{Descriptor: Descriptor{ID: "relay_old", LeaseToken: "lease_x"}})
-	if strings.Contains(string(legacy), "access_leases") {
-		t.Fatalf("registration without the capability emitted access_leases: %s", legacy)
+	if strings.Contains(string(legacy), "lease_sync") {
+		t.Fatalf("registration without the capability emitted lease_sync: %s", legacy)
 	}
-	var fromLegacy RegisterResponse
-	if err := json.Unmarshal(legacy, &fromLegacy); err != nil || fromLegacy.Descriptor.LeaseCapable {
-		t.Fatalf("legacy registration decoded lease_capable=%v, %v", fromLegacy.Descriptor.LeaseCapable, err)
+	for _, body := range []string{
+		string(legacy),
+		`{"id":"relay_old","lease_token":"lease_x","access_leases":true}`,
+		fmt.Sprintf(`{"id":"relay_old","lease_token":"lease_x","lease_sync":%d}`, LeaseSyncVersion-1),
+		fmt.Sprintf(`{"id":"relay_old","lease_token":"lease_x","lease_sync":%d}`, LeaseSyncVersion+1),
+	} {
+		var fromOther RegisterResponse
+		if err := json.Unmarshal([]byte(body), &fromOther); err != nil || fromOther.Descriptor.LeaseCapable {
+			t.Fatalf("%s decoded lease_capable=%v, %v", body, fromOther.Descriptor.LeaseCapable, err)
+		}
 	}
-	// The request flag is omitted when unset so old brokers see an unchanged
-	// registration body.
+	// The request field is omitted when unset so a relay without leases
+	// sends an unchanged registration body.
 	request, _ := json.Marshal(RegisterRequest{RelayVersion: "1"})
-	if strings.Contains(string(request), "access_leases") {
-		t.Fatalf("unset access_leases serialized: %s", request)
+	if strings.Contains(string(request), "lease_sync") || strings.Contains(string(request), "access_leases") {
+		t.Fatalf("unset lease_sync serialized: %s", request)
 	}
-	request, _ = json.Marshal(RegisterRequest{RelayVersion: "1", AccessLeases: true})
-	if !strings.Contains(string(request), `"access_leases":true`) {
-		t.Fatalf("access_leases not serialized: %s", request)
+	request, _ = json.Marshal(RegisterRequest{RelayVersion: "1", LeaseSync: LeaseSyncVersion})
+	if !strings.Contains(string(request), fmt.Sprintf(`"lease_sync":%d`, LeaseSyncVersion)) {
+		t.Fatalf("lease_sync not serialized: %s", request)
+	}
+}
+
+// A delta and a snapshot keep their shapes on the wire: leases is always an
+// array, snapshot and removed appear only when set.
+func TestLeaseSyncResponseWireShape(t *testing.T) {
+	at := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	snapshot, _ := json.Marshal(LeaseSyncResponse{ServerTime: at, Revision: 3, Snapshot: true, Leases: []LeaseEntry{}})
+	if string(snapshot) != `{"server_time":"2026-10-16T12:00:00Z","revision":3,"snapshot":true,"leases":[]}` {
+		t.Fatalf("snapshot = %s", snapshot)
+	}
+	delta, _ := json.Marshal(LeaseSyncResponse{ServerTime: at, Revision: 4, Leases: []LeaseEntry{}, Removed: []string{"abc"}})
+	if string(delta) != `{"server_time":"2026-10-16T12:00:00Z","revision":4,"leases":[],"removed":["abc"]}` {
+		t.Fatalf("delta = %s", delta)
 	}
 }

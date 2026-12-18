@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/openrung/openrung/brokerapi"
+
+	"openrung/internal/relay"
 )
 
 // Postgres LeaseStore. Schema lives in postgresSchema (postgres_store.go).
@@ -163,72 +165,126 @@ func lockLeaseStates(ctx context.Context, tx pgx.Tx, relayIDs []string, now time
 	return revisions, nil
 }
 
-func (s *PostgresStore) RelayLeaseSet(parent context.Context, relayID, leaseToken string, now time.Time) (RelayLeaseSet, error) {
+// leaseRelayGuard matches the one registration a lease token authorizes:
+// the relay's identity-bearing descriptor (aliased d) that declared the lease
+// sync protocol this broker serves and holds the presented token. Its
+// parameters are $1 relay ID, $2 lease token and $3 relay.LeaseSyncVersion.
+const leaseRelayGuard = `d.id = $1 AND d.identity_public_key <> '' AND d.lease_token <> '' AND d.lease_token = $2 AND d.lease_sync = $3`
+
+// leaseRelayRevisionQuery reads an authorized relay's revision and applied
+// revision (0 for a relay without state).
+const leaseRelayRevisionQuery = `
+	SELECT COALESCE(s.revision, 0), COALESCE(s.applied_revision, 0)
+	FROM relay_descriptors d
+	LEFT JOIN relay_lease_state s ON s.relay_id = d.id
+	WHERE ` + leaseRelayGuard
+
+func (s *PostgresStore) RelayLeaseChanges(parent context.Context, relayID, leaseToken string, after int64, limit int, now time.Time) (RelayLeaseChanges, error) {
 	ctx, cancel := context.WithTimeout(parent, postgresOperationTimeout)
 	defer cancel()
 	// One REPEATABLE READ snapshot covers the guard, the revision and the
-	// leases, so a set served at revision N contains exactly the leases
-	// stamped ≤ N — the property every ack relies on.
+	// leases, so an answer at revision N carries exactly the changes stamped
+	// ≤ N — the property the relay's next cursor acknowledges.
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return RelayLeaseSet{}, fmt.Errorf("begin relay lease read: %w", err)
+		return RelayLeaseChanges{}, fmt.Errorf("begin relay lease read: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var set RelayLeaseSet
-	err = tx.QueryRow(ctx, `
-		SELECT COALESCE(s.revision, 0), COALESCE(s.applied_revision, 0)
-		FROM relay_descriptors d
-		LEFT JOIN relay_lease_state s ON s.relay_id = d.id
-		WHERE d.id = $1 AND d.identity_public_key <> '' AND d.lease_token <> '' AND d.lease_token = $2`,
-		relayID, leaseToken).Scan(&set.Revision, &set.AppliedRevision)
+	var changes RelayLeaseChanges
+	var applied int64
+	err = tx.QueryRow(ctx, leaseRelayRevisionQuery, relayID, leaseToken, relay.LeaseSyncVersion).Scan(&changes.Revision, &applied)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return RelayLeaseSet{}, ErrRelayNotFound
+		return RelayLeaseChanges{}, ErrRelayNotFound
 	}
 	if err != nil {
-		return RelayLeaseSet{}, fmt.Errorf("read relay lease state: %w", err)
+		return RelayLeaseChanges{}, fmt.Errorf("read relay lease state: %w", err)
 	}
-	set.Leases, err = scanLeases(tx.Query(ctx, `
+	if after >= 0 && after <= changes.Revision {
+		// access_leases_relay_revision_idx serves the range; one row past
+		// the limit is enough to know the delta overflows.
+		changed, err := scanLeases(tx.Query(ctx, `
+			SELECT `+leaseColumns+` FROM access_leases
+			WHERE relay_id = $1 AND revision > $2
+			LIMIT $3`, relayID, after, limit+1))
+		if err != nil {
+			return RelayLeaseChanges{}, fmt.Errorf("read relay lease changes: %w", err)
+		}
+		if len(changed) <= limit {
+			changes.Leases, changes.Removed = splitLeaseChanges(changed, now)
+			return changes, tx.Commit(ctx)
+		}
+	}
+	changes.Snapshot = true
+	changes.Leases, err = scanLeases(tx.Query(ctx, `
 		SELECT `+leaseColumns+` FROM access_leases
 		WHERE relay_id = $1 AND revoked_at IS NULL AND expires_at > $2
 		ORDER BY id`, relayID, now))
 	if err != nil {
-		return RelayLeaseSet{}, fmt.Errorf("read relay leases: %w", err)
+		return RelayLeaseChanges{}, fmt.Errorf("read relay leases: %w", err)
 	}
-	return set, tx.Commit(ctx)
+	return changes, tx.Commit(ctx)
 }
 
-func (s *PostgresStore) AckLeaseRevision(parent context.Context, relayID, leaseToken string, revision int64, now time.Time) error {
+func (s *PostgresStore) RelayLeaseRevision(parent context.Context, relayID, leaseToken string) (int64, error) {
 	ctx, cancel := context.WithTimeout(parent, postgresOperationTimeout)
 	defer cancel()
+	var revision, applied int64
+	err := s.pool.QueryRow(ctx, leaseRelayRevisionQuery, relayID, leaseToken, relay.LeaseSyncVersion).Scan(&revision, &applied)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrRelayNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read relay lease revision: %w", err)
+	}
+	return revision, nil
+}
+
+func (s *PostgresStore) RecordLeaseApplied(parent context.Context, relayID, leaseToken string, applied int64, now time.Time) (int64, bool, error) {
+	ctx, cancel := context.WithTimeout(parent, postgresOperationTimeout)
+	defer cancel()
+	// A plain read decides whether anything needs writing, so the common
+	// idle re-poll (a cursor already recorded) takes no lock and writes
+	// nothing.
+	var revision, recorded int64
+	err := s.pool.QueryRow(ctx, leaseRelayRevisionQuery, relayID, leaseToken, relay.LeaseSyncVersion).Scan(&revision, &recorded)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, ErrRelayNotFound
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("read relay lease state: %w", err)
+	}
+	if applied <= recorded || applied > revision {
+		return revision, false, nil
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin lease ack: %w", err)
+		return 0, false, fmt.Errorf("begin lease applied write: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	// FOR SHARE on the descriptor row orders this ack against a concurrent
-	// re-registration: the registration's upsert waits for the share lock,
-	// or the guard re-evaluates against the new row and misses. Either way a
-	// stale ack can never land after the reset it would undo.
+	// FOR SHARE on the descriptor row orders this write against a
+	// concurrent re-registration: the registration's upsert waits for the
+	// share lock, or the guard re-evaluates against the new row and misses.
+	// Either way a stale cursor can never land after the reset it would
+	// undo.
 	var one int
-	err = tx.QueryRow(ctx, `
-		SELECT 1 FROM relay_descriptors
-		WHERE id = $1 AND identity_public_key <> '' AND lease_token <> '' AND lease_token = $2
-		FOR SHARE`, relayID, leaseToken).Scan(&one)
+	err = tx.QueryRow(ctx, `SELECT 1 FROM relay_descriptors d WHERE `+leaseRelayGuard+` FOR SHARE`,
+		relayID, leaseToken, relay.LeaseSyncVersion).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrRelayNotFound
+		return 0, false, ErrRelayNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("check relay lease token: %w", err)
+		return 0, false, fmt.Errorf("check relay lease token: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO relay_lease_state (relay_id, revision, applied_revision, updated_at)
-		VALUES ($1, 0, $2, $3)
-		ON CONFLICT (relay_id) DO UPDATE SET
-			applied_revision = GREATEST(relay_lease_state.applied_revision, EXCLUDED.applied_revision),
-			updated_at = EXCLUDED.updated_at`, relayID, revision, now); err != nil {
-		return fmt.Errorf("record lease ack: %w", err)
+	tag, err := tx.Exec(ctx, `
+		UPDATE relay_lease_state SET applied_revision = $2, updated_at = $3
+		WHERE relay_id = $1 AND applied_revision < $2 AND revision >= $2`, relayID, applied, now)
+	if err != nil {
+		return 0, false, fmt.Errorf("record lease applied revision: %w", err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, fmt.Errorf("commit lease applied revision: %w", err)
+	}
+	return revision, tag.RowsAffected() > 0, nil
 }
 
 func (s *PostgresStore) AppliedLeaseRevisions(parent context.Context, relayIDs []string) (map[string]int64, error) {

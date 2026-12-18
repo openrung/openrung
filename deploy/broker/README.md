@@ -204,18 +204,22 @@ revocation lever. The user tables live in the relay database
 (`OPENRUNG_RELAY_STORE=postgres`); the memory store also supports them but
 forgets every user on restart.
 
-Relays that register with the `access_leases` capability (standalone relay
-0.3.0 and later, and the volunteer desktop app on the same engine, in direct
+Relays that register with the `lease_sync` capability (standalone relay
+0.9.0 and later, and the volunteer desktop app on the same engine, in direct
 mode with credential rotation) synchronise broker-issued per-client
-credentials through `GET /api/v1/relays/{id}/leases` and its `ack`
-endpoint; see `docs/api.md`. Those routes need no extra configuration — they
-authenticate with each registration's lease token — and `GET
-/admin/api/leases/{id}` resolves a relay-log label to its user once
+credentials through one long poll, `GET /api/v1/relays/{id}/leases`, whose
+cursor doubles as the acknowledgement; see `docs/api.md`. That route needs no
+extra configuration — it authenticates with each registration's lease token —
+and `GET /admin/api/leases/{id}` resolves a relay-log label to its user once
 `OPENRUNG_API_TOKEN` is set. `OPENRUNG_ACCESS_LEASE_TTL`,
 `OPENRUNG_MAX_LEASES_PER_USER` and `OPENRUNG_MAX_LEASES_PER_RELAY` tune the
 lease lifetime and caps. Deploy the broker before updating relays: the
-capability is recorded at registration, and a relay only starts its syncer
-when the broker echoes it.
+capability is recorded at registration, a relay only starts its syncer when
+the broker echoes its lease sync version, and a registration recorded before
+the broker spoke that version stays without the capability until the relay
+registers again (an updated relay does when it starts). Relays that predate
+`lease_sync` (they declare the retired `access_leases` flag) register without
+the capability and serve the shared credential only.
 
 ### Datacenter source classification
 
