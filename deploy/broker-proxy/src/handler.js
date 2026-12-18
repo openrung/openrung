@@ -10,6 +10,11 @@
 //     responses (404, 429 back-pressure) are semantic answers and pass through unmasked, never
 //     stored. A network error with a cold cache returns a JSON 502 (previously the exception
 //     bubbled up as an opaque Cloudflare error page).
+//   - GET /api/v1/app-bundle/<sha256>: an over-the-air UI bundle archive of the mobile app,
+//     named by the SHA-256 of its bytes. It is fetched from the release that holds the archives,
+//     never from the broker origin, and served only if its bytes have that hash. A verified
+//     archive is kept in this colo's Cache API; an archive never changes, so it is kept for as
+//     long as the cache allows.
 //   - Everything else: byte-for-byte passthrough with fetch-layer caching disabled and NO
 //     timeout (the speed-test endpoint deliberately holds the connection open).
 
@@ -27,6 +32,19 @@ const RELAYS_PATH = "/api/v1/relays";
 const WSS_TICKETS_PATH = "/api/v1/wss/tickets";
 const ORIGIN_TIMEOUT_MS = 10_000;
 const WSS_TICKET_TIMEOUT_MS = 10_000;
+
+// Over-the-air bundle archives. The app asks for an archive by the hash its signed descriptor
+// names and checks the bytes itself, so this front adds no trust: checking the hash here only
+// keeps a wrong body out of the cache and off the wire. The source is a release whose assets
+// are named ota-<sha256>.tar.gz; overridable via the APP_BUNDLE_SOURCE var (tests, wrangler dev).
+const APP_BUNDLE_PREFIX = "/api/v1/app-bundle/";
+export const DEFAULT_APP_BUNDLE_SOURCE =
+  "https://github.com/openrung/openrung-mobile-app/releases/download/ota-archives/";
+// The app refuses a larger archive.
+export const APP_BUNDLE_MAX_BYTES = 8 * 1024 * 1024;
+export const APP_BUNDLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+const APP_BUNDLE_TIMEOUT_MS = 30_000;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 // How long a stale copy may be served after the last healthy 200. Every client validates relay
 // `expires_at` against the `server_time` carried in the SAME response body, so client-side
@@ -52,6 +70,12 @@ export function createHandler({ fetchImpl, cache }) {
   return async function handle(request, env, ctx) {
     const originBase = env && env.ORIGIN ? env.ORIGIN : DEFAULT_ORIGIN;
     const url = new URL(request.url);
+
+    // Never proxied: the broker origin holds no archives, and this path must not load it.
+    if (url.pathname.startsWith(APP_BUNDLE_PREFIX)) {
+      return appBundle(request, url, env, ctx, fetchImpl, cache);
+    }
+
     const proxied = buildProxiedRequest(request, url, originBase, env && env.ORIGIN_AUTH);
 
     if (request.method === "GET" && url.pathname === RELAYS_PATH) {
@@ -66,6 +90,104 @@ export function createHandler({ fetchImpl, cache }) {
     // endpoint is long-lived by design.
     return fetchImpl(proxied, { cf: NO_FETCH_CACHE });
   };
+}
+
+async function appBundle(request, url, env, ctx, fetchImpl, cache) {
+  const sha256 = url.pathname.slice(APP_BUNDLE_PREFIX.length);
+  if (!SHA256_HEX.test(sha256)) {
+    return appBundleError(404, "no such bundle");
+  }
+  if (request.method !== "GET") {
+    const refused = appBundleError(405, "method not allowed");
+    refused.headers.set("Allow", "GET");
+    return refused;
+  }
+
+  // The key has no query string, so a query cannot be used to store one archive many times or
+  // to force a fetch of one that is already here.
+  const cacheKey = new Request(`${url.origin}${APP_BUNDLE_PREFIX}${sha256}`, { method: "GET" });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const source = env && env.APP_BUNDLE_SOURCE ? env.APP_BUNDLE_SOURCE : DEFAULT_APP_BUNDLE_SOURCE;
+  let archive;
+  try {
+    // A new request: nothing the client sent goes to the source. The source answers with a
+    // redirect to where the bytes are.
+    const upstream = await fetchImpl(new Request(`${source}ota-${sha256}.tar.gz`), {
+      cf: NO_FETCH_CACHE,
+      redirect: "follow",
+      signal: AbortSignal.timeout(APP_BUNDLE_TIMEOUT_MS),
+    });
+    if (upstream.status !== 200) {
+      await upstream.body?.cancel();
+      return upstream.status === 404
+        ? appBundleError(404, "no such bundle")
+        : appBundleError(502, "bundle source failed");
+    }
+    archive = await readAtMost(upstream, APP_BUNDLE_MAX_BYTES);
+  } catch {
+    return appBundleError(502, "bundle source unreachable");
+  }
+  if (archive === null || (await sha256Hex(archive)) !== sha256) {
+    return appBundleError(502, "bundle source returned other bytes");
+  }
+
+  const response = new Response(archive, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(archive.byteLength),
+      "Cache-Control": APP_BUNDLE_CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
+}
+
+function appBundleError(status, message) {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+// The whole body, or null once it is longer than `limit`. The declared length is only a hint.
+async function readAtMost(response, limit) {
+  if (Number(response.headers.get("Content-Length")) > limit) {
+    await response.body?.cancel();
+    return null;
+  }
+  const chunks = [];
+  let length = 0;
+  const reader = response.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    length += value.byteLength;
+    if (length > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+async function sha256Hex(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function wssTicketPassthrough(proxied, fetchImpl) {
