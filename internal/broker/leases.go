@@ -187,8 +187,8 @@ type LeaseStore interface {
 	// stamped above after, live ones as Leases and the rest as Removed. It
 	// answers with the whole live set and Snapshot set instead when after is
 	// negative (nothing applied yet), above the revision (the store went
-	// back, as after a restored backup), or when more than limit (> 0)
-	// leases changed. The lease token must match the relay's current
+	// back, as after a restored backup), or when more than limit leases
+	// changed; limit must be positive. The lease token must match the relay's current
 	// identity-bearing, lease-capable registration; anything else (unknown
 	// relay, wrong token, legacy identityless row, a registration that did
 	// not declare relay.LeaseSyncVersion) is ErrRelayNotFound.

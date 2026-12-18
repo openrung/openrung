@@ -214,12 +214,15 @@ and `GET /admin/api/leases/{id}` resolves a relay-log label to its user once
 `OPENRUNG_API_TOKEN` is set. `OPENRUNG_ACCESS_LEASE_TTL`,
 `OPENRUNG_MAX_LEASES_PER_USER` and `OPENRUNG_MAX_LEASES_PER_RELAY` tune the
 lease lifetime and caps. Deploy the broker before updating relays: the
-capability is recorded at registration, a relay only starts its syncer when
-the broker echoes its lease sync version, and a registration recorded before
-the broker spoke that version stays without the capability until the relay
-registers again (an updated relay does when it starts). Relays that predate
+capability is recorded at registration, and a relay only starts its syncer
+when the broker echoes its lease sync version. Relays that predate
 `lease_sync` (they declare the retired `access_leases` flag) register without
-the capability and serve the shared credential only.
+the capability and serve the shared credential only. The first start of
+broker 0.20.0 clears the lease token of every registration recorded with that
+flag, so those relays register again at their next heartbeat and remove the
+leases they installed. Until relays run a version that speaks `lease_sync`,
+no relay is lease-capable and `POST /api/v1/access` hands out none, so
+clients use the public relay list.
 
 ### Datacenter source classification
 

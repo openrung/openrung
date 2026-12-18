@@ -323,6 +323,13 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 		return l.handleBrokerError(ctx, "poll", err, changed)
 	}
 	if !updated {
+		if after < 0 {
+			// A snapshot request is always answered with a snapshot; "no
+			// change" is an answer this relay does not understand, and
+			// retrying it at once would spin.
+			l.logf("lease poll: the broker answered a snapshot request with no content; retrying")
+			return false
+		}
 		// The hold elapsed with nothing changed; the cursor stands.
 		return true
 	}

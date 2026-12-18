@@ -851,13 +851,19 @@ func TestPostgresStoreSchemaDropsRelaySessionsIndex(t *testing.T) {
 
 // The schema retires the first lease sync protocol's lease_capable column:
 // a registration recorded under it (lease_capable set, no lease_sync) ends up
-// without the capability, so its relay cannot poll and is handed no leases
-// until it registers again declaring the current protocol.
+// without the capability and without its lease token, so its relay cannot
+// poll, is handed no leases, and fails its next heartbeat — which makes it
+// register again (and an old relay drain its leases). A registration that was
+// never lease-capable keeps heartbeating. A second migration changes nothing.
 func TestPostgresStoreSchemaRetiresLeaseCapableColumn(t *testing.T) {
 	store := newTestPostgresStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	desc := registerLeaseRelay(t, store, 'R', "r.example.com", now)
+	plain, err := store.Register(signedIdentityRequest(t, identitySeed('S'), func(r *relay.RegisterRequest) { r.PublicHost = "s.example.com" }, now), now, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.pool.Exec(ctx, `ALTER TABLE relay_descriptors ADD COLUMN lease_capable boolean NOT NULL DEFAULT false`); err != nil {
 		t.Fatalf("restore the retired column: %v", err)
 	}
@@ -866,6 +872,15 @@ func TestPostgresStoreSchemaRetiresLeaseCapableColumn(t *testing.T) {
 	}
 	if err := store.migrate(ctx); err != nil {
 		t.Fatalf("migrate: %v", err)
+	}
+	if err := store.migrate(ctx); err != nil {
+		t.Fatalf("second migrate: %v", err)
+	}
+	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, volunteerAuth, "", now.Add(time.Second), 3*time.Minute); !errors.Is(err, ErrRelayNotFound) {
+		t.Fatalf("heartbeat of a retired-protocol registration: %v, want ErrRelayNotFound", err)
+	}
+	if _, err := store.Heartbeat(plain.ID, plain.LeaseToken, volunteerAuth, "", now.Add(time.Second), 3*time.Minute); err != nil {
+		t.Fatalf("heartbeat of a registration that never had the capability: %v", err)
 	}
 	var columns int
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'relay_descriptors' AND column_name = 'lease_capable'`).Scan(&columns); err != nil || columns != 0 {

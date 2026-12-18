@@ -243,14 +243,25 @@ CREATE TABLE IF NOT EXISTS user_enrollment_counters (
 
 -- lease_sync is the lease sync protocol version a registration declared and
 -- the broker accepted (0: not lease-capable). It replaced lease_capable, the
--- retired first protocol's flag; dropping that column leaves every
--- registration recorded under it without the capability until it registers
--- again.
+-- retired first protocol's flag. The column goes once, and with it every
+-- registration recorded under it loses its lease token: the relay's next
+-- heartbeat then fails, so it registers again in place — without the
+-- capability unless it speaks lease_sync — and a relay that cannot speak it
+-- removes the leases it installed instead of polling on with them.
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS lease_sync integer NOT NULL DEFAULT 0;
 
-ALTER TABLE relay_descriptors
-	DROP COLUMN IF EXISTS lease_capable;
+DO $$
+BEGIN
+	IF EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema()
+			AND table_name = 'relay_descriptors' AND column_name = 'lease_capable'
+	) THEN
+		UPDATE relay_descriptors SET lease_token = '' WHERE lease_capable;
+		ALTER TABLE relay_descriptors DROP COLUMN lease_capable;
+	END IF;
+END $$;
 
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS reachable boolean NOT NULL DEFAULT false;

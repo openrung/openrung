@@ -804,8 +804,9 @@ when the echo names its own version, so a broker that speaks another version
 leaves the relay serving the shared credential alone. The retired
 `access_leases` flag (version 1: the whole set on every answer and a separate
 acknowledgement) is ignored: a relay that sends only it registers without the
-capability. A registration recorded under it stays without the capability
-until the relay registers again. The capability is private registration state
+capability. A registration recorded under it loses its lease token when the
+broker first speaks version 2, so its next heartbeat is refused and the relay
+registers again. The capability is private registration state
 and never appears in relay lists.
 
 ### Relay usage page

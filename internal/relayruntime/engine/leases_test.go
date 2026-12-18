@@ -613,7 +613,7 @@ func TestFailingDrainKeepsItsBackoffAcrossSessionChanges(t *testing.T) {
 // The cursor moves only with an answer that applied in full: a 204 leaves
 // it, a delta advances it, a delta whose apply failed drops it so the next
 // poll asks for a snapshot, and an answer to a snapshot request that is not
-// a snapshot is refused. A delta installs and removes only what it lists
+// a snapshot (a delta or a 204) is refused. A delta installs and removes only what it lists
 // (an entry already expired by the broker's clock counts as a removal), and
 // onApplied fires once, after the first apply.
 func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
@@ -634,6 +634,7 @@ func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
 		{ServerTime: at, Revision: 5, Leases: []relay.LeaseEntry{c, expiredD}, Removed: []string{a.ID}},
 		{ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{e}},
 		{ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{b, c, e}},
+		nil, // 204 to a snapshot request
 		{ServerTime: at, Revision: 6, Snapshot: true, Leases: []relay.LeaseEntry{b, c, e}},
 	}
 	var mu sync.Mutex
@@ -686,12 +687,15 @@ func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
 	if syncer.step(ctx) {
 		t.Fatal("a delta answering a snapshot request was applied")
 	}
+	if syncer.step(ctx) {
+		t.Fatal("a 204 answering a snapshot request counted as success (the loop would skip its backoff)")
+	}
 	if !syncer.step(ctx) || !reflect.DeepEqual(installed(), []string{"lease-bbbb", "lease-cccc", "lease-eeee"}) {
 		t.Fatalf("snapshot after the failures: installed %v", installed())
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if want := []string{"", "3", "3", "5", "", ""}; !reflect.DeepEqual(afters, want) {
+	if want := []string{"", "3", "3", "5", "", "", ""}; !reflect.DeepEqual(afters, want) {
 		t.Fatalf("cursors sent = %q, want %q", afters, want)
 	}
 	if announced != 1 {
