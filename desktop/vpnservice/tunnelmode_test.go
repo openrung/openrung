@@ -23,16 +23,32 @@ type tunPlatform struct {
 func stubTUNPlatform(t *testing.T, supported, elevated bool, relaunchErr error) *tunPlatform {
 	t.Helper()
 	platform := &tunPlatform{}
-	prevSupported, prevElevated, prevRelaunch := tunSupported, processElevated, relaunchElevated
+	prevSupported := tunSupported
+	prevDefault := tunDefaultOnFirstLaunch
+	prevElevated := processElevated
+	prevRelaunch := relaunchElevated
+	prevInit := initTUNRuntime
+	prevPrepare := prepareTUN
+	prevCleanup := cleanupTUN
 	t.Cleanup(func() {
-		tunSupported, processElevated, relaunchElevated = prevSupported, prevElevated, prevRelaunch
+		tunSupported = prevSupported
+		tunDefaultOnFirstLaunch = prevDefault
+		processElevated = prevElevated
+		relaunchElevated = prevRelaunch
+		initTUNRuntime = prevInit
+		prepareTUN = prevPrepare
+		cleanupTUN = prevCleanup
 	})
 	tunSupported = supported
+	tunDefaultOnFirstLaunch = supported
 	processElevated = func() bool { return elevated }
 	relaunchElevated = func() error {
 		platform.relaunches++
 		return relaunchErr
 	}
+	initTUNRuntime = func(*Service) {}
+	prepareTUN = func(*Service) error { return nil }
+	cleanupTUN = func(*Service) {}
 	return platform
 }
 

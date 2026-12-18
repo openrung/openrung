@@ -17,20 +17,28 @@ import (
 //
 // The engine already captures the whole device through a TUN interface (see
 // connectcore.ModeTUN); what a GUI has to add is the privilege to create that
-// interface. On Windows the app obtains it by restarting itself elevated:
-// when a launch is to run in TUN mode, the app starts a new instance of
-// itself through the "runas" verb (one UAC prompt) and quits, and the elevated
-// instance switches the engine to TUN mode. TUN is the mode a first launch
-// starts in there; after that the app starts in the mode Settings last
-// stored, so every launch repeats the restart while that is TUN mode.
+// interface.
 //
-// The whole app is elevated rather than only the tunnel process because the
-// tunnel process is stopped by closing its standard input, and the shell verb
-// that elevates a process cannot hand it a pipe.
+// On Windows the app obtains it by restarting itself elevated: when a launch is
+// to run in TUN mode, the app starts a new instance of itself through the
+// "runas" verb (one UAC prompt) and quits, and the elevated instance switches
+// the engine to TUN mode. TUN is the mode a first launch starts in there; after
+// that the app starts in the mode Settings last stored, so every launch repeats
+// the restart while that is TUN mode. The whole app is elevated on Windows
+// rather than only the tunnel process because the tunnel process is stopped by
+// closing its standard input, and the shell verb that elevates a process cannot
+// hand it a pipe.
 //
-// The platform files (elevation_windows.go, elevation_other.go) supply
-// tunSupported, processElevated and relaunchElevated, as variables so the
-// logic here is testable on every platform.
+// On Linux the GUI remains unprivileged as the desktop user and delegates TUN
+// execution through connectcore.Engine.TunnelRuntime to a persistent root
+// `tun-supervisor` child launched via pkexec. First launches start in proxy
+// mode; enabling TUN mode in Settings persists across launches.
+//
+// The platform files (elevation_windows.go, elevation_linux.go,
+// elevation_other.go) supply tunSupported, tunDefaultOnFirstLaunch,
+// processElevated (meaning either already elevated or able to elevate the
+// tunnel runtime), relaunchElevated, initTUNRuntime, prepareTUN, and
+// cleanupTUN so the logic here is testable on every platform.
 
 const (
 	tunnelModeProxy = "proxy"
@@ -77,6 +85,7 @@ func (s *Service) SetTunnelMode(mode string) error {
 		if err := s.engine.SetMode(connectcore.ModeProxy); err != nil {
 			return err
 		}
+		cleanupTUN(s)
 		s.saveTUNMode(false)
 		return nil
 	case tunnelModeTUN:
@@ -88,7 +97,16 @@ func (s *Service) SetTunnelMode(mode string) error {
 		return err
 	}
 	if processElevated() {
+		switch s.engine.State().Status {
+		case connectcore.StatusDisconnected, connectcore.StatusFailed:
+		default:
+			return errors.New("disconnect before changing the tunnel mode")
+		}
+		if err := prepareTUN(s); err != nil {
+			return err
+		}
 		if err := s.engine.SetMode(connectcore.ModeTUN); err != nil {
+			cleanupTUN(s)
 			return err
 		}
 		s.saveTUNMode(true)
@@ -158,7 +176,7 @@ func (s *Service) startsInTUN(store *clientstate.Store) bool {
 	if tun, stored := store.LoadDesktopTUNMode(); stored {
 		return tun
 	}
-	return s.tunUnavailable() == nil
+	return tunDefaultOnFirstLaunch && s.tunUnavailable() == nil
 }
 
 // restoreTunnelMode applies the starting mode at startup.
@@ -176,6 +194,7 @@ func (s *Service) restoreTunnelMode() {
 	}
 	if err := s.engine.SetMode(connectcore.ModeTUN); err != nil {
 		s.appendLog("TUN mode is off: " + err.Error())
+		return
 	}
 }
 

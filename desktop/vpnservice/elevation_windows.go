@@ -20,7 +20,13 @@ const relaunchParentWaitMS = 10_000
 
 // tunSupported: Windows is the one desktop system on which the app can obtain
 // the rights TUN mode needs by itself (see tunnelmode.go).
-var tunSupported = true
+var (
+	tunSupported            = true
+	tunDefaultOnFirstLaunch = true
+	initTUNRuntime          = func(*Service) {}
+	prepareTUN              = func(*Service) error { return nil }
+	cleanupTUN              = func(*Service) {}
+)
 
 // processElevated reports whether this process may create the tunnel adapter,
 // which on Windows takes an elevated token.
