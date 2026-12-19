@@ -805,12 +805,13 @@ leaves the relay serving the shared credential alone. The retired
 `access_leases` flag (version 1: the whole set on every answer and a separate
 acknowledgement) is ignored: a relay that sends only it registers without the
 capability. When a broker that speaks version 2 starts on a database that a
-broker predating `lease_sync` has run on, it clears the lease token and
-`lease_sync` of every registration carrying either capability. That covers
-the first upgrade and a re-upgrade after a rollback, when the older broker
-may have re-registered a relay while keeping a stale `lease_sync`. Each such
-relay's next heartbeat is refused, and it registers again, negotiating the
-capability afresh. The capability is private registration state
+broker predating `lease_sync` has run on, it trusts no capability that broker
+recorded. It clears the lease token and `lease_sync` of every
+identity-bearing direct registration. That covers the first upgrade and a
+re-upgrade after a rollback, when the older broker may have re-registered a
+relay while keeping a stale `lease_sync`, or registered a `lease_sync` relay
+afresh without recording the capability. Each such relay's next heartbeat is
+refused, and it registers again, negotiating the capability afresh. The capability is private registration state
 and never appears in relay lists.
 
 ### Relay usage page
@@ -1259,7 +1260,7 @@ client-visible revocation mechanism.
 
 ```http
 GET /api/v1/relays/{id}/leases
-GET /api/v1/relays/{id}/leases?after=<revision>
+GET /api/v1/relays/{id}/leases?after=<revision>&instance=<instance>
 Authorization: Bearer <lease_token from registration>
 ```
 
@@ -1293,6 +1294,7 @@ marked `"snapshot": true`, even when empty at revision `0`.
 ```json
 {
   "lease_sync": 2,
+  "instance": "9f86d081884c7d65",
   "server_time": "2026-10-16T12:00:00Z",
   "revision": 42,
   "snapshot": true,
@@ -1307,8 +1309,14 @@ marked `"snapshot": true`, even when empty at revision `0`.
 ```
 
 The relay installs every listed lease and removes every installed lease not
-listed. With `after=N` the relay says it has applied revision *N*, and the
-cursor is its acknowledgement: the broker records *N* as the relay's applied
+listed. `instance` identifies the broker process that answered: a random
+value it mints at start. The relay sends it back with every cursor, and a
+cursor whose `instance` is missing or names another process counts as none.
+After a broker restart, which a restored backup always involves, the
+revisions up to the relay's cursor may name other changes. Such a poll gets a
+snapshot at once and records nothing, so each relay takes one snapshot per
+broker restart. With `after=N` and the answering process's `instance`, the
+relay says it has applied revision *N*, and the cursor is its acknowledgement: the broker records *N* as the relay's applied
 revision (it only ever rises, and a cursor above the broker's revision is not
 recorded) before anything else. It then holds the request for up to 20 s until
 its revision moves past *N* and answers with a **delta**, the changes after
@@ -1317,6 +1325,7 @@ its revision moves past *N* and answers with a **delta**, the changes after
 ```json
 {
   "lease_sync": 2,
+  "instance": "9f86d081884c7d65",
   "server_time": "2026-10-16T12:05:00Z",
   "revision": 44,
   "leases": [
@@ -1349,7 +1358,9 @@ applies only answers that carry its own. A broker that predates `lease_sync`
 marker, which would otherwise read as a delta and leave revoked credentials
 installed. A relay that gets such an answer, or one with another version,
 applies none of it. It removes every installed lease and registers again, and
-the registration's echo decides whether synchronisation resumes.
+the registration's echo decides whether synchronisation resumes. Such
+renegotiations are spaced: the first runs at once, later ones at most one per
+heartbeat interval, and no lease is installed in between.
 
 A relay advances its cursor only after every xray add and remove of an answer
 succeeded; after a partial result it drops the cursor, and its next poll takes

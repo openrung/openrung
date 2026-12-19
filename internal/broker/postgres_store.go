@@ -246,15 +246,18 @@ CREATE TABLE IF NOT EXISTS user_enrollment_counters (
 -- retired first protocol's flag, which this schema drops. A broker that
 -- predates lease_sync re-creates lease_capable when it starts, so finding the
 -- column means such a broker has run against this database — the first
--- upgrade, or a re-upgrade after a rollback — and every registration that
--- carries either capability is suspect: one recorded under lease_capable, and
--- one whose lease_sync survived a re-registration by that broker, which
--- rewrites the lease token and never touches lease_sync. Each loses its lease
--- token and its lease_sync, so the relay's next heartbeat fails and it
--- registers again in place, negotiating the capability afresh: a relay that
--- speaks lease_sync gets it back, and one that does not removes the leases it
--- installed instead of polling on with them. Registrations that never carried
--- a capability are left alone.
+-- upgrade, or a re-upgrade after a rollback — and no capability it recorded
+-- can be trusted: a row under lease_capable, a row whose lease_sync survived
+-- a re-registration by that broker (it rewrites the lease token and never
+-- touches lease_sync), and a row it inserted for a relay that speaks
+-- lease_sync, which looks like one without any capability (it never names
+-- lease_sync, so the row takes the default). So every identity-bearing direct
+-- registration loses its lease token and its lease_sync: the relay's next
+-- heartbeat fails and it registers again in place, negotiating the capability
+-- afresh. A relay that speaks lease_sync gets it back, and one that does not
+-- removes the leases it installed instead of polling on with them.
+-- Identityless and hub-published registrations negotiate no capability and
+-- are left alone.
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS lease_sync integer NOT NULL DEFAULT 0;
 
@@ -266,7 +269,8 @@ BEGIN
 			AND table_name = 'relay_descriptors' AND column_name = 'lease_capable'
 	) THEN
 		UPDATE relay_descriptors SET lease_token = '', lease_sync = 0
-		WHERE lease_capable OR lease_sync <> 0;
+		WHERE lease_capable OR lease_sync <> 0
+			OR (identity_public_key <> '' AND transport = 'direct');
 		ALTER TABLE relay_descriptors DROP COLUMN lease_capable;
 	END IF;
 END $$;

@@ -124,6 +124,10 @@ type leaseSync struct {
 	// for a snapshot: at session start, after a re-registration, after an
 	// apply that failed, and when the anti-entropy snapshot is due.
 	cursor int64
+	// instance is the broker process that answered at cursor, sent back with
+	// it: a broker that restarted since (another instance) answers with a
+	// snapshot.
+	instance string
 	// snapshotDue is when the next anti-entropy snapshot replaces a delta.
 	snapshotDue time.Time
 	// generation is the leaseSession generation this state belongs to.
@@ -319,10 +323,10 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 	if l.cursor >= 0 && !l.now().Before(l.snapshotDue) {
 		l.cursor = -1
 	}
-	after := l.cursor
+	after, instance := l.cursor, l.instance
 	l.mu.Unlock()
 
-	resp, updated, err := l.broker.PollLeases(ctx, id, token, after)
+	resp, updated, err := l.broker.PollLeases(ctx, id, token, after, instance)
 	if err != nil {
 		return l.handleBrokerError(ctx, "poll", err, changed)
 	}
@@ -356,6 +360,13 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 		// is a broker this relay does not understand.
 		l.logf("lease poll: the broker answered a snapshot request with changes; retrying")
 		return false
+	case resp.Instance != instance:
+		// A delta is only ever relative to the cursor's own broker process;
+		// one from another is not applied, and the next poll takes a
+		// snapshot.
+		l.logf("lease poll: changes from another broker instance; taking a snapshot")
+		l.dropCursor()
+		return false
 	default:
 		ok = l.applyDelta(ctx, resp, now)
 	}
@@ -367,7 +378,7 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 		return false
 	}
 	l.mu.Lock()
-	l.cursor = resp.Revision
+	l.cursor, l.instance = resp.Revision, resp.Instance
 	if resp.Snapshot {
 		l.snapshotDue = now.Add(jitteredSnapshotInterval())
 	}

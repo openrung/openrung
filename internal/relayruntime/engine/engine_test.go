@@ -101,6 +101,31 @@ type fakeBroker struct {
 	// way, with the whole set, no marker and no snapshot flag, after a hold
 	// that ends in the unchanged set rather than 204.
 	legacyLeases bool
+	// legacyPolls answers polls the retired way while registration still
+	// echoes lease_sync: two broker versions behind one address.
+	legacyPolls bool
+	// leaseInstance is the fake broker process's instance; restartLeases
+	// replaces it, as a broker restart does.
+	leaseInstance string
+}
+
+// restartLeases gives the fake broker a new process instance and wakes held
+// polls, as a broker restart does.
+func (f *fakeBroker) restartLeases() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.leaseInstance = fmt.Sprintf("restarted-%d", f.leasePolls)
+	if f.leaseWake != nil {
+		close(f.leaseWake)
+		f.leaseWake = nil
+	}
+}
+
+func (f *fakeBroker) instanceLocked() string {
+	if f.leaseInstance == "" {
+		f.leaseInstance = "fake-1"
+	}
+	return f.leaseInstance
 }
 
 // currentLeaseToken is the token of the latest registration.
@@ -145,7 +170,7 @@ func (f *fakeBroker) driftLeases(entries ...relay.LeaseEntry) {
 // from the set at after to the current set, or a snapshot without a cursor
 // or with one ahead of the revision.
 func (f *fakeBroker) leaseAnswerLocked(after int64) relay.LeaseSyncResponse {
-	resp := relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: []relay.LeaseEntry{}}
+	resp := relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, Instance: f.instanceLocked(), ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: []relay.LeaseEntry{}}
 	if after < 0 || after > f.leaseRevision {
 		resp.Snapshot = true
 		resp.Leases = append(resp.Leases, f.leaseSet...)
@@ -239,6 +264,10 @@ func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 			after = parsed
 		}
 		f.mu.Lock()
+		// A cursor another broker process handed out counts as none.
+		if after >= 0 && r.URL.Query().Get("instance") != f.instanceLocked() && !f.legacyLeases && !f.legacyPolls {
+			after = -1
+		}
 		f.leasePolls++
 		f.leaseBearers = append(f.leaseBearers, bearer)
 		f.leaseAfters = append(f.leaseAfters, after)
@@ -277,7 +306,7 @@ func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 			}
 		}
 		f.mu.Lock()
-		if f.legacyLeases {
+		if f.legacyLeases || f.legacyPolls {
 			resp := relay.LeaseSyncResponse{ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: append([]relay.LeaseEntry{}, f.leaseSet...)}
 			f.leaseAnswers = append(f.leaseAnswers, "legacy")
 			f.mu.Unlock()

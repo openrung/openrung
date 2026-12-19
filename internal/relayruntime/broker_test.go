@@ -527,11 +527,14 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 			if r.Header.Get("Content-Type") != "" || r.ContentLength != 0 {
 				t.Errorf("poll sent a body: %q %d", r.Header.Get("Content-Type"), r.ContentLength)
 			}
+			if after := r.URL.Query().Get("after"); after != "" && r.URL.Query().Get("instance") != "i1" {
+				t.Errorf("a cursor poll did not carry its instance: %s", r.URL.RequestURI())
+			}
 			switch r.URL.Query().Get("after") {
 			case "":
-				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: serverTime, Revision: 7, Snapshot: true, Leases: []relay.LeaseEntry{{ID: "abc", Credential: "uuid", ExpiresAt: serverTime.Add(time.Hour)}}})
+				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, Instance: "i1", ServerTime: serverTime, Revision: 7, Snapshot: true, Leases: []relay.LeaseEntry{{ID: "abc", Credential: "uuid", ExpiresAt: serverTime.Add(time.Hour)}}})
 			case "7":
-				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: serverTime, Revision: 8, Leases: []relay.LeaseEntry{}, Removed: []string{"abc"}})
+				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, Instance: "i1", ServerTime: serverTime, Revision: 8, Leases: []relay.LeaseEntry{}, Removed: []string{"abc"}})
 			default:
 				w.WriteHeader(http.StatusNoContent)
 			}
@@ -545,19 +548,19 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := &BrokerClient{BaseURL: server.URL, Token: "relay-token", HTTPClient: server.Client()}
-	snapshot, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", -1)
+	snapshot, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", -1, "")
 	if err != nil || !changed || snapshot.LeaseSync != relay.LeaseSyncVersion || !snapshot.Snapshot || snapshot.Revision != 7 || len(snapshot.Leases) != 1 || snapshot.Leases[0].ID != "abc" || !snapshot.ServerTime.Equal(serverTime) {
 		t.Fatalf("snapshot poll = %+v, %v, %v", snapshot, changed, err)
 	}
-	delta, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 7)
+	delta, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 7, snapshot.Instance)
 	if err != nil || !changed || delta.Snapshot || delta.Revision != 8 || len(delta.Leases) != 0 || !reflect.DeepEqual(delta.Removed, []string{"abc"}) {
 		t.Fatalf("delta poll = %+v, %v, %v", delta, changed, err)
 	}
-	idle, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 8)
+	idle, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 8, delta.Instance)
 	if err != nil || changed || idle.Revision != 0 || idle.Leases != nil {
 		t.Fatalf("idle poll = %+v, %v, %v", idle, changed, err)
 	}
-	_, _, err = client.PollLeases(context.Background(), "relay_gone", "lease_canonical", 3)
+	_, _, err = client.PollLeases(context.Background(), "relay_gone", "lease_canonical", 3, "i1")
 	if !IsRelayNotFound(err) {
 		t.Fatalf("pruned relay poll error = %v, want IsRelayNotFound", err)
 	}
@@ -570,9 +573,9 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 	defer mu.Unlock()
 	want := []string{
 		"GET /api/v1/relays/relay_canonical/leases",
-		"GET /api/v1/relays/relay_canonical/leases?after=7",
-		"GET /api/v1/relays/relay_canonical/leases?after=8",
-		"GET /api/v1/relays/relay_gone/leases?after=3",
+		"GET /api/v1/relays/relay_canonical/leases?after=7&instance=i1",
+		"GET /api/v1/relays/relay_canonical/leases?after=8&instance=i1",
+		"GET /api/v1/relays/relay_gone/leases?after=3&instance=i1",
 	}
 	if !reflect.DeepEqual(seen, want) {
 		t.Fatalf("requests = %q, want %q", seen, want)

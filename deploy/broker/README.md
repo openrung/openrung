@@ -224,10 +224,11 @@ separate acknowledgement). Supporting both was a deliberate non-goal. That
 has these operational consequences:
 
 - **Per-client credentials pause across the fleet during the rollout.** At
-  its first start, 0.20.0 clears the lease token of every registration
-  recorded with `access_leases`. Each such relay's next heartbeat fails, so
-  it registers again, without the capability, and removes the leases it
-  installed. Until relays run 0.9.0, no relay is lease-capable:
+  its first start, 0.20.0 clears the lease token of every identity-bearing
+  direct registration. Each such relay's next heartbeat fails, so it
+  registers again and negotiates the capability. A relay on 0.8.x or earlier
+  comes back without it and removes the leases it installed; one already on
+  0.9.0 gets `lease_sync`. Until relays run 0.9.0, no relay is lease-capable:
   `POST /api/v1/access` hands out none, and clients connect through the
   public relay list and the relays' shared credentials.
 - **A relay that is never updated stays without per-client credentials** for
@@ -239,7 +240,9 @@ has these operational consequences:
 
 Two broker versions on either side of this change must never serve one
 database at the same time. Stop one before starting the other, in every
-direction.
+direction. Any broker restart makes each lease-capable relay take one
+snapshot of its set: lease answers carry a per-process instance, and a cursor
+from another process is not taken as an acknowledgement.
 
 > **Upgrade to 0.20.0.** Deploy the broker first, then update relays to
 > 0.9.0. A relay registers again when it restarts on the new version and
@@ -257,15 +260,16 @@ direction.
 > Leases already issued stay in the database, which 0.19.x reads unchanged.
 >
 > **Re-upgrade after a rollback.** Stop 0.19.x, then start 0.20.x again.
-> Finding `lease_capable` re-created tells it that an older broker has run.
-> It resets every registration that carries either capability: it clears the
-> lease token, and it zeroes `lease_sync`, because a re-registration through
-> 0.19.x keeps a stale `lease_sync` without having negotiated it. Every such
-> relay fails its next heartbeat and registers again: 0.9.0 relays get
-> `lease_sync` back and start from a snapshot, while 0.8.x relays come back
-> without the capability and remove their leases. Registrations that never
-> carried a capability are untouched, and a restart with no rollback in
-> between resets nothing.
+> Finding `lease_capable` re-created tells it that an older broker has run,
+> so no capability recorded since can be trusted. A re-registration through
+> 0.19.x keeps a stale `lease_sync`, and a fresh registration through it
+> records none for a relay that speaks it. So 0.20.x resets every
+> identity-bearing direct registration, clearing the lease token and zeroing
+> `lease_sync`. Every such relay fails its next heartbeat and registers
+> again: 0.9.0 relays get `lease_sync` back and start from a snapshot, while
+> 0.8.x relays come back without the capability and remove their leases.
+> Identityless and hub-published registrations are untouched, and a restart
+> with no rollback in between resets nothing.
 
 ### Datacenter source classification
 

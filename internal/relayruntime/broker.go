@@ -62,7 +62,9 @@ func (b *BrokerClient) Heartbeat(ctx context.Context, id, leaseToken, clientID s
 // leases. A negative after asks for the whole set at once (the first poll of
 // a session, after a re-registration, or after an apply that failed); the
 // answer is a snapshot. Otherwise after is the revision the relay has fully
-// applied — the broker records it as the relay's acknowledgement — and the
+// applied, with instance the broker process that answered with it — the
+// broker records it as the relay's acknowledgement, unless another process
+// handed it out, which gets a snapshot — and the
 // broker holds the request until its revision moves past after, answering
 // with the changes since then (or a snapshot), or with no update (changed
 // false) when its hold elapses first. The bearer is the registration's lease
@@ -70,10 +72,10 @@ func (b *BrokerClient) Heartbeat(ctx context.Context, id, leaseToken, clientID s
 // legacy identityless row or a registration without the capability yields
 // the 404 that IsRelayNotFound recognizes, so the caller waits for the
 // heartbeat to re-register and retries with the new token.
-func (b *BrokerClient) PollLeases(ctx context.Context, id, leaseToken string, after int64) (resp relay.LeaseSyncResponse, changed bool, err error) {
+func (b *BrokerClient) PollLeases(ctx context.Context, id, leaseToken string, after int64, instance string) (resp relay.LeaseSyncResponse, changed bool, err error) {
 	path := relayHeartbeatPathBase + id + "/leases"
 	if after >= 0 {
-		path += "?after=" + strconv.FormatInt(after, 10)
+		path += "?after=" + strconv.FormatInt(after, 10) + "&instance=" + url.QueryEscape(instance)
 	}
 	status, err := b.do(ctx, http.MethodGet, path, leaseToken, nil, &resp)
 	if err != nil || status == http.StatusNoContent {

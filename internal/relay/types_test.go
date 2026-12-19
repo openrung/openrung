@@ -205,18 +205,18 @@ func TestLeaseCapabilityIsPrivateToRegisterResponse(t *testing.T) {
 	}
 }
 
-// A delta and a snapshot keep their shapes on the wire: lease_sync and leases
-// always appear, snapshot and removed only when set. An answer of the retired
+// A delta and a snapshot keep their shapes on the wire: lease_sync, instance
+// and leases always appear, snapshot and removed only when set. An answer of the retired
 // protocol (the whole set, no marker) decodes with lease_sync 0, which is how
 // a relay tells it from a delta.
 func TestLeaseSyncResponseWireShape(t *testing.T) {
 	at := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
-	snapshot, _ := json.Marshal(LeaseSyncResponse{LeaseSync: LeaseSyncVersion, ServerTime: at, Revision: 3, Snapshot: true, Leases: []LeaseEntry{}})
-	if string(snapshot) != `{"lease_sync":2,"server_time":"2026-10-16T12:00:00Z","revision":3,"snapshot":true,"leases":[]}` {
+	snapshot, _ := json.Marshal(LeaseSyncResponse{LeaseSync: LeaseSyncVersion, Instance: "0123456789abcdef", ServerTime: at, Revision: 3, Snapshot: true, Leases: []LeaseEntry{}})
+	if string(snapshot) != `{"lease_sync":2,"instance":"0123456789abcdef","server_time":"2026-10-16T12:00:00Z","revision":3,"snapshot":true,"leases":[]}` {
 		t.Fatalf("snapshot = %s", snapshot)
 	}
-	delta, _ := json.Marshal(LeaseSyncResponse{LeaseSync: LeaseSyncVersion, ServerTime: at, Revision: 4, Leases: []LeaseEntry{}, Removed: []string{"abc"}})
-	if string(delta) != `{"lease_sync":2,"server_time":"2026-10-16T12:00:00Z","revision":4,"leases":[],"removed":["abc"]}` {
+	delta, _ := json.Marshal(LeaseSyncResponse{LeaseSync: LeaseSyncVersion, Instance: "0123456789abcdef", ServerTime: at, Revision: 4, Leases: []LeaseEntry{}, Removed: []string{"abc"}})
+	if string(delta) != `{"lease_sync":2,"instance":"0123456789abcdef","server_time":"2026-10-16T12:00:00Z","revision":4,"leases":[],"removed":["abc"]}` {
 		t.Fatalf("delta = %s", delta)
 	}
 	var retired LeaseSyncResponse

@@ -630,13 +630,13 @@ func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
 	expiredD.ExpiresAt = at.Add(-time.Second)
 	v := relay.LeaseSyncVersion
 	script := []*relay.LeaseSyncResponse{
-		{LeaseSync: v, ServerTime: at, Revision: 3, Snapshot: true, Leases: []relay.LeaseEntry{a, b, d}},
+		{LeaseSync: v, Instance: "i1", ServerTime: at, Revision: 3, Snapshot: true, Leases: []relay.LeaseEntry{a, b, d}},
 		nil, // 204
-		{LeaseSync: v, ServerTime: at, Revision: 5, Leases: []relay.LeaseEntry{c, expiredD}, Removed: []string{a.ID}},
-		{LeaseSync: v, ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{e}},
-		{LeaseSync: v, ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{b, c, e}},
+		{LeaseSync: v, Instance: "i1", ServerTime: at, Revision: 5, Leases: []relay.LeaseEntry{c, expiredD}, Removed: []string{a.ID}},
+		{LeaseSync: v, Instance: "i1", ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{e}},
+		{LeaseSync: v, Instance: "i1", ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{b, c, e}},
 		nil, // 204 to a snapshot request
-		{LeaseSync: v, ServerTime: at, Revision: 6, Snapshot: true, Leases: []relay.LeaseEntry{b, c, e}},
+		{LeaseSync: v, Instance: "i1", ServerTime: at, Revision: 6, Snapshot: true, Leases: []relay.LeaseEntry{b, c, e}},
 	}
 	var mu sync.Mutex
 	var afters []string
@@ -731,7 +731,7 @@ func TestLeaseSyncRefusesAnswersOfAnotherProtocol(t *testing.T) {
 	b := relay.LeaseEntry{ID: "bbbb", Credential: "11111111-2222-4333-8444-5555555555b2", ExpiresAt: at.Add(time.Hour)}
 	c := relay.LeaseEntry{ID: "cccc", Credential: "11111111-2222-4333-8444-5555555555b3", ExpiresAt: at.Add(time.Hour)}
 	script := []*relay.LeaseSyncResponse{
-		{LeaseSync: relay.LeaseSyncVersion, ServerTime: at, Revision: 1, Snapshot: true, Leases: []relay.LeaseEntry{a, b}},
+		{LeaseSync: relay.LeaseSyncVersion, Instance: "i1", ServerTime: at, Revision: 1, Snapshot: true, Leases: []relay.LeaseEntry{a, b}},
 		// The legacy broker revoked b and added c: its whole set, unmarked.
 		{ServerTime: at, Revision: 2, Leases: []relay.LeaseEntry{a, c}},
 	}
@@ -834,5 +834,116 @@ func TestDirectSessionSurvivesBrokerRollbackAndReUpgrade(t *testing.T) {
 	}
 	if !snapshotOnNew {
 		t.Fatalf("no snapshot on the renegotiated session: answers %v", answers)
+	}
+}
+
+// Two broker versions behind one address: registration confirms lease_sync,
+// polls answer the retired way. Every round renegotiates (each minting a new
+// token and removing the installed leases), so rounds are spaced: the first
+// at once, the rest at most one per heartbeat interval — never as fast as
+// round trips allow.
+func TestDirectSessionSpacesLeaseRenegotiations(t *testing.T) {
+	shortRotation(t, time.Hour)
+	shortLeaseTiming(t)
+	broker := &fakeBroker{leaseCapable: true}
+	users := newRecordingUsers()
+	eng, _ := startRotatingSession(t, broker, users)
+	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
+	eventually(t, 3*time.Second, "the empty set acknowledged", func() bool { return broker.acknowledged(0) })
+
+	broker.mu.Lock()
+	broker.legacyPolls = true
+	broker.mu.Unlock()
+	broker.setLeases(leaseEntry("rrrr", "11111111-2222-4333-8444-5555555555d1", time.Hour))
+	eventually(t, 3*time.Second, "the first renegotiation", func() bool { registers, _, _ := broker.stats(); return registers >= 2 })
+	before, _, _ := broker.stats()
+	const window = time.Second
+	time.Sleep(window)
+	after, _, _ := broker.stats()
+	// The engine's heartbeat interval in startRotatingSession is 50 ms.
+	if limit := int(window/(50*time.Millisecond)) + 3; after-before > limit {
+		t.Fatalf("%d renegotiations in %s, want at most %d (one per heartbeat interval)", after-before, window, limit)
+	}
+	if after == before {
+		t.Fatal("renegotiation stopped while the mismatch persisted")
+	}
+}
+
+// A broker restart (a new process instance) makes the relay's cursor count
+// for nothing: its next poll gets a snapshot, which it applies, and it
+// acknowledges with the new instance — all without registering again.
+func TestDirectSessionTakesASnapshotAfterABrokerRestart(t *testing.T) {
+	shortRotation(t, time.Hour)
+	shortLeaseTiming(t)
+	broker := &fakeBroker{leaseCapable: true}
+	users := newRecordingUsers()
+	eng, _ := startRotatingSession(t, broker, users)
+	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
+	revision := broker.setLeases(leaseEntry("ssss", "11111111-2222-4333-8444-5555555555e1", time.Hour))
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
+	answersBefore := len(broker.answers())
+	broker.mu.Lock()
+	broker.leaseApplied = 0 // the restored state had not recorded it
+	broker.mu.Unlock()
+
+	broker.restartLeases()
+	eventually(t, 3*time.Second, "a snapshot after the restart, acknowledged", func() bool {
+		answers := broker.answers()
+		snapshot := false
+		for _, answer := range answers[answersBefore:] {
+			snapshot = snapshot || answer == "snapshot"
+		}
+		return snapshot && broker.applied() == revision
+	})
+	if eng.Status().RelayID != "relay_1" {
+		t.Fatalf("a broker restart made the relay register again (%s)", eng.Status().RelayID)
+	}
+	if !users.has("11111111-2222-4333-8444-5555555555e1") {
+		t.Fatal("the lease was lost across the broker restart")
+	}
+}
+
+// A delta that answers a cursor with another broker instance is not applied
+// (only a snapshot can answer for a broker that restarted); the next poll
+// takes a snapshot.
+func TestLeaseSyncRefusesDeltasFromAnotherInstance(t *testing.T) {
+	at := time.Now().UTC()
+	a := relay.LeaseEntry{ID: "aaaa", Credential: "11111111-2222-4333-8444-5555555555f1", ExpiresAt: at.Add(time.Hour)}
+	b := relay.LeaseEntry{ID: "bbbb", Credential: "11111111-2222-4333-8444-5555555555f2", ExpiresAt: at.Add(time.Hour)}
+	v := relay.LeaseSyncVersion
+	script := []*relay.LeaseSyncResponse{
+		{LeaseSync: v, Instance: "i1", ServerTime: at, Revision: 1, Snapshot: true, Leases: []relay.LeaseEntry{a}},
+		{LeaseSync: v, Instance: "i2", ServerTime: at, Revision: 2, Leases: []relay.LeaseEntry{b}},
+		{LeaseSync: v, Instance: "i2", ServerTime: at, Revision: 2, Snapshot: true, Leases: []relay.LeaseEntry{a, b}},
+	}
+	var mu sync.Mutex
+	var queries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.RawQuery)
+		next := script[0]
+		script = script[1:]
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(next)
+	}))
+	t.Cleanup(server.Close)
+	users := newRecordingUsers()
+	session := &leaseSession{}
+	session.set("relay_1", "lease_relay_1")
+	syncer := newLeaseSync(&relayruntime.BrokerClient{BaseURL: server.URL}, session, users, time.Hour, func(string, ...any) {})
+	ctx := context.Background()
+	if !syncer.step(ctx) {
+		t.Fatal("snapshot not applied")
+	}
+	if syncer.step(ctx) || users.has(b.Credential) {
+		t.Fatal("a delta from another instance was applied")
+	}
+	if !syncer.step(ctx) || !users.has(b.Credential) {
+		t.Fatal("the snapshot after it was not applied")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"", "after=1&instance=i1", ""}; !reflect.DeepEqual(queries, want) {
+		t.Fatalf("queries = %q, want %q", queries, want)
 	}
 }

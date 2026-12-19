@@ -1771,13 +1771,24 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 	}
 
 	// renegotiateLeases registers again so the broker's echo of lease_sync
-	// decides, afresh, whether this session synchronises leases. Until a
-	// registration goes through, every heartbeat tick retries it in place of
-	// the heartbeat (a registration renews like one), so a broker outage at
-	// the wrong moment cannot leave leases off for good.
+	// decides, afresh, whether this session synchronises leases. The first
+	// renegotiation runs at once; later ones wait until a heartbeat interval
+	// has passed since the last, because each mints a new lease token and
+	// removes the installed leases, and a broker that keeps confirming the
+	// capability while answering polls in another protocol (two versions
+	// behind one address) would otherwise drive a loop as fast as round
+	// trips allow. The syncer stays drained meanwhile, so nothing polls. A
+	// renegotiation that is due or that failed runs on the next heartbeat
+	// tick in place of the heartbeat (a registration renews like one), so a
+	// broker outage at the wrong moment cannot leave leases off for good.
 	renegotiatePending := false
+	var lastRenegotiation time.Time
+	renegotiationDue := func(now time.Time) bool {
+		return lastRenegotiation.IsZero() || now.Sub(lastRenegotiation) >= cfg.HeartbeatInterval
+	}
 	renegotiateLeases := func() {
 		at := time.Now()
+		lastRenegotiation = at
 		if credentials != nil {
 			req.ClientID = credentials.announce(ctx, at)
 			defer credentials.retire(ctx, at)
@@ -1864,9 +1875,13 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		case <-accessRecheckC:
 			recheckAccessHost()
 		case <-leaseRenegotiate:
-			renegotiateLeases()
+			if renegotiationDue(time.Now()) {
+				renegotiateLeases()
+			} else {
+				renegotiatePending = true
+			}
 		case <-heartbeat.C:
-			if renegotiatePending {
+			if renegotiatePending && renegotiationDue(time.Now()) {
 				renegotiateLeases()
 			} else {
 				sendHeartbeat()

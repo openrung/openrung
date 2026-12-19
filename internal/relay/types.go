@@ -495,7 +495,14 @@ const LeaseSyncVersion = 2
 // relay and broker never shortens or extends a lease. Leases carry no user
 // identity: relays only ever see the lease label.
 type LeaseSyncResponse struct {
-	LeaseSync  int          `json:"lease_sync"`
+	LeaseSync int `json:"lease_sync"`
+	// Instance identifies the broker process that answered. A relay sends it
+	// back with its cursor (after=N&instance=…), and a broker treats a
+	// cursor another process handed out as no cursor: it answers with a
+	// snapshot and records nothing, because after a restart — which a
+	// restored backup always involves — the revisions up to N may name other
+	// changes.
+	Instance   string       `json:"instance"`
 	ServerTime time.Time    `json:"server_time"`
 	Revision   int64        `json:"revision"`
 	Snapshot   bool         `json:"snapshot,omitempty"`

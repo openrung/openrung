@@ -46,6 +46,12 @@ func (h *leaseHarness) poll(relayID, token, query string) (*httptest.ResponseRec
 	return rec, resp
 }
 
+// after is the query of a poll whose cursor is revision, handed out by this
+// broker process.
+func (h *leaseHarness) after(revision int64) string {
+	return fmt.Sprintf("?after=%d&instance=%s", revision, h.access.instance)
+}
+
 type pollResult struct {
 	rec     *httptest.ResponseRecorder
 	resp    relay.LeaseSyncResponse
@@ -105,8 +111,8 @@ func TestLeasePollFirstPollIsAnImmediateSnapshotEvenWhenEmpty(t *testing.T) {
 	}
 	// The body always carries a leases array, never null, so relays can
 	// apply it without a nil check.
-	if resp.LeaseSync != relay.LeaseSyncVersion {
-		t.Fatalf("answer carries lease_sync %d, want %d", resp.LeaseSync, relay.LeaseSyncVersion)
+	if resp.LeaseSync != relay.LeaseSyncVersion || resp.Instance != h.access.instance || len(resp.Instance) != 16 {
+		t.Fatalf("answer carries lease_sync %d instance %q, want %d and this process's instance", resp.LeaseSync, resp.Instance, relay.LeaseSyncVersion)
 	}
 	if !strings.Contains(rec.Body.String(), `"leases":[]`) || !strings.Contains(rec.Body.String(), `"snapshot":true`) {
 		t.Fatalf("empty snapshot serialized as %s", rec.Body.String())
@@ -130,7 +136,7 @@ func TestLeasePollFirstPollIsAnImmediateSnapshotEvenWhenEmpty(t *testing.T) {
 
 func TestLeasePollIdleHoldAnswersNoContent(t *testing.T) {
 	h := newLeaseHarness(t)
-	result := <-h.pollAsync("?after=0")
+	result := <-h.pollAsync(h.after(0))
 	if result.rec.Code != http.StatusNoContent || result.elapsed < h.access.pollHold {
 		t.Fatalf("after=0 on an empty set answered in %s with %d, want 204 after a full hold", result.elapsed, result.rec.Code)
 	}
@@ -146,7 +152,7 @@ func TestLeasePollAnswersDeltasAfterTheCursor(t *testing.T) {
 	h := newLeaseHarness(t)
 	u1, u2 := enrollLeaseUser(t, h.store, h.now()), enrollLeaseUser(t, h.store, h.now())
 
-	pending := h.pollAsync("?after=0")
+	pending := h.pollAsync(h.after(0))
 	time.Sleep(50 * time.Millisecond)
 	l1 := h.issue(u1)
 	result := <-pending
@@ -161,7 +167,7 @@ func TestLeasePollAnswersDeltasAfterTheCursor(t *testing.T) {
 	}
 
 	// The next change carries only the lease it touched.
-	pending = h.pollAsync("?after=1")
+	pending = h.pollAsync(h.after(1))
 	time.Sleep(50 * time.Millisecond)
 	l2 := h.issue(u2)
 	result = <-pending
@@ -169,14 +175,14 @@ func TestLeasePollAnswersDeltasAfterTheCursor(t *testing.T) {
 		t.Fatalf("second delta = %d %+v, want only %s", result.rec.Code, result.resp, l2.ID)
 	}
 	// A cursor behind the revision answers at once with everything since.
-	stale := <-h.pollAsync("?after=0")
+	stale := <-h.pollAsync(h.after(0))
 	if stale.elapsed >= h.access.pollHold || stale.resp.Snapshot || stale.resp.Revision != 2 || !equalStrings(entryIDs(stale.resp.Leases), sortedUnique([]string{l1.ID, l2.ID})) {
 		t.Fatalf("stale poll = %+v after %s", stale.resp, stale.elapsed)
 	}
 
 	// Disabling a user through the operational API revokes and wakes; the
 	// revocation arrives as a removal.
-	pending = h.pollAsync("?after=2")
+	pending = h.pollAsync(h.after(2))
 	time.Sleep(50 * time.Millisecond)
 	if rec := h.setStatus(u1.ID, `{"status":"disabled","reason":"test"}`); rec.Code != http.StatusOK {
 		t.Fatalf("disable: %d %s", rec.Code, rec.Body.String())
@@ -191,7 +197,7 @@ func TestLeasePollListsLeasesThatExpiredBeforeDeliveryAsRemoved(t *testing.T) {
 	h := newLeaseHarness(t)
 	lease := h.issue(enrollLeaseUser(t, h.store, h.now()))
 	h.advance(h.access.leaseTTL + time.Second)
-	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=0")
+	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(0))
 	if rec.Code != http.StatusOK || resp.Snapshot || resp.Revision != 1 || len(resp.Leases) != 0 || !equalStrings(resp.Removed, []string{lease.ID}) {
 		t.Fatalf("delta after expiry = %d %+v", rec.Code, resp)
 	}
@@ -203,7 +209,7 @@ func TestLeasePollCursorIsTheAcknowledgement(t *testing.T) {
 
 	applied := h.access.notifier.appliedC(h.relay.ID)
 	defer applied.release()
-	pending := h.pollAsync("?after=1")
+	pending := h.pollAsync(h.after(1))
 	select {
 	case <-applied.C:
 	case <-time.After(h.access.pollHold / 2):
@@ -218,7 +224,7 @@ func TestLeasePollCursorIsTheAcknowledgement(t *testing.T) {
 	// Re-polling at a recorded cursor writes nothing and wakes nobody.
 	again := h.access.notifier.appliedC(h.relay.ID)
 	defer again.release()
-	if result := <-h.pollAsync("?after=1"); result.rec.Code != http.StatusNoContent {
+	if result := <-h.pollAsync(h.after(1)); result.rec.Code != http.StatusNoContent {
 		t.Fatalf("idle re-poll: %d", result.rec.Code)
 	}
 	select {
@@ -232,7 +238,7 @@ func TestLeasePollCursorAheadOfTheRevisionGetsASnapshot(t *testing.T) {
 	h := newLeaseHarness(t)
 	lease := h.issue(enrollLeaseUser(t, h.store, h.now()))
 	started := time.Now()
-	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=5")
+	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(5))
 	if rec.Code != http.StatusOK || time.Since(started) >= h.access.pollHold || !resp.Snapshot || resp.Revision != 1 || !equalStrings(entryIDs(resp.Leases), []string{lease.ID}) {
 		t.Fatalf("cursor ahead of the revision = %d %+v after %s", rec.Code, resp, time.Since(started))
 	}
@@ -242,17 +248,51 @@ func TestLeasePollCursorAheadOfTheRevisionGetsASnapshot(t *testing.T) {
 	}
 }
 
+// A cursor this broker process did not hand out — the relay's cursor from
+// before a restart, which a restored backup always involves — is no
+// acknowledgement, even at or below the current revision: the revisions up
+// to it may name other changes now. The poll gets a snapshot at once and
+// records nothing.
+func TestLeasePollCursorFromAnotherBrokerProcessGetsASnapshot(t *testing.T) {
+	h := newLeaseHarness(t)
+	var leases []string
+	for i := 0; i < 5; i++ {
+		leases = append(leases, h.issue(enrollLeaseUser(t, h.store, h.now())).ID)
+	}
+	started := time.Now()
+	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=4&instance=a-previous-process")
+	if rec.Code != http.StatusOK || time.Since(started) >= h.access.pollHold || !resp.Snapshot || resp.Revision != 5 || !equalStrings(entryIDs(resp.Leases), sortedUnique(leases)) {
+		t.Fatalf("cursor from another process = %d %+v after %s", rec.Code, resp, time.Since(started))
+	}
+	if h.applied() != 0 {
+		t.Fatalf("applied = %d after a cursor from another process", h.applied())
+	}
+	// A cursor with no instance at all is no acknowledgement either.
+	if rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=4"); rec.Code != http.StatusOK || !resp.Snapshot || h.applied() != 0 {
+		t.Fatalf("cursor without an instance = %d %+v, applied %d", rec.Code, resp, h.applied())
+	}
+	// The snapshot hands the relay this process's instance; with it the
+	// cursor counts.
+	if rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(5)); rec.Code != http.StatusNoContent || h.applied() != 5 {
+		t.Fatalf("cursor from this process = %d, applied %d", rec.Code, h.applied())
+	}
+	// Each process mints its own instance.
+	if other := newAccessService(h.store, Config{}); other.instance == h.access.instance {
+		t.Fatal("two broker processes share an instance")
+	}
+}
+
 func TestLeasePollDeltaOverflowGetsASnapshot(t *testing.T) {
 	h := newLeaseHarness(t)
 	h.access.deltaLimit = 1
 	l1 := h.issue(enrollLeaseUser(t, h.store, h.now()))
 	l2 := h.issue(enrollLeaseUser(t, h.store, h.now()))
-	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=0")
+	rec, resp := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(0))
 	if rec.Code != http.StatusOK || !resp.Snapshot || resp.Revision != 2 || !equalStrings(entryIDs(resp.Leases), sortedUnique([]string{l1.ID, l2.ID})) {
 		t.Fatalf("overflowing delta = %d %+v", rec.Code, resp)
 	}
 	// One change fits the limit and stays a delta.
-	rec, resp = h.poll(h.relay.ID, h.relay.LeaseToken, "?after=1")
+	rec, resp = h.poll(h.relay.ID, h.relay.LeaseToken, h.after(1))
 	if rec.Code != http.StatusOK || resp.Snapshot || !equalStrings(entryIDs(resp.Leases), []string{l2.ID}) {
 		t.Fatalf("delta within the limit = %d %+v", rec.Code, resp)
 	}
@@ -264,14 +304,14 @@ func TestLeasePollDeltaOverflowGetsASnapshot(t *testing.T) {
 func TestLeasePollStaleTokenCannotRaiseAppliedAfterReRegistration(t *testing.T) {
 	h := newLeaseHarness(t)
 	h.issue(enrollLeaseUser(t, h.store, h.now()))
-	if rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=1"); rec.Code != http.StatusNoContent || h.applied() != 1 {
+	if rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(1)); rec.Code != http.StatusNoContent || h.applied() != 1 {
 		t.Fatalf("cursor before re-registration: %d, applied %d", rec.Code, h.applied())
 	}
 	again := registerLeaseRelay(t, h.store, 'P', "poll.example.com", h.now())
 	if again.LeaseToken == h.relay.LeaseToken || h.applied() != 0 {
 		t.Fatalf("re-registration: same token %v, applied %d", again.LeaseToken == h.relay.LeaseToken, h.applied())
 	}
-	rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=1")
+	rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(1))
 	if rec.Code != http.StatusNotFound || h.applied() != 0 {
 		t.Fatalf("stale-token poll: %d, applied %d", rec.Code, h.applied())
 	}
@@ -279,7 +319,7 @@ func TestLeasePollStaleTokenCannotRaiseAppliedAfterReRegistration(t *testing.T) 
 	if rec, resp := h.poll(h.relay.ID, again.LeaseToken, ""); rec.Code != http.StatusOK || !resp.Snapshot || len(resp.Leases) != 1 {
 		t.Fatalf("new session snapshot = %d %+v", rec.Code, resp)
 	}
-	if rec, _ := h.poll(h.relay.ID, again.LeaseToken, "?after=1"); rec.Code != http.StatusNoContent || h.applied() != 1 {
+	if rec, _ := h.poll(h.relay.ID, again.LeaseToken, h.after(1)); rec.Code != http.StatusNoContent || h.applied() != 1 {
 		t.Fatalf("new session cursor: %d, applied %d", rec.Code, h.applied())
 	}
 }
@@ -307,7 +347,7 @@ func TestLeasePollRefusesWrongTokenLegacyRowsAndUndeclaredProtocol(t *testing.T)
 		{"malformed relay id", "not-a-relay", h.relay.LeaseToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, query := range []string{"", "?after=0"} {
+			for _, query := range []string{"", h.after(0)} {
 				rec, _ := h.poll(tc.relayID, tc.token, query)
 				if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"relay not found"`) {
 					t.Fatalf("poll%s: %d %s", query, rec.Code, rec.Body.String())
@@ -333,7 +373,7 @@ func TestLeasePollRetainsNoStateForRefusedOrAbandonedRequests(t *testing.T) {
 			t.Fatalf("poll %s: %d", id, rec.Code)
 		}
 	}
-	if rec, _ := h.poll(h.relay.ID, "lease_wrong", "?after=0"); rec.Code != http.StatusNotFound {
+	if rec, _ := h.poll(h.relay.ID, "lease_wrong", h.after(0)); rec.Code != http.StatusNotFound {
 		t.Fatalf("wrong token: %d", rec.Code)
 	}
 	if got := h.access.notifier.waiting(); got != 0 {
@@ -341,14 +381,14 @@ func TestLeasePollRetainsNoStateForRefusedOrAbandonedRequests(t *testing.T) {
 	}
 	// A hold that times out releases its subscription too, and a cancelled
 	// request likewise.
-	if rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, "?after=0"); rec.Code != http.StatusNoContent {
+	if rec, _ := h.poll(h.relay.ID, h.relay.LeaseToken, h.after(0)); rec.Code != http.StatusNoContent {
 		t.Fatalf("held poll: %d", rec.Code)
 	}
 	if got := h.access.notifier.waiting(); got != 0 {
 		t.Fatalf("%d notifier entries after a timed-out hold", got)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/relays/"+h.relay.ID+"/leases?after=0", nil).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/relays/"+h.relay.ID+"/leases"+h.after(0), nil).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer "+h.relay.LeaseToken)
 	done := make(chan struct{})
 	go func() {

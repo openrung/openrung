@@ -853,14 +853,21 @@ func TestPostgresStoreSchemaDropsRelaySessionsIndex(t *testing.T) {
 // a registration recorded under it (lease_capable set, no lease_sync) ends up
 // without the capability and without its lease token, so its relay cannot
 // poll, is handed no leases, and fails its next heartbeat — which makes it
-// register again (and an old relay drain its leases). A registration that was
-// never lease-capable keeps heartbeating. A second migration changes nothing.
+// register again (and an old relay drain its leases). So does an
+// identity-bearing registration recorded without a capability, which may be
+// a lease_sync relay the older broker registered: it gets to negotiate. An
+// identityless registration keeps heartbeating. A second migration changes
+// nothing.
 func TestPostgresStoreSchemaRetiresLeaseCapableColumn(t *testing.T) {
 	store := newTestPostgresStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
 	desc := registerLeaseRelay(t, store, 'R', "r.example.com", now)
 	plain, err := store.Register(signedIdentityRequest(t, identitySeed('S'), func(r *relay.RegisterRequest) { r.PublicHost = "s.example.com" }, now), now, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityless, err := store.Register(validRegisterRequest(), now, 3*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -879,8 +886,11 @@ func TestPostgresStoreSchemaRetiresLeaseCapableColumn(t *testing.T) {
 	if _, err := store.Heartbeat(desc.ID, desc.LeaseToken, volunteerAuth, "", now.Add(time.Second), 3*time.Minute); !errors.Is(err, ErrRelayNotFound) {
 		t.Fatalf("heartbeat of a retired-protocol registration: %v, want ErrRelayNotFound", err)
 	}
-	if _, err := store.Heartbeat(plain.ID, plain.LeaseToken, volunteerAuth, "", now.Add(time.Second), 3*time.Minute); err != nil {
-		t.Fatalf("heartbeat of a registration that never had the capability: %v", err)
+	if _, err := store.Heartbeat(plain.ID, plain.LeaseToken, volunteerAuth, "", now.Add(time.Second), 3*time.Minute); !errors.Is(err, ErrRelayNotFound) {
+		t.Fatalf("heartbeat of an identity-bearing registration without a capability: %v, want ErrRelayNotFound", err)
+	}
+	if _, err := store.Heartbeat(identityless.ID, "", volunteerAuth, "", now.Add(time.Second), 3*time.Minute); err != nil {
+		t.Fatalf("heartbeat of an identityless registration: %v", err)
 	}
 	var columns int
 	if err := store.pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'relay_descriptors' AND column_name = 'lease_capable'`).Scan(&columns); err != nil || columns != 0 {
@@ -928,12 +938,14 @@ func simulateLegacyBroker(t *testing.T, store *PostgresStore, reRegistrations ma
 
 // A rollback to a broker that predates lease_sync and a re-upgrade: the
 // legacy broker re-registers a lease_sync relay (keeping its stale lease_sync)
-// and a relay that declared the retired flag. The re-upgrade's migration
-// resets both, so neither can heartbeat, poll, or be handed leases on what the
-// legacy broker recorded; each renegotiates by registering again, and only
-// the one declaring lease_sync gets the capability back. A registration that
-// never carried a capability keeps heartbeating, and a restart with no
-// rollback in between changes nothing.
+// and a relay that declared the retired flag, and registers a lease_sync
+// relay fresh — a row it inserts without lease_sync, so the row looks like one
+// that never had a capability. The re-upgrade's migration resets every
+// identity-bearing direct registration, so none of them can heartbeat, poll,
+// or be handed leases on what the legacy broker recorded; each renegotiates
+// by registering again, and only those declaring lease_sync get the
+// capability back. An identityless registration keeps heartbeating, and a
+// restart with no rollback in between changes nothing.
 func TestPostgresStoreReUpgradeAfterRollbackRenegotiatesLeaseSync(t *testing.T) {
 	store := newTestPostgresStore(t)
 	ctx := context.Background()
@@ -943,7 +955,7 @@ func TestPostgresStoreReUpgradeAfterRollbackRenegotiatesLeaseSync(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := store.Register(signedIdentityRequest(t, identitySeed('W'), func(r *relay.RegisterRequest) { r.PublicHost = "w.example.com" }, now), now, 3*time.Minute)
+	identityless, err := store.Register(validRegisterRequest(), now, 3*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -959,8 +971,15 @@ func TestPostgresStoreReUpgradeAfterRollbackRenegotiatesLeaseSync(t *testing.T) 
 	}
 
 	// Rollback: the legacy broker re-registers the lease_sync relay (which
-	// sends no access_leases) and the retired-flag relay (which does).
+	// sends no access_leases) and the retired-flag relay (which does), and
+	// registers another lease_sync relay fresh: no capability recorded, and
+	// lease_sync at its default.
 	legacyTokens := simulateLegacyBroker(t, store, map[string]bool{v2.ID: false, v1.ID: true})
+	fresh, err := store.Register(signedIdentityRequest(t, identitySeed('W'), func(r *relay.RegisterRequest) { r.PublicHost = "w.example.com" }, now), now, 3*time.Minute)
+	if err != nil || fresh.LeaseCapable {
+		t.Fatalf("fresh legacy registration: capable %v, %v", fresh.LeaseCapable, err)
+	}
+	legacyTokens[fresh.ID] = fresh.LeaseToken
 	var staleSync int
 	if err := store.pool.QueryRow(ctx, `SELECT lease_sync FROM relay_descriptors WHERE id = $1`, v2.ID).Scan(&staleSync); err != nil || staleSync != relay.LeaseSyncVersion {
 		t.Fatalf("the simulated legacy re-registration did not leave lease_sync stale: %d, %v", staleSync, err)
@@ -971,7 +990,7 @@ func TestPostgresStoreReUpgradeAfterRollbackRenegotiatesLeaseSync(t *testing.T) 
 		t.Fatalf("re-upgrade migrate: %v", err)
 	}
 	at := now.Add(2 * time.Second)
-	for _, desc := range []relay.Descriptor{v2, v1} {
+	for _, desc := range []relay.Descriptor{v2, v1, fresh} {
 		token := legacyTokens[desc.ID]
 		if _, err := store.Heartbeat(desc.ID, token, volunteerAuth, "", at, 3*time.Minute); !errors.Is(err, ErrRelayNotFound) {
 			t.Fatalf("%s heartbeat on the legacy broker's token: %v, want ErrRelayNotFound", desc.ID, err)
@@ -989,12 +1008,15 @@ func TestPostgresStoreReUpgradeAfterRollbackRenegotiatesLeaseSync(t *testing.T) 
 			t.Fatalf("%s is lease-capable on a registration the legacy broker recorded", d.ID)
 		}
 	}
-	if _, err := store.Heartbeat(plain.ID, plain.LeaseToken, volunteerAuth, "", at, 3*time.Minute); err != nil {
-		t.Fatalf("heartbeat of a registration that never had a capability: %v", err)
+	if _, err := store.Heartbeat(identityless.ID, "", volunteerAuth, "", at, 3*time.Minute); err != nil {
+		t.Fatalf("heartbeat of an identityless registration: %v", err)
 	}
 
 	// Renegotiation: each relay registers again with what it speaks.
 	renewed := registerLeaseRelay(t, store, 'T', "t.example.com", at)
+	if renewedFresh := registerLeaseRelay(t, store, 'W', "w.example.com", at); !renewedFresh.LeaseCapable {
+		t.Fatal("the freshly registered lease_sync relay did not get the capability back")
+	}
 	if _, err := store.RelayLeaseChanges(ctx, renewed.ID, renewed.LeaseToken, -1, 10, at); err != nil {
 		t.Fatalf("lease sync after renegotiation: %v", err)
 	}

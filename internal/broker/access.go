@@ -4,6 +4,8 @@ package broker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -33,7 +35,11 @@ type accessService struct {
 	// past it the answer is the whole live set, which maxLeasesPerRelay
 	// bounds, so a delta is never the larger answer.
 	deltaLimit int
-	now        func() time.Time
+	// instance identifies this process in every lease answer; a cursor that
+	// comes back without it was handed out by another process (see
+	// relay.LeaseSyncResponse.Instance).
+	instance string
+	now      func() time.Time
 }
 
 // newAccessService returns nil when the store has no access support, in
@@ -69,8 +75,18 @@ func newAccessService(store RelayStore, cfg Config) *accessService {
 		maxLeasesPerRelay: perRelay,
 		pollHold:          leasePollHold,
 		deltaLimit:        perRelay,
+		instance:          newBrokerInstance(),
 		now:               time.Now,
 	}
+}
+
+// newBrokerInstance mints the random per-process value lease answers carry.
+func newBrokerInstance() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("broker: mint lease sync instance: %v", err))
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // issueLeases issues or extends the user's leases on relayIDs and wakes every
@@ -112,8 +128,9 @@ func leaseBearer(r *http.Request) string {
 // Without `after` the relay has nothing applied (first poll of a session,
 // after a re-registration, or after an apply that failed): answer at once
 // with the whole live set marked as a snapshot, even an empty one at
-// revision 0. With `after=N` the relay has applied revision N, and the cursor
-// is its acknowledgement: record it (waking access requests waiting for the
+// revision 0. A cursor without this process's instance counts as none. With
+// `after=N` the relay has applied revision N, and the cursor is its
+// acknowledgement: record it (waking access requests waiting for the
 // relay to apply), then hold until the revision moves past N and answer with
 // the changes after N — or with a snapshot when N is ahead of the broker or
 // the changes outgrow a snapshot — or answer 204 when the hold elapses with
@@ -137,6 +154,11 @@ func (a *accessService) leasePollHandler() http.HandlerFunc {
 				return
 			}
 			after = parsed
+			// A cursor another broker process handed out is no
+			// acknowledgement: answer as if there were none.
+			if r.URL.Query().Get("instance") != a.instance {
+				after = -1
+			}
 		}
 
 		if after >= 0 {
@@ -196,7 +218,7 @@ func (a *accessService) leasePollHandler() http.HandlerFunc {
 			leaseReadFailed(w, id, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, leaseSyncResponse(changes, now))
+		writeJSON(w, http.StatusOK, leaseSyncResponse(changes, a.instance, now))
 	}
 }
 
@@ -211,12 +233,12 @@ func leaseReadFailed(w http.ResponseWriter, id string, err error) {
 	writeError(w, http.StatusServiceUnavailable, "could not read relay leases")
 }
 
-func leaseSyncResponse(changes RelayLeaseChanges, now time.Time) relay.LeaseSyncResponse {
+func leaseSyncResponse(changes RelayLeaseChanges, instance string, now time.Time) relay.LeaseSyncResponse {
 	entries := make([]relay.LeaseEntry, 0, len(changes.Leases))
 	for _, lease := range changes.Leases {
 		entries = append(entries, relay.LeaseEntry{ID: lease.ID, Credential: lease.Credential, ExpiresAt: lease.ExpiresAt})
 	}
-	return relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: now, Revision: changes.Revision, Snapshot: changes.Snapshot, Leases: entries, Removed: changes.Removed}
+	return relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, Instance: instance, ServerTime: now, Revision: changes.Revision, Snapshot: changes.Snapshot, Leases: entries, Removed: changes.Removed}
 }
 
 // leaseView is the operator-facing lease record: enough to go from a relay
