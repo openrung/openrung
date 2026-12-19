@@ -37,7 +37,8 @@ type accessService struct {
 	deltaLimit int
 	// instance identifies this process in every lease answer; a cursor that
 	// comes back without it was handed out by another process (see
-	// relay.LeaseSyncResponse.Instance).
+	// relay.LeaseSyncResponse.Instance). It is per process, like notifier:
+	// see newBrokerInstance before running more than one broker process.
 	instance string
 	now      func() time.Time
 }
@@ -81,6 +82,10 @@ func newAccessService(store RelayStore, cfg Config) *accessService {
 }
 
 // newBrokerInstance mints the random per-process value lease answers carry.
+// Because it is per process, every restart costs each relay one snapshot, and
+// several processes serving lease polls would refuse each other's cursors (nor
+// do they share leaseNotifier wakeups); deploy/broker/README.md lists what
+// would have to change before running more than one.
 func newBrokerInstance() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {

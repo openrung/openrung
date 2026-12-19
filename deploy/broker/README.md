@@ -240,9 +240,32 @@ has these operational consequences:
 
 Two broker versions on either side of this change must never serve one
 database at the same time. Stop one before starting the other, in every
-direction. Any broker restart makes each lease-capable relay take one
-snapshot of its set: lease answers carry a per-process instance, and a cursor
-from another process is not taken as an acknowledgement.
+direction.
+
+**Lease sync assumes one broker process per database.** The `instance` value
+in lease answers is minted when a broker process starts and is kept only in
+its memory. Relays send it back with their cursor, and a broker refuses a
+cursor that another process handed out. So:
+
+- Every broker restart makes each lease-capable relay take one full snapshot,
+  because its cursor names the previous process.
+- If two or more broker processes serve relay lease polls (behind a load
+  balancer, or blue-green with both live), a relay's cursor is refused
+  whenever its poll lands on a process other than the one that answered it.
+  The poll then falls back to a full snapshot each time, which loses the
+  saving of deltas. The acknowledgement that cursor carries is not recorded
+  until the relay polls the same process again.
+
+Before running several processes, two things would have to change. First,
+the processes would need to share one instance value that still changes
+whenever the database is restored, for example a value stored in the
+database and rotated on restore, or one supplied by configuration. Second,
+the in-process wakeups (`leaseNotifier` in `internal/broker/leases.go`) would
+need to reach every process. Today a lease change committed by one process
+wakes only the polls held by that process; a poll held by another answers
+only when its 20 s hold ends. Likewise, an acknowledgement recorded by one
+process wakes only the access requests waiting in that process; a request
+waiting in another sees it only when its wait runs out.
 
 > **Upgrade to 0.20.0.** Deploy the broker first, then update relays to
 > 0.9.0. A relay registers again when it restarts on the new version and
