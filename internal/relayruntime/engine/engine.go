@@ -214,11 +214,12 @@ type Config struct {
 	// DisableAccessLeases keeps a direct-mode relay off the broker's per-client
 	// credential (access lease) channel. By default a rotating direct-mode
 	// relay declares the capability at registration and, when the broker
-	// echoes it, long-polls the broker for the set of broker-issued per-client
-	// credentials to accept, installs them through the same Xray management
-	// API rotation uses, and acknowledges each applied revision. Leases need
-	// rotation's managed xray, so a static session (rotation off, or an xray
-	// this relay does not run) never declares them. Tunnel mode is untouched.
+	// echoes it, long-polls the broker for changes to the set of
+	// broker-issued per-client credentials to accept, installs them through
+	// the same Xray management API rotation uses, and acknowledges each
+	// applied revision with its next poll. Leases need rotation's managed
+	// xray, so a static session (rotation off, or an xray this relay does not
+	// run) never declares them. Tunnel mode is untouched.
 	DisableAccessLeases bool
 	// DisableUsageStats keeps xray's usage counters off. By default a relay
 	// that manages its xray (see DisableCredentialRotation) counts the
@@ -1528,9 +1529,11 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		NodeClass:        cfg.NodeClass,
 		Transport:        relay.TransportDirect,
 		WSSFronts:        slices.Clone(cfg.WSSFronts),
-		// Per-client credentials ride the managed xray rotation already
-		// drives; a static session has nothing to install them with.
-		AccessLeases: credentials != nil && !cfg.DisableAccessLeases,
+	}
+	// Per-client credentials ride the managed xray rotation already drives;
+	// a static session has nothing to install them with.
+	if credentials != nil && !cfg.DisableAccessLeases {
+		req.LeaseSync = relay.LeaseSyncVersion
 	}
 	// Every register call — initial and after an expired lease — signs a fresh
 	// proof over the final request fields, so the proof never ages out within
@@ -1601,17 +1604,19 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 			e.onlineAt = time.Now()
 		})
 	}
-	// A lease-capable session is online once the broker has confirmed the
-	// relay applied its first lease set (possibly empty): before that ack the
-	// broker would not hand any client a credential for this relay. The
-	// syncer is its own goroutine — its poll blocks for the broker's hold —
-	// and shares the session's (ID, token) through leaseSess, which the
-	// heartbeat refreshes on re-registration. A broker that did not echo the
-	// capability (it predates leases) leaves the session exactly as before.
-	// The decision is re-evaluated after every registration: a broker
-	// upgraded mid-session starts echoing the capability on the next
-	// re-registration and the syncer starts then; one that stops echoing it
-	// ends the syncer, which removes the leases it installed.
+	// A lease-capable session is online once the relay has applied its first
+	// lease set (possibly empty) — a status-only transition: the broker
+	// hands clients a credential for this relay only after the poll that
+	// follows the apply has acknowledged it, and that poll goes out at once.
+	// The syncer is its own goroutine — its poll blocks for the broker's
+	// hold — and shares the session's (ID, token) through leaseSess, which
+	// the heartbeat refreshes on re-registration. A broker that did not echo
+	// the capability (it does not speak this lease sync protocol) leaves the
+	// session serving the shared credential only. The decision is
+	// re-evaluated after every registration: a broker upgraded mid-session
+	// starts echoing the capability on the next re-registration and the
+	// syncer starts then; one that stops echoing it ends the syncer, which
+	// removes the leases it installed.
 	// One lease worker lives for the whole session (started lazily on the
 	// first registration that confirms the capability) and is switched
 	// between synchronising and draining, so a withdrawn capability keeps
@@ -1619,6 +1624,10 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 	// rather than abandoning credentials with their expiry worker gone.
 	var onlineOnce sync.Once
 	leaseSess := &leaseSession{}
+	// leaseRenegotiate carries the syncer's request to register again after
+	// the broker answered a lease poll in another protocol (it was rolled
+	// back or replaced); the heartbeat loop below serves it.
+	leaseRenegotiate := make(chan struct{}, 1)
 	var syncer *leaseSync
 	var stopLeases func()
 	defer func() {
@@ -1632,6 +1641,12 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		if capable && syncer == nil {
 			syncer = newLeaseSync(broker, leaseSess, credentials.users, cfg.HeartbeatInterval, e.logf)
 			syncer.onApplied = func() { onlineOnce.Do(goOnline) }
+			syncer.onMismatch = func() {
+				select {
+				case leaseRenegotiate <- struct{}{}:
+				default:
+				}
+			}
 			leaseCtx, cancelLeases := context.WithCancel(ctx)
 			leaseDone := make(chan struct{})
 			go func() {
@@ -1651,7 +1666,7 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 			syncer.setActive(capable)
 		}
 		if !capable {
-			if req.AccessLeases {
+			if req.LeaseSync != 0 {
 				e.logf("the broker did not confirm access leases; serving the shared credential only")
 			}
 			onlineOnce.Do(goOnline)
@@ -1755,6 +1770,32 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		reRegister(at, "re-register for the access host")
 	}
 
+	// renegotiateLeases registers again so the broker's echo of lease_sync
+	// decides, afresh, whether this session synchronises leases. The first
+	// renegotiation runs at once; later ones wait until a heartbeat interval
+	// has passed since the last, because each mints a new lease token and
+	// removes the installed leases, and a broker that keeps confirming the
+	// capability while answering polls in another protocol (two versions
+	// behind one address) would otherwise drive a loop as fast as round
+	// trips allow. The syncer stays drained meanwhile, so nothing polls. A
+	// renegotiation that is due or that failed runs on the next heartbeat
+	// tick in place of the heartbeat (a registration renews like one), so a
+	// broker outage at the wrong moment cannot leave leases off for good.
+	renegotiatePending := false
+	var lastRenegotiation time.Time
+	renegotiationDue := func(now time.Time) bool {
+		return lastRenegotiation.IsZero() || now.Sub(lastRenegotiation) >= cfg.HeartbeatInterval
+	}
+	renegotiateLeases := func() {
+		at := time.Now()
+		lastRenegotiation = at
+		if credentials != nil {
+			req.ClientID = credentials.announce(ctx, at)
+			defer credentials.retire(ctx, at)
+		}
+		renegotiatePending = !reRegister(at, "re-register to renegotiate lease sync")
+	}
+
 	// One heartbeat, shared by the ticker and the rotation boundary. A rotating
 	// session announces the newest accepted credential, learns which one the
 	// broker now serves, and only then retires the rest — so a credential the
@@ -1833,8 +1874,18 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 			}
 		case <-accessRecheckC:
 			recheckAccessHost()
+		case <-leaseRenegotiate:
+			if renegotiationDue(time.Now()) {
+				renegotiateLeases()
+			} else {
+				renegotiatePending = true
+			}
 		case <-heartbeat.C:
-			sendHeartbeat()
+			if renegotiatePending && renegotiationDue(time.Now()) {
+				renegotiateLeases()
+			} else {
+				sendHeartbeat()
+			}
 		}
 	}
 }

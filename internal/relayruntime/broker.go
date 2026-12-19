@@ -58,27 +58,30 @@ func (b *BrokerClient) Heartbeat(ctx context.Context, id, leaseToken, clientID s
 	return resp, err
 }
 
-// PollLeases fetches the access leases the relay must accept. A negative
-// after asks for the full set immediately (the first poll of a session, or
-// after a re-registration); otherwise the broker holds the request until its
-// revision exceeds after or its hold elapses, answering with the current set
-// either way. The bearer is the registration's lease token, never the
-// registration token. A wrong token, a pruned relay or a legacy identityless
-// row yields the 404 that IsRelayNotFound recognizes, so the caller waits for
-// the heartbeat to re-register and retries with the new token.
-func (b *BrokerClient) PollLeases(ctx context.Context, id, leaseToken string, after int64) (relay.LeaseSyncResponse, error) {
+// PollLeases asks the broker what the relay must change in its access
+// leases. A negative after asks for the whole set at once (the first poll of
+// a session, after a re-registration, or after an apply that failed); the
+// answer is a snapshot. Otherwise after is the revision the relay has fully
+// applied, with instance the broker process that answered with it — the
+// broker records it as the relay's acknowledgement, unless another process
+// handed it out, which gets a snapshot — and the
+// broker holds the request until its revision moves past after, answering
+// with the changes since then (or a snapshot), or with no update (changed
+// false) when its hold elapses first. The bearer is the registration's lease
+// token, never the registration token. A wrong token, a pruned relay, a
+// legacy identityless row or a registration without the capability yields
+// the 404 that IsRelayNotFound recognizes, so the caller waits for the
+// heartbeat to re-register and retries with the new token.
+func (b *BrokerClient) PollLeases(ctx context.Context, id, leaseToken string, after int64, instance string) (resp relay.LeaseSyncResponse, changed bool, err error) {
 	path := relayHeartbeatPathBase + id + "/leases"
 	if after >= 0 {
-		path += "?after=" + strconv.FormatInt(after, 10)
+		path += "?after=" + strconv.FormatInt(after, 10) + "&instance=" + url.QueryEscape(instance)
 	}
-	var resp relay.LeaseSyncResponse
-	err := b.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
-	return resp, err
-}
-
-// AckLeases tells the broker the relay has applied the lease set at revision.
-func (b *BrokerClient) AckLeases(ctx context.Context, id, leaseToken string, revision int64) error {
-	return b.doJSON(ctx, http.MethodPost, relayHeartbeatPathBase+id+"/leases/ack", leaseToken, relay.LeaseAckRequest{Revision: revision}, nil)
+	status, err := b.do(ctx, http.MethodGet, path, leaseToken, nil, &resp)
+	if err != nil || status == http.StatusNoContent {
+		return relay.LeaseSyncResponse{}, false, err
+	}
+	return resp, true, nil
 }
 
 func (b *BrokerClient) postJSON(ctx context.Context, path string, body any, out any) error {
@@ -89,11 +92,17 @@ func (b *BrokerClient) postJSON(ctx context.Context, path string, body any, out 
 // Authorization header) and JSON body (nil sends none), decoding a 2xx body
 // into out when out is non-nil.
 func (b *BrokerClient) doJSON(ctx context.Context, method, path, bearer string, body any, out any) error {
+	_, err := b.do(ctx, method, path, bearer, body, out)
+	return err
+}
+
+// do is doJSON that also reports the 2xx status; a 204 decodes nothing.
+func (b *BrokerClient) do(ctx context.Context, method, path, bearer string, body any, out any) (int, error) {
 	var reader io.Reader
 	if body != nil {
 		payload, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		reader = bytes.NewReader(payload)
 	}
@@ -101,12 +110,12 @@ func (b *BrokerClient) doJSON(ctx context.Context, method, path, bearer string, 
 	requestURL := strings.TrimRight(b.BaseURL, "/") + path
 	if b.RequireSecureTransport {
 		if err := ValidateSecureBrokerURL(requestURL); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, requestURL, reader)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -130,7 +139,7 @@ func (b *BrokerClient) doJSON(ctx context.Context, method, path, bearer string, 
 	httpClient = &noRedirectClient
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 
@@ -144,7 +153,7 @@ func (b *BrokerClient) doJSON(ctx context.Context, method, path, bearer string, 
 		if apiErr.Error == "" {
 			apiErr.Error = resp.Status
 		}
-		return &APIError{
+		return resp.StatusCode, &APIError{
 			Path:       strings.SplitN(path, "?", 2)[0],
 			StatusCode: resp.StatusCode,
 			Message:    apiErr.Error,
@@ -152,13 +161,13 @@ func (b *BrokerClient) doJSON(ctx context.Context, method, path, bearer string, 
 		}
 	}
 
-	if out != nil {
+	if out != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-			return err
+			return resp.StatusCode, err
 		}
 	}
 
-	return nil
+	return resp.StatusCode, nil
 }
 
 // ValidateSecureBrokerURL enforces the secure-transport broker policy on a

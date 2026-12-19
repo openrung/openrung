@@ -204,18 +204,95 @@ revocation lever. The user tables live in the relay database
 (`OPENRUNG_RELAY_STORE=postgres`); the memory store also supports them but
 forgets every user on restart.
 
-Relays that register with the `access_leases` capability (standalone relay
-0.3.0 and later, and the volunteer desktop app on the same engine, in direct
+Relays that register with the `lease_sync` capability (standalone relay
+0.9.0 and later, and the volunteer desktop app on the same engine, in direct
 mode with credential rotation) synchronise broker-issued per-client
-credentials through `GET /api/v1/relays/{id}/leases` and its `ack`
-endpoint; see `docs/api.md`. Those routes need no extra configuration — they
-authenticate with each registration's lease token — and `GET
-/admin/api/leases/{id}` resolves a relay-log label to its user once
+credentials through one long poll, `GET /api/v1/relays/{id}/leases`, whose
+cursor doubles as the acknowledgement; see `docs/api.md`. That route needs no
+extra configuration — it authenticates with each registration's lease token —
+and `GET /admin/api/leases/{id}` resolves a relay-log label to its user once
 `OPENRUNG_API_TOKEN` is set. `OPENRUNG_ACCESS_LEASE_TTL`,
 `OPENRUNG_MAX_LEASES_PER_USER` and `OPENRUNG_MAX_LEASES_PER_RELAY` tune the
-lease lifetime and caps. Deploy the broker before updating relays: the
-capability is recorded at registration, and a relay only starts its syncer
-when the broker echoes it.
+lease lifetime and caps.
+
+### Lease sync upgrade and rollback
+
+Broker 0.20.0 speaks one lease sync protocol, `lease_sync` version 2 (relay
+0.9.0 and later). It does not serve the retired first protocol (the
+`access_leases` flag of relays 0.3.0 to 0.8.x, with a whole-set poll and a
+separate acknowledgement). Supporting both was a deliberate non-goal. That
+has these operational consequences:
+
+- **Per-client credentials pause across the fleet during the rollout.** At
+  its first start, 0.20.0 clears the lease token of every identity-bearing
+  direct registration. Each such relay's next heartbeat fails, so it
+  registers again and negotiates the capability. A relay on 0.8.x or earlier
+  comes back without it and removes the leases it installed; one already on
+  0.9.0 gets `lease_sync`. Until relays run 0.9.0, no relay is lease-capable:
+  `POST /api/v1/access` hands out none, and clients connect through the
+  public relay list and the relays' shared credentials.
+- **A relay that is never updated stays without per-client credentials** for
+  as long as it runs a version before 0.9.0. That includes volunteer relays
+  and volunteer desktop builds on the older engine. It keeps serving the
+  shared credential.
+- **Disabling a user still works** throughout: no relay holds a lease that
+  the broker can no longer revoke.
+
+Two broker versions on either side of this change must never serve one
+database at the same time. Stop one before starting the other, in every
+direction.
+
+**Lease sync assumes one broker process per database.** The `instance` value
+in lease answers is minted when a broker process starts and is kept only in
+its memory. Relays send it back with their cursor, and a broker refuses a
+cursor that another process handed out. So:
+
+- Every broker restart makes each lease-capable relay take one full snapshot,
+  because its cursor names the previous process.
+- If two or more broker processes serve relay lease polls (behind a load
+  balancer, or blue-green with both live), a relay's cursor is refused
+  whenever its poll lands on a process other than the one that answered it.
+  The poll then falls back to a full snapshot each time, which loses the
+  saving of deltas. The acknowledgement that cursor carries is not recorded
+  until the relay polls the same process again.
+
+Before running several processes, two things would have to change. First,
+the processes would need to share one instance value that still changes
+whenever the database is restored, for example a value stored in the
+database and rotated on restore, or one supplied by configuration. Second,
+the in-process wakeups (`leaseNotifier` in `internal/broker/leases.go`) would
+need to reach every process. Today a lease change committed by one process
+wakes only the polls held by that process; a poll held by another answers
+only when its 20 s hold ends. Likewise, an acknowledgement recorded by one
+process wakes only the access requests waiting in that process; a request
+waiting in another sees it only when its wait runs out.
+
+> **Upgrade to 0.20.0.** Deploy the broker first, then update relays to
+> 0.9.0. A relay registers again when it restarts on the new version and
+> negotiates `lease_sync`. Its first poll takes a snapshot, and leases flow
+> once it acknowledges it. No manual database step is needed.
+>
+> **Roll back to 0.19.x.** Stop 0.20.x, then start 0.19.x. On its start
+> 0.19.x re-creates `lease_capable`, which is false for every registration,
+> so it hands out no leases until relays register with it declaring
+> `access_leases`. Relays on 0.9.0 notice the old protocol on their next poll
+> answer, within one poll hold. They apply none of it, remove every installed
+> lease, register again without the capability and serve the shared
+> credential. To restore per-client credentials under 0.19.x, roll the relays
+> back to 0.8.x too: each re-registers with `access_leases` when it restarts.
+> Leases already issued stay in the database, which 0.19.x reads unchanged.
+>
+> **Re-upgrade after a rollback.** Stop 0.19.x, then start 0.20.x again.
+> Finding `lease_capable` re-created tells it that an older broker has run,
+> so no capability recorded since can be trusted. A re-registration through
+> 0.19.x keeps a stale `lease_sync`, and a fresh registration through it
+> records none for a relay that speaks it. So 0.20.x resets every
+> identity-bearing direct registration, clearing the lease token and zeroing
+> `lease_sync`. Every such relay fails its next heartbeat and registers
+> again: 0.9.0 relays get `lease_sync` back and start from a snapshot, while
+> 0.8.x relays come back without the capability and remove their leases.
+> Identityless and hub-published registrations are untouched, and a restart
+> with no rollback in between resets nothing.
 
 ### Datacenter source classification
 

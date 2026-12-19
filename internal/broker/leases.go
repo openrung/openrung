@@ -19,24 +19,33 @@ import (
 //
 // A lease is one broker-issued, short-lived VLESS credential for one (user,
 // relay) pair. Relays install leases through their Xray management API and
-// learn the set they must accept through an outbound long poll; disabling a
-// user revokes their leases, and the next poll removes the credentials.
+// learn what to change through an outbound long poll; disabling a user
+// revokes their leases, and the next poll removes the credentials.
 //
-// Synchronisation contract (shared by both stores; see the plan in the PR):
+// Synchronisation contract (shared by both stores):
 //   - every change to a relay's desired set — issue, renewal, revocation, cap
 //     eviction — runs in one transaction that locks that relay's
 //     relay_lease_state row, advances its revision by one and stamps the new
-//     revision on every lease it touched;
+//     revision on every lease it touched, revoked ones included: a revoked
+//     row is the tombstone that tells the relay to remove the credential;
 //   - multi-relay writes lock the user first, compute the complete affected
 //     relay set (requested relays and eviction victims' relays), then lock
 //     those state rows in sorted ID order;
-//   - the relay reads the set and the revision in one snapshot, so an ack of
-//     revision N proves every lease with revision ≤ N was in a set the relay
-//     applied;
+//   - a poll answer is read in one snapshot with the revision: either the
+//     relay's whole live set, or every lease stamped after the poll's cursor
+//     (live ones to install, the rest to remove), so a relay that applied the
+//     answer at revision N has applied every change stamped ≤ N, and its
+//     next poll's cursor N is the acknowledgement the broker records;
+//   - expiry is not a revision change: relays expire leases locally, and a
+//     lease that expired before a delta reached the relay is listed as
+//     removed. Tombstones are retained for leaseRetention past their expiry,
+//     far longer than any relay keeps a lease, so pruning one never hides a
+//     removal from a relay still holding the credential;
 //   - relay_lease_state outlives descriptors: Prune and the endpoint-move
 //     delete in Register never touch it, and a registration that mints a new
-//     relay lease token resets applied_revision to 0 so the relay's first poll
-//     re-installs every live lease before any is relied upon.
+//     relay lease token resets applied_revision to 0, so the new session's
+//     first poll takes a snapshot and nothing is relied upon before it
+//     acknowledges one.
 
 const (
 	defaultAccessLeaseTTL = time.Hour
@@ -53,9 +62,9 @@ const (
 	leaseIDBytes = 16
 
 	// leasePollHold is how long GET /api/v1/relays/{id}/leases?after=N waits
-	// for a change before answering with the unchanged set. It sits well
-	// under the broker's 2-minute server timeouts and CloudFront's 30 s origin
-	// timeout (relays talk to the origin directly, but the margin is cheap).
+	// for a change before answering 204. It sits well under the broker's
+	// 2-minute server timeouts and CloudFront's 30 s origin timeout (relays
+	// talk to the origin directly, but the margin is cheap).
 	leasePollHold = 20 * time.Second
 )
 
@@ -94,12 +103,35 @@ func (l Lease) Email() string {
 	return relay.LeaseEmailPrefix + l.ID
 }
 
-// RelayLeaseSet is one consistent snapshot of a relay's desired set.
-type RelayLeaseSet struct {
-	Revision        int64
-	AppliedRevision int64
-	// Leases are the live leases, sorted by ID.
+// RelayLeaseChanges is what one lease poll hands a relay, read in one
+// snapshot with the relay's revision.
+type RelayLeaseChanges struct {
+	Revision int64
+	// Snapshot marks Leases as the relay's whole live set; otherwise Leases
+	// and Removed are the changes after the poll's cursor.
+	Snapshot bool
+	// Leases are live leases, sorted by ID.
 	Leases []Lease
+	// Removed are the IDs, sorted, of leases stamped after the cursor that
+	// are no longer live (revoked, or expired). Empty in a snapshot.
+	Removed []string
+}
+
+// splitLeaseChanges sorts leases stamped after a cursor into the live ones
+// and the IDs of the rest, both sorted by ID.
+func splitLeaseChanges(changed []Lease, now time.Time) ([]Lease, []string) {
+	var live []Lease
+	var removed []string
+	for _, lease := range changed {
+		if lease.Live(now) {
+			live = append(live, lease)
+		} else {
+			removed = append(removed, lease.ID)
+		}
+	}
+	sort.Slice(live, func(i, j int) bool { return live[i].ID < live[j].ID })
+	sort.Strings(removed)
+	return live, removed
 }
 
 // LeaseIssueRequest parameterises IssueLeases.
@@ -150,14 +182,28 @@ type LeaseStore interface {
 	// ErrUserNotFound, ErrUserDisabled and ErrLeaseCapExceeded are the
 	// refusals; nothing changes on any error.
 	IssueLeases(ctx context.Context, req LeaseIssueRequest, now time.Time) (LeaseIssueResult, error)
-	// RelayLeaseSet returns the relay's live leases and its revision in one
-	// snapshot. The lease token must match the relay's current identity-
-	// bearing registration; anything else (unknown relay, wrong token, legacy
-	// identityless row) is ErrRelayNotFound.
-	RelayLeaseSet(ctx context.Context, relayID, leaseToken string, now time.Time) (RelayLeaseSet, error)
-	// AckLeaseRevision records that the relay applied the set at revision;
-	// applied_revision only ever rises. Same guard as RelayLeaseSet.
-	AckLeaseRevision(ctx context.Context, relayID, leaseToken string, revision int64, now time.Time) error
+	// RelayLeaseChanges reads, in one snapshot with the relay's revision,
+	// what a relay that applied revision after must change: every lease
+	// stamped above after, live ones as Leases and the rest as Removed. It
+	// answers with the whole live set and Snapshot set instead when after is
+	// negative (nothing applied yet), above the revision (the store went
+	// back, as after a restored backup), or when more than limit leases
+	// changed; limit must be positive. The lease token must match the relay's current
+	// identity-bearing, lease-capable registration; anything else (unknown
+	// relay, wrong token, legacy identityless row, a registration that did
+	// not declare relay.LeaseSyncVersion) is ErrRelayNotFound.
+	RelayLeaseChanges(ctx context.Context, relayID, leaseToken string, after int64, limit int, now time.Time) (RelayLeaseChanges, error)
+	// RelayLeaseRevision returns the relay's current revision under the same
+	// guard: the cheap read a held poll waits on.
+	RelayLeaseRevision(ctx context.Context, relayID, leaseToken string) (int64, error)
+	// RecordLeaseApplied records applied — a poll's cursor — as the
+	// revision the relay has applied, under the same guard, and returns the
+	// relay's current revision. applied_revision only rises, a cursor above
+	// the current revision (one from before a restored backup) is ignored,
+	// and nothing is written unless the value rises; raised reports a write.
+	// A re-registration's reset of applied_revision is ordered against the
+	// write, so a superseded token's cursor never lands after the reset.
+	RecordLeaseApplied(ctx context.Context, relayID, leaseToken string, applied int64, now time.Time) (revision int64, raised bool, err error)
 	// AppliedLeaseRevisions returns applied_revision per relay (0 for relays
 	// without state).
 	AppliedLeaseRevisions(ctx context.Context, relayIDs []string) (map[string]int64, error)
@@ -219,7 +265,7 @@ func sortedUnique(ids []string) []string {
 	return out
 }
 
-// leaseNotifier wakes long polls and ack waiters in process. It is a hint,
+// leaseNotifier wakes long polls and applied waiters in process. It is a hint,
 // not state: a woken waiter re-reads the store, which is the truth, and a
 // missed wakeup costs at most one poll hold. Entries exist only while someone
 // waits: a subscriber that leaves without a broadcast releases its
@@ -260,7 +306,7 @@ func (n *leaseNotifier) notifyChanged(relayIDs ...string) {
 	broadcast(&n.mu, n.changed, relayIDs)
 }
 
-// appliedC subscribes to the next ack from relayID.
+// appliedC subscribes to the next rise of relayID's applied revision.
 func (n *leaseNotifier) appliedC(relayID string) leaseSubscription {
 	return subscribe(&n.mu, n.applied, relayID)
 }

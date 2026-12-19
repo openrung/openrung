@@ -138,18 +138,24 @@ broker the relay keeps its registration-time credential accepted and
 otherwise behaves as before.
 
 **Access leases (default with rotation).** A rotating direct-mode relay also
-declares the `access_leases` capability at registration. When the broker
-(0.8.0 or later) echoes it, the relay long-polls the broker for the set of
-broker-issued per-client credentials it must accept, installs them through
-the same management API under `lease-<id>` user labels, removes the ones the
-broker revokes or that expire, and acknowledges each applied revision; the
-relay reports itself online once the first set is acknowledged. An operator
+declares the `lease_sync` capability at registration. When the broker
+(0.20.0 or later) echoes it, the relay long-polls the broker for changes to
+the set of broker-issued per-client credentials it must accept, installs them
+through the same management API under `lease-<id>` user labels, removes the
+ones the broker revokes or that expire, and acknowledges each applied revision
+with its next poll; it starts every session with the whole set, follows
+changes after that, and takes the whole set again about once an hour. The
+relay reports itself online once the first set is applied. An operator
 resolves a `lease-<id>` label seen in relay logs through the broker's
 operational API (`GET /admin/api/leases/{id}`). Leases ride rotation's
 managed xray, so `OPENRUNG_CREDENTIAL_ROTATION=off` and `-skip-xray-run`
-leave them off as well, and a broker without lease support leaves the relay
-serving the shared credential only. `OPENRUNG_ACCESS_LEASES=off` disables the
-capability explicitly.
+leave them off as well, and a broker that does not speak the relay's lease
+sync version leaves the relay serving the shared credential only. If the
+broker is rolled back to a version that predates `lease_sync`, the relay
+notices on its next poll answer: it applies none of the answer, removes every
+installed lease, and registers again without the capability. It resumes,
+starting from a snapshot, when an upgraded broker makes it register again.
+`OPENRUNG_ACCESS_LEASES=off` disables the capability explicitly.
 
 ### Usage page
 

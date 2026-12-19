@@ -50,7 +50,7 @@ const descriptorColumns = `
 	identity_public_key,
 	lease_token,
 	wss_fronts,
-	lease_capable,
+	lease_sync,
 	reachable,
 	reachability_checked_at,
 	operator_contact,
@@ -241,8 +241,39 @@ CREATE TABLE IF NOT EXISTS user_enrollment_counters (
 	PRIMARY KEY (source_key, window_name)
 );
 
+-- lease_sync is the lease sync protocol version a registration declared and
+-- the broker accepted (0: not lease-capable). It replaced lease_capable, the
+-- retired first protocol's flag, which this schema drops. A broker that
+-- predates lease_sync re-creates lease_capable when it starts, so finding the
+-- column means such a broker has run against this database — the first
+-- upgrade, or a re-upgrade after a rollback — and no capability it recorded
+-- can be trusted: a row under lease_capable, a row whose lease_sync survived
+-- a re-registration by that broker (it rewrites the lease token and never
+-- touches lease_sync), and a row it inserted for a relay that speaks
+-- lease_sync, which looks like one without any capability (it never names
+-- lease_sync, so the row takes the default). So every identity-bearing direct
+-- registration loses its lease token and its lease_sync: the relay's next
+-- heartbeat fails and it registers again in place, negotiating the capability
+-- afresh. A relay that speaks lease_sync gets it back, and one that does not
+-- removes the leases it installed instead of polling on with them.
+-- Identityless and hub-published registrations negotiate no capability and
+-- are left alone.
 ALTER TABLE relay_descriptors
-	ADD COLUMN IF NOT EXISTS lease_capable boolean NOT NULL DEFAULT false;
+	ADD COLUMN IF NOT EXISTS lease_sync integer NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+	IF EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema()
+			AND table_name = 'relay_descriptors' AND column_name = 'lease_capable'
+	) THEN
+		UPDATE relay_descriptors SET lease_token = '', lease_sync = 0
+		WHERE lease_capable OR lease_sync <> 0
+			OR (identity_public_key <> '' AND transport = 'direct');
+		ALTER TABLE relay_descriptors DROP COLUMN lease_capable;
+	END IF;
+END $$;
 
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS reachable boolean NOT NULL DEFAULT false;
@@ -392,7 +423,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		ID:                id,
 		IdentityPublicKey: req.IdentityPublicKey,
 		LeaseToken:        leaseToken,
-		LeaseCapable:      req.AccessLeases && identityKey != nil,
+		LeaseCapable:      req.LeaseSync == relay.LeaseSyncVersion && identityKey != nil,
 		Label:             req.Label,
 		OperatorContact:   req.OperatorContact,
 		NodeClass:         normalizeNodeClass(req.NodeClass),
@@ -497,7 +528,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			identity_public_key,
 			lease_token,
 			wss_fronts,
-			lease_capable,
+			lease_sync,
 			operator_contact,
 			access_host
 		) VALUES (
@@ -534,7 +565,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			identity_public_key = EXCLUDED.identity_public_key,
 			lease_token = EXCLUDED.lease_token,
 			wss_fronts = EXCLUDED.wss_fronts,
-			lease_capable = EXCLUDED.lease_capable,
+			lease_sync = EXCLUDED.lease_sync,
 			operator_contact = EXCLUDED.operator_contact,
 			access_host = EXCLUDED.access_host,
 			reachable = false,
@@ -577,7 +608,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		desc.LeaseToken,
 		wssFrontsJSON,
 		relay.NodeClassFoundation,
-		desc.LeaseCapable,
+		leaseSyncColumn(desc.LeaseCapable),
 		desc.OperatorContact,
 		desc.AccessHost,
 		req.HubAuthorized,
@@ -1400,6 +1431,7 @@ func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observ
 func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 	var desc relay.Descriptor
 	var wssFrontsJSON []byte
+	var leaseSync int
 	var reachabilityCheckedAt, accessReachabilityCheckedAt sql.NullTime
 	err := row.Scan(
 		&desc.ID,
@@ -1433,7 +1465,7 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 		&desc.IdentityPublicKey,
 		&desc.LeaseToken,
 		&wssFrontsJSON,
-		&desc.LeaseCapable,
+		&leaseSync,
 		&desc.Reachable,
 		&reachabilityCheckedAt,
 		&desc.OperatorContact,
@@ -1444,6 +1476,9 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 	if err != nil {
 		return relay.Descriptor{}, err
 	}
+	// Only the protocol this broker serves makes a registration
+	// lease-capable; a row another version recorded stays without it.
+	desc.LeaseCapable = leaseSync == relay.LeaseSyncVersion
 	if reachabilityCheckedAt.Valid {
 		desc.ReachabilityCheckedAt = reachabilityCheckedAt.Time
 	}
@@ -1456,6 +1491,14 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 		}
 	}
 	return desc, nil
+}
+
+// leaseSyncColumn is the lease_sync value recorded for a registration.
+func leaseSyncColumn(capable bool) int {
+	if capable {
+		return relay.LeaseSyncVersion
+	}
+	return 0
 }
 
 func positiveInt64(value int64) any {

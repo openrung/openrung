@@ -213,45 +213,76 @@ func (p leaseIssuePlan) victims(eligible map[string]bool) map[string][]Lease {
 }
 
 // leaseRelayAuthorizedLocked applies the shared guard: the relay must hold an
-// identity-bearing registration whose lease token matches.
+// identity-bearing, lease-capable registration whose lease token matches.
 func (s *Store) leaseRelayAuthorizedLocked(relayID, leaseToken string) bool {
 	desc, ok := s.relays[relayID]
-	if !ok || desc.IdentityPublicKey == "" || desc.LeaseToken == "" {
+	if !ok || desc.IdentityPublicKey == "" || desc.LeaseToken == "" || !desc.LeaseCapable {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(desc.LeaseToken), []byte(leaseToken)) == 1
 }
 
-func (s *Store) RelayLeaseSet(_ context.Context, relayID, leaseToken string, now time.Time) (RelayLeaseSet, error) {
+func (s *Store) RelayLeaseChanges(_ context.Context, relayID, leaseToken string, after int64, limit int, now time.Time) (RelayLeaseChanges, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.leaseRelayAuthorizedLocked(relayID, leaseToken) {
-		return RelayLeaseSet{}, ErrRelayNotFound
+		return RelayLeaseChanges{}, ErrRelayNotFound
 	}
-	var set RelayLeaseSet
+	var changes RelayLeaseChanges
 	if state, ok := s.leaseStates[relayID]; ok {
-		set.Revision, set.AppliedRevision = state.revision, state.applied
+		changes.Revision = state.revision
 	}
-	for _, lease := range s.leases {
-		if lease.RelayID == relayID && lease.Live(now) {
-			set.Leases = append(set.Leases, lease)
+	if after >= 0 && after <= changes.Revision {
+		var changed []Lease
+		for _, lease := range s.leases {
+			if lease.RelayID == relayID && lease.Revision > after {
+				changed = append(changed, lease)
+			}
+		}
+		if len(changed) <= limit {
+			changes.Leases, changes.Removed = splitLeaseChanges(changed, now)
+			return changes, nil
 		}
 	}
-	sort.Slice(set.Leases, func(i, j int) bool { return set.Leases[i].ID < set.Leases[j].ID })
-	return set, nil
+	changes.Snapshot = true
+	for _, lease := range s.leases {
+		if lease.RelayID == relayID && lease.Live(now) {
+			changes.Leases = append(changes.Leases, lease)
+		}
+	}
+	sort.Slice(changes.Leases, func(i, j int) bool { return changes.Leases[i].ID < changes.Leases[j].ID })
+	return changes, nil
 }
 
-func (s *Store) AckLeaseRevision(_ context.Context, relayID, leaseToken string, revision int64, _ time.Time) error {
+func (s *Store) RelayLeaseRevision(_ context.Context, relayID, leaseToken string) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.leaseRelayAuthorizedLocked(relayID, leaseToken) {
+		return 0, ErrRelayNotFound
+	}
+	if state, ok := s.leaseStates[relayID]; ok {
+		return state.revision, nil
+	}
+	return 0, nil
+}
+
+func (s *Store) RecordLeaseApplied(_ context.Context, relayID, leaseToken string, applied int64, _ time.Time) (int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.leaseRelayAuthorizedLocked(relayID, leaseToken) {
-		return ErrRelayNotFound
+		return 0, false, ErrRelayNotFound
 	}
-	state := s.leaseStateLocked(relayID)
-	if revision > state.applied {
-		state.applied = revision
+	state, ok := s.leaseStates[relayID]
+	if !ok {
+		// Revision 0: no cursor can be above what is recorded and still
+		// within the revision.
+		return 0, false, nil
 	}
-	return nil
+	if applied <= state.applied || applied > state.revision {
+		return state.revision, false, nil
+	}
+	state.applied = applied
+	return state.revision, true, nil
 }
 
 func (s *Store) AppliedLeaseRevisions(_ context.Context, relayIDs []string) (map[string]int64, error) {

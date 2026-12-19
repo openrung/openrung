@@ -581,8 +581,8 @@ func TestAccessHostReRegistrationResyncsLeasesImmediately(t *testing.T) {
 	}()
 	defer func() { cancel(); <-done }()
 
-	eventually(t, 5*time.Second, "online with the first session acked", func() bool {
-		return eng.Status().Phase == PhaseOnline && len(broker.ackedRevisions()) >= 1
+	eventually(t, 5*time.Second, "online with the first set acknowledged", func() bool {
+		return eng.Status().Phase == PhaseOnline && len(broker.cursors()) >= 1
 	})
 	// Let the syncer park in a long poll on the first token.
 	time.Sleep(200 * time.Millisecond)
@@ -594,8 +594,8 @@ func TestAccessHostReRegistrationResyncsLeasesImmediately(t *testing.T) {
 	})
 	newToken := func() string { broker.mu.Lock(); defer broker.mu.Unlock(); return broker.currentLeaseToken() }()
 	revision := broker.setLeases(relay.LeaseEntry{ID: "0123456789abcdef0123456789abcdef", Credential: "44444444-2222-4333-8444-555555555555", ExpiresAt: time.Now().Add(time.Hour)})
-	eventually(t, 3*time.Second, "the new session's lease set acked with its own token", func() bool {
-		last, ok := broker.lastAcked()
+	eventually(t, 3*time.Second, "the new session's lease set acknowledged with its own token", func() bool {
+		last, ok := broker.lastCursor()
 		if !ok || last < revision {
 			return false
 		}
@@ -646,8 +646,8 @@ func TestLeaseBackoffEndsOnReRegistration(t *testing.T) {
 		_ = eng.runDirectSession(ctx, &relayruntime.BrokerClient{BaseURL: ts.URL}, eng.cfg, "access-relay", testIdentity, "", directOnlyListenHost)
 	}()
 	defer func() { cancel(); <-done }()
-	eventually(t, 5*time.Second, "online with the first session acked", func() bool {
-		return eng.Status().Phase == PhaseOnline && len(broker.ackedRevisions()) >= 1
+	eventually(t, 5*time.Second, "online with the first set acknowledged", func() bool {
+		return eng.Status().Phase == PhaseOnline && len(broker.cursors()) >= 1
 	})
 
 	// Polls start failing; the syncer falls into its 30-second backoff.
@@ -670,8 +670,8 @@ func TestLeaseBackoffEndsOnReRegistration(t *testing.T) {
 	})
 	newToken := func() string { broker.mu.Lock(); defer broker.mu.Unlock(); return broker.currentLeaseToken() }()
 	revision := broker.setLeases(relay.LeaseEntry{ID: "0123456789abcdef0123456789abcdef", Credential: "44444444-2222-4333-8444-555555555555", ExpiresAt: time.Now().Add(time.Hour)})
-	eventually(t, 3*time.Second, "the new session acked despite the backoff", func() bool {
-		last, ok := broker.lastAcked()
+	eventually(t, 3*time.Second, "the new session acknowledged despite the backoff", func() bool {
+		last, ok := broker.lastCursor()
 		if !ok || last < revision {
 			return false
 		}
