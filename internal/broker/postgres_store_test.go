@@ -904,6 +904,119 @@ func TestPostgresStoreSchemaRetiresLeaseCapableColumn(t *testing.T) {
 	}
 }
 
+// simulateLegacyBroker applies, to the rows named, the writes a broker that
+// predates lease_sync makes (checked against broker-v0.19.0): its schema
+// re-creates lease_capable, and its registration upsert mints a new lease
+// token and sets lease_capable from the request's access_leases flag while
+// leaving lease_sync, a column it does not know, as it was.
+func simulateLegacyBroker(t *testing.T, store *PostgresStore, reRegistrations map[string]bool) map[string]string {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.pool.Exec(ctx, `ALTER TABLE relay_descriptors ADD COLUMN IF NOT EXISTS lease_capable boolean NOT NULL DEFAULT false`); err != nil {
+		t.Fatalf("legacy schema: %v", err)
+	}
+	tokens := make(map[string]string, len(reRegistrations))
+	for id, accessLeases := range reRegistrations {
+		token := "lease_legacy_" + id
+		if _, err := store.pool.Exec(ctx, `UPDATE relay_descriptors SET lease_token = $2, lease_capable = $3 WHERE id = $1`, id, token, accessLeases); err != nil {
+			t.Fatalf("legacy re-registration of %s: %v", id, err)
+		}
+		tokens[id] = token
+	}
+	return tokens
+}
+
+// A rollback to a broker that predates lease_sync and a re-upgrade: the
+// legacy broker re-registers a lease_sync relay (keeping its stale lease_sync)
+// and a relay that declared the retired flag. The re-upgrade's migration
+// resets both, so neither can heartbeat, poll, or be handed leases on what the
+// legacy broker recorded; each renegotiates by registering again, and only
+// the one declaring lease_sync gets the capability back. A registration that
+// never carried a capability keeps heartbeating, and a restart with no
+// rollback in between changes nothing.
+func TestPostgresStoreReUpgradeAfterRollbackRenegotiatesLeaseSync(t *testing.T) {
+	store := newTestPostgresStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	v2 := registerLeaseRelay(t, store, 'T', "t.example.com", now)
+	v1, err := store.Register(signedIdentityRequest(t, identitySeed('U'), func(r *relay.RegisterRequest) { r.PublicHost = "u.example.com" }, now), now, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := store.Register(signedIdentityRequest(t, identitySeed('W'), func(r *relay.RegisterRequest) { r.PublicHost = "w.example.com" }, now), now, 3*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A restart with no legacy broker in between keeps every registration.
+	if err := store.migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := store.Heartbeat(v2.ID, v2.LeaseToken, volunteerAuth, "", now.Add(time.Second), 3*time.Minute); err != nil {
+		t.Fatalf("heartbeat after a plain restart: %v", err)
+	}
+	if _, err := store.RelayLeaseRevision(ctx, v2.ID, v2.LeaseToken); err != nil {
+		t.Fatalf("lease sync after a plain restart: %v", err)
+	}
+
+	// Rollback: the legacy broker re-registers the lease_sync relay (which
+	// sends no access_leases) and the retired-flag relay (which does).
+	legacyTokens := simulateLegacyBroker(t, store, map[string]bool{v2.ID: false, v1.ID: true})
+	var staleSync int
+	if err := store.pool.QueryRow(ctx, `SELECT lease_sync FROM relay_descriptors WHERE id = $1`, v2.ID).Scan(&staleSync); err != nil || staleSync != relay.LeaseSyncVersion {
+		t.Fatalf("the simulated legacy re-registration did not leave lease_sync stale: %d, %v", staleSync, err)
+	}
+
+	// Re-upgrade.
+	if err := store.migrate(ctx); err != nil {
+		t.Fatalf("re-upgrade migrate: %v", err)
+	}
+	at := now.Add(2 * time.Second)
+	for _, desc := range []relay.Descriptor{v2, v1} {
+		token := legacyTokens[desc.ID]
+		if _, err := store.Heartbeat(desc.ID, token, volunteerAuth, "", at, 3*time.Minute); !errors.Is(err, ErrRelayNotFound) {
+			t.Fatalf("%s heartbeat on the legacy broker's token: %v, want ErrRelayNotFound", desc.ID, err)
+		}
+		if _, err := store.RelayLeaseRevision(ctx, desc.ID, token); !errors.Is(err, ErrRelayNotFound) {
+			t.Fatalf("%s polled on the legacy broker's token: %v", desc.ID, err)
+		}
+	}
+	listed, err := store.List(at, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range listed {
+		if d.LeaseCapable {
+			t.Fatalf("%s is lease-capable on a registration the legacy broker recorded", d.ID)
+		}
+	}
+	if _, err := store.Heartbeat(plain.ID, plain.LeaseToken, volunteerAuth, "", at, 3*time.Minute); err != nil {
+		t.Fatalf("heartbeat of a registration that never had a capability: %v", err)
+	}
+
+	// Renegotiation: each relay registers again with what it speaks.
+	renewed := registerLeaseRelay(t, store, 'T', "t.example.com", at)
+	if _, err := store.RelayLeaseChanges(ctx, renewed.ID, renewed.LeaseToken, -1, 10, at); err != nil {
+		t.Fatalf("lease sync after renegotiation: %v", err)
+	}
+	if applied, _ := store.AppliedLeaseRevisions(ctx, []string{renewed.ID}); applied[renewed.ID] != 0 {
+		t.Fatalf("applied after renegotiation = %d, want 0", applied[renewed.ID])
+	}
+	retired, err := store.Register(signedIdentityRequest(t, identitySeed('U'), func(r *relay.RegisterRequest) { r.PublicHost = "u.example.com" }, at), at, 3*time.Minute)
+	if err != nil || retired.LeaseCapable {
+		t.Fatalf("retired-flag relay after renegotiation: capable %v, %v", retired.LeaseCapable, err)
+	}
+	// A further restart keeps the renegotiated capability.
+	if err := store.migrate(ctx); err != nil {
+		t.Fatalf("migrate after renegotiation: %v", err)
+	}
+	if _, err := store.Heartbeat(renewed.ID, renewed.LeaseToken, volunteerAuth, "", at.Add(time.Second), 3*time.Minute); err != nil {
+		t.Fatalf("heartbeat after renegotiation and restart: %v", err)
+	}
+	if _, err := store.RelayLeaseRevision(ctx, renewed.ID, renewed.LeaseToken); err != nil {
+		t.Fatalf("lease sync after renegotiation and restart: %v", err)
+	}
+}
+
 func TestPostgresStoreDuplicateEndpointReplacesOldDescriptor(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
 	store := newTestPostgresStore(t)

@@ -243,11 +243,18 @@ CREATE TABLE IF NOT EXISTS user_enrollment_counters (
 
 -- lease_sync is the lease sync protocol version a registration declared and
 -- the broker accepted (0: not lease-capable). It replaced lease_capable, the
--- retired first protocol's flag. The column goes once, and with it every
--- registration recorded under it loses its lease token: the relay's next
--- heartbeat then fails, so it registers again in place — without the
--- capability unless it speaks lease_sync — and a relay that cannot speak it
--- removes the leases it installed instead of polling on with them.
+-- retired first protocol's flag, which this schema drops. A broker that
+-- predates lease_sync re-creates lease_capable when it starts, so finding the
+-- column means such a broker has run against this database — the first
+-- upgrade, or a re-upgrade after a rollback — and every registration that
+-- carries either capability is suspect: one recorded under lease_capable, and
+-- one whose lease_sync survived a re-registration by that broker, which
+-- rewrites the lease token and never touches lease_sync. Each loses its lease
+-- token and its lease_sync, so the relay's next heartbeat fails and it
+-- registers again in place, negotiating the capability afresh: a relay that
+-- speaks lease_sync gets it back, and one that does not removes the leases it
+-- installed instead of polling on with them. Registrations that never carried
+-- a capability are left alone.
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS lease_sync integer NOT NULL DEFAULT 0;
 
@@ -258,7 +265,8 @@ BEGIN
 		WHERE table_schema = current_schema()
 			AND table_name = 'relay_descriptors' AND column_name = 'lease_capable'
 	) THEN
-		UPDATE relay_descriptors SET lease_token = '' WHERE lease_capable;
+		UPDATE relay_descriptors SET lease_token = '', lease_sync = 0
+		WHERE lease_capable OR lease_sync <> 0;
 		ALTER TABLE relay_descriptors DROP COLUMN lease_capable;
 	END IF;
 END $$;

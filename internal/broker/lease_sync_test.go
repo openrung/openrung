@@ -105,6 +105,9 @@ func TestLeasePollFirstPollIsAnImmediateSnapshotEvenWhenEmpty(t *testing.T) {
 	}
 	// The body always carries a leases array, never null, so relays can
 	// apply it without a nil check.
+	if resp.LeaseSync != relay.LeaseSyncVersion {
+		t.Fatalf("answer carries lease_sync %d, want %d", resp.LeaseSync, relay.LeaseSyncVersion)
+	}
 	if !strings.Contains(rec.Body.String(), `"leases":[]`) || !strings.Contains(rec.Body.String(), `"snapshot":true`) {
 		t.Fatalf("empty snapshot serialized as %s", rec.Body.String())
 	}
@@ -150,7 +153,7 @@ func TestLeasePollAnswersDeltasAfterTheCursor(t *testing.T) {
 	if result.rec.Code != http.StatusOK || result.elapsed >= h.access.pollHold {
 		t.Fatalf("poll after issue: %d in %s (hold %s)", result.rec.Code, result.elapsed, h.access.pollHold)
 	}
-	if result.resp.Snapshot || result.resp.Revision != 1 || len(result.resp.Leases) != 1 || result.resp.Leases[0].ID != l1.ID || result.resp.Leases[0].Credential != l1.Credential || !result.resp.Leases[0].ExpiresAt.Equal(l1.ExpiresAt) || len(result.resp.Removed) != 0 {
+	if result.resp.LeaseSync != relay.LeaseSyncVersion || result.resp.Snapshot || result.resp.Revision != 1 || len(result.resp.Leases) != 1 || result.resp.Leases[0].ID != l1.ID || result.resp.Leases[0].Credential != l1.Credential || !result.resp.Leases[0].ExpiresAt.Equal(l1.ExpiresAt) || len(result.resp.Removed) != 0 {
 		t.Fatalf("woken poll body = %+v, want a delta of lease %+v", result.resp, l1)
 	}
 	if strings.Contains(result.rec.Body.String(), u1.ID) {

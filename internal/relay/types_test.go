@@ -205,16 +205,22 @@ func TestLeaseCapabilityIsPrivateToRegisterResponse(t *testing.T) {
 	}
 }
 
-// A delta and a snapshot keep their shapes on the wire: leases is always an
-// array, snapshot and removed appear only when set.
+// A delta and a snapshot keep their shapes on the wire: lease_sync and leases
+// always appear, snapshot and removed only when set. An answer of the retired
+// protocol (the whole set, no marker) decodes with lease_sync 0, which is how
+// a relay tells it from a delta.
 func TestLeaseSyncResponseWireShape(t *testing.T) {
 	at := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
-	snapshot, _ := json.Marshal(LeaseSyncResponse{ServerTime: at, Revision: 3, Snapshot: true, Leases: []LeaseEntry{}})
-	if string(snapshot) != `{"server_time":"2026-10-16T12:00:00Z","revision":3,"snapshot":true,"leases":[]}` {
+	snapshot, _ := json.Marshal(LeaseSyncResponse{LeaseSync: LeaseSyncVersion, ServerTime: at, Revision: 3, Snapshot: true, Leases: []LeaseEntry{}})
+	if string(snapshot) != `{"lease_sync":2,"server_time":"2026-10-16T12:00:00Z","revision":3,"snapshot":true,"leases":[]}` {
 		t.Fatalf("snapshot = %s", snapshot)
 	}
-	delta, _ := json.Marshal(LeaseSyncResponse{ServerTime: at, Revision: 4, Leases: []LeaseEntry{}, Removed: []string{"abc"}})
-	if string(delta) != `{"server_time":"2026-10-16T12:00:00Z","revision":4,"leases":[],"removed":["abc"]}` {
+	delta, _ := json.Marshal(LeaseSyncResponse{LeaseSync: LeaseSyncVersion, ServerTime: at, Revision: 4, Leases: []LeaseEntry{}, Removed: []string{"abc"}})
+	if string(delta) != `{"lease_sync":2,"server_time":"2026-10-16T12:00:00Z","revision":4,"leases":[],"removed":["abc"]}` {
 		t.Fatalf("delta = %s", delta)
+	}
+	var retired LeaseSyncResponse
+	if err := json.Unmarshal([]byte(`{"server_time":"2026-10-16T12:00:00Z","revision":5,"leases":[{"id":"abc","credential":"uuid","expires_at":"2026-10-16T13:00:00Z"}]}`), &retired); err != nil || retired.LeaseSync != 0 || retired.Snapshot {
+		t.Fatalf("retired-protocol answer decoded as %+v, %v", retired, err)
 	}
 }

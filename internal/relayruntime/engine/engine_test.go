@@ -95,6 +95,12 @@ type fakeBroker struct {
 	// overrides fakeLeaseHold for polls with a current `after`.
 	rejectStaleLeaseTokens bool
 	leaseHold              time.Duration
+	// legacyLeases makes the fake a broker rolled back to the retired
+	// protocol: registration echoes no lease_sync, and a poll — whose token
+	// such a broker never checked against a capability — is answered the old
+	// way, with the whole set, no marker and no snapshot flag, after a hold
+	// that ends in the unchanged set rather than 204.
+	legacyLeases bool
 }
 
 // currentLeaseToken is the token of the latest registration.
@@ -139,7 +145,7 @@ func (f *fakeBroker) driftLeases(entries ...relay.LeaseEntry) {
 // from the set at after to the current set, or a snapshot without a cursor
 // or with one ahead of the revision.
 func (f *fakeBroker) leaseAnswerLocked(after int64) relay.LeaseSyncResponse {
-	resp := relay.LeaseSyncResponse{ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: []relay.LeaseEntry{}}
+	resp := relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: []relay.LeaseEntry{}}
 	if after < 0 || after > f.leaseRevision {
 		resp.Snapshot = true
 		resp.Leases = append(resp.Leases, f.leaseSet...)
@@ -271,6 +277,13 @@ func (f *fakeBroker) leaseHandlers(mux *http.ServeMux) {
 			}
 		}
 		f.mu.Lock()
+		if f.legacyLeases {
+			resp := relay.LeaseSyncResponse{ServerTime: time.Now().UTC(), Revision: f.leaseRevision, Leases: append([]relay.LeaseEntry{}, f.leaseSet...)}
+			f.leaseAnswers = append(f.leaseAnswers, "legacy")
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
 		if after >= 0 && f.leaseRevision == after {
 			f.leaseAnswers = append(f.leaseAnswers, "none")
 			f.mu.Unlock()
@@ -305,7 +318,7 @@ func (f *fakeBroker) handler() http.Handler {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		f.lastRegister = req
 		f.servedClientID = req.ClientID
-		leaseCapable := req.LeaseSync == relay.LeaseSyncVersion && f.leaseCapable
+		leaseCapable := req.LeaseSync == relay.LeaseSyncVersion && f.leaseCapable && !f.legacyLeases
 		// A new lease token is a new session that has applied nothing.
 		f.leaseApplied = 0
 		f.mu.Unlock()

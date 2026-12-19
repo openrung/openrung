@@ -213,16 +213,59 @@ extra configuration â€” it authenticates with each registration's lease token â€
 and `GET /admin/api/leases/{id}` resolves a relay-log label to its user once
 `OPENRUNG_API_TOKEN` is set. `OPENRUNG_ACCESS_LEASE_TTL`,
 `OPENRUNG_MAX_LEASES_PER_USER` and `OPENRUNG_MAX_LEASES_PER_RELAY` tune the
-lease lifetime and caps. Deploy the broker before updating relays: the
-capability is recorded at registration, and a relay only starts its syncer
-when the broker echoes its lease sync version. Relays that predate
-`lease_sync` (they declare the retired `access_leases` flag) register without
-the capability and serve the shared credential only. The first start of
-broker 0.20.0 clears the lease token of every registration recorded with that
-flag, so those relays register again at their next heartbeat and remove the
-leases they installed. Until relays run a version that speaks `lease_sync`,
-no relay is lease-capable and `POST /api/v1/access` hands out none, so
-clients use the public relay list.
+lease lifetime and caps.
+
+### Lease sync upgrade and rollback
+
+Broker 0.20.0 speaks one lease sync protocol, `lease_sync` version 2 (relay
+0.9.0 and later). It does not serve the retired first protocol (the
+`access_leases` flag of relays 0.3.0 to 0.8.x, with a whole-set poll and a
+separate acknowledgement). Supporting both was a deliberate non-goal. That
+has these operational consequences:
+
+- **Per-client credentials pause across the fleet during the rollout.** At
+  its first start, 0.20.0 clears the lease token of every registration
+  recorded with `access_leases`. Each such relay's next heartbeat fails, so
+  it registers again, without the capability, and removes the leases it
+  installed. Until relays run 0.9.0, no relay is lease-capable:
+  `POST /api/v1/access` hands out none, and clients connect through the
+  public relay list and the relays' shared credentials.
+- **A relay that is never updated stays without per-client credentials** for
+  as long as it runs a version before 0.9.0. That includes volunteer relays
+  and volunteer desktop builds on the older engine. It keeps serving the
+  shared credential.
+- **Disabling a user still works** throughout: no relay holds a lease that
+  the broker can no longer revoke.
+
+Two broker versions on either side of this change must never serve one
+database at the same time. Stop one before starting the other, in every
+direction.
+
+> **Upgrade to 0.20.0.** Deploy the broker first, then update relays to
+> 0.9.0. A relay registers again when it restarts on the new version and
+> negotiates `lease_sync`. Its first poll takes a snapshot, and leases flow
+> once it acknowledges it. No manual database step is needed.
+>
+> **Roll back to 0.19.x.** Stop 0.20.x, then start 0.19.x. On its start
+> 0.19.x re-creates `lease_capable`, which is false for every registration,
+> so it hands out no leases until relays register with it declaring
+> `access_leases`. Relays on 0.9.0 notice the old protocol on their next poll
+> answer, within one poll hold. They apply none of it, remove every installed
+> lease, register again without the capability and serve the shared
+> credential. To restore per-client credentials under 0.19.x, roll the relays
+> back to 0.8.x too: each re-registers with `access_leases` when it restarts.
+> Leases already issued stay in the database, which 0.19.x reads unchanged.
+>
+> **Re-upgrade after a rollback.** Stop 0.19.x, then start 0.20.x again.
+> Finding `lease_capable` re-created tells it that an older broker has run.
+> It resets every registration that carries either capability: it clears the
+> lease token, and it zeroes `lease_sync`, because a re-registration through
+> 0.19.x keeps a stale `lease_sync` without having negotiated it. Every such
+> relay fails its next heartbeat and registers again: 0.9.0 relays get
+> `lease_sync` back and start from a snapshot, while 0.8.x relays come back
+> without the capability and remove their leases. Registrations that never
+> carried a capability are untouched, and a restart with no rollback in
+> between resets nothing.
 
 ### Datacenter source classification
 

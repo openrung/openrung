@@ -216,7 +216,7 @@ func leaseSyncResponse(changes RelayLeaseChanges, now time.Time) relay.LeaseSync
 	for _, lease := range changes.Leases {
 		entries = append(entries, relay.LeaseEntry{ID: lease.ID, Credential: lease.Credential, ExpiresAt: lease.ExpiresAt})
 	}
-	return relay.LeaseSyncResponse{ServerTime: now, Revision: changes.Revision, Snapshot: changes.Snapshot, Leases: entries, Removed: changes.Removed}
+	return relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: now, Revision: changes.Revision, Snapshot: changes.Snapshot, Leases: entries, Removed: changes.Removed}
 }
 
 // leaseView is the operator-facing lease record: enough to go from a relay

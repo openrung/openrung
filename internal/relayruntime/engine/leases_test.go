@@ -628,14 +628,15 @@ func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
 	e := entry("eeee", "11111111-2222-4333-8444-5555555555a5", time.Hour)
 	expiredD := d
 	expiredD.ExpiresAt = at.Add(-time.Second)
+	v := relay.LeaseSyncVersion
 	script := []*relay.LeaseSyncResponse{
-		{ServerTime: at, Revision: 3, Snapshot: true, Leases: []relay.LeaseEntry{a, b, d}},
+		{LeaseSync: v, ServerTime: at, Revision: 3, Snapshot: true, Leases: []relay.LeaseEntry{a, b, d}},
 		nil, // 204
-		{ServerTime: at, Revision: 5, Leases: []relay.LeaseEntry{c, expiredD}, Removed: []string{a.ID}},
-		{ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{e}},
-		{ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{b, c, e}},
+		{LeaseSync: v, ServerTime: at, Revision: 5, Leases: []relay.LeaseEntry{c, expiredD}, Removed: []string{a.ID}},
+		{LeaseSync: v, ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{e}},
+		{LeaseSync: v, ServerTime: at, Revision: 6, Leases: []relay.LeaseEntry{b, c, e}},
 		nil, // 204 to a snapshot request
-		{ServerTime: at, Revision: 6, Snapshot: true, Leases: []relay.LeaseEntry{b, c, e}},
+		{LeaseSync: v, ServerTime: at, Revision: 6, Snapshot: true, Leases: []relay.LeaseEntry{b, c, e}},
 	}
 	var mu sync.Mutex
 	var afters []string
@@ -657,6 +658,7 @@ func TestLeaseSyncCursorFollowsOnlyFullyAppliedAnswers(t *testing.T) {
 	session := &leaseSession{}
 	session.set("relay_1", "lease_relay_1")
 	syncer := newLeaseSync(&relayruntime.BrokerClient{BaseURL: server.URL}, session, users, time.Hour, func(string, ...any) {})
+	syncer.setActive(true)
 	announced := 0
 	syncer.onApplied = func() { announced++ }
 	installed := func() []string {
@@ -716,5 +718,121 @@ func TestJitteredSnapshotIntervalStaysWithinAQuarter(t *testing.T) {
 	}
 	if len(seen) < 2 {
 		t.Fatal("the interval is not jittered")
+	}
+}
+
+// An answer without this relay's lease_sync marker — what a broker rolled
+// back to the retired protocol sends: its whole set, no snapshot flag — is
+// never applied, not even as the delta it would read as. The syncer switches
+// to draining at once and asks the session to register again.
+func TestLeaseSyncRefusesAnswersOfAnotherProtocol(t *testing.T) {
+	at := time.Now().UTC()
+	a := relay.LeaseEntry{ID: "aaaa", Credential: "11111111-2222-4333-8444-5555555555b1", ExpiresAt: at.Add(time.Hour)}
+	b := relay.LeaseEntry{ID: "bbbb", Credential: "11111111-2222-4333-8444-5555555555b2", ExpiresAt: at.Add(time.Hour)}
+	c := relay.LeaseEntry{ID: "cccc", Credential: "11111111-2222-4333-8444-5555555555b3", ExpiresAt: at.Add(time.Hour)}
+	script := []*relay.LeaseSyncResponse{
+		{LeaseSync: relay.LeaseSyncVersion, ServerTime: at, Revision: 1, Snapshot: true, Leases: []relay.LeaseEntry{a, b}},
+		// The legacy broker revoked b and added c: its whole set, unmarked.
+		{ServerTime: at, Revision: 2, Leases: []relay.LeaseEntry{a, c}},
+	}
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		next := script[0]
+		script = script[1:]
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(next)
+	}))
+	t.Cleanup(server.Close)
+
+	users := newRecordingUsers()
+	session := &leaseSession{}
+	session.set("relay_1", "lease_relay_1")
+	syncer := newLeaseSync(&relayruntime.BrokerClient{BaseURL: server.URL}, session, users, time.Hour, func(string, ...any) {})
+	syncer.setActive(true)
+	mismatches := 0
+	syncer.onMismatch = func() { mismatches++ }
+	ctx := context.Background()
+	if !syncer.step(ctx) || len(users.leaseEmails()) != 2 {
+		t.Fatalf("snapshot: installed %v", users.leaseEmails())
+	}
+	if syncer.step(ctx) {
+		t.Fatal("an unmarked answer counted as applied")
+	}
+	if users.has(c.Credential) {
+		t.Fatal("an unmarked answer's lease was installed")
+	}
+	if mismatches != 1 || syncer.isActive() {
+		t.Fatalf("after the mismatch: %d renegotiation requests, active %v", mismatches, syncer.isActive())
+	}
+	// Draining removes every installed lease, the revoked one included.
+	if !syncer.removeAll(ctx) || len(users.leaseEmails()) != 0 {
+		t.Fatalf("drain left %v installed", users.leaseEmails())
+	}
+}
+
+// A broker rolled back to the retired protocol, then upgraded again. On the
+// rollback the relay's next poll gets an unmarked whole-set answer: it
+// applies none of it, removes every lease — the one the legacy broker revoked
+// included — registers again, and with no lease_sync echo stops polling.
+// When the upgraded broker makes it register again (the re-upgrade clears
+// the token the legacy broker minted), the capability is renegotiated and
+// synchronisation resumes with a snapshot.
+func TestDirectSessionSurvivesBrokerRollbackAndReUpgrade(t *testing.T) {
+	shortRotation(t, time.Hour)
+	shortLeaseTiming(t)
+	broker := &fakeBroker{leaseCapable: true}
+	users := newRecordingUsers()
+	eng, _ := startRotatingSession(t, broker, users)
+	eventually(t, 5*time.Second, "online", func() bool { return eng.Status().Phase == PhaseOnline })
+	kept := leaseEntry("pppp", "11111111-2222-4333-8444-5555555555c1", time.Hour)
+	revoked := leaseEntry("qqqq", "11111111-2222-4333-8444-5555555555c2", time.Hour)
+	revision := broker.setLeases(kept, revoked)
+	eventually(t, 3*time.Second, "installed", func() bool { return broker.acknowledged(revision) })
+
+	// Rollback; the legacy broker then revokes one lease.
+	broker.mu.Lock()
+	broker.legacyLeases = true
+	broker.mu.Unlock()
+	legacyRevision := broker.setLeases(kept)
+	eventually(t, 5*time.Second, "renegotiated with the legacy broker", func() bool { return eng.Status().RelayID == "relay_2" })
+	eventually(t, 3*time.Second, "every lease removed", func() bool { return len(users.leaseEmails()) == 0 })
+	if users.has(revoked.Credential) {
+		t.Fatal("the revoked credential stayed installed")
+	}
+	_, _, registered := broker.stats()
+	if registered.LeaseSync != relay.LeaseSyncVersion {
+		t.Fatal("the renegotiating registration did not offer lease_sync")
+	}
+	polls, _ := broker.leaseStats()
+	time.Sleep(300 * time.Millisecond)
+	if after, _ := broker.leaseStats(); after != polls {
+		t.Fatalf("kept polling the legacy broker (%d → %d)", polls, after)
+	}
+	if eng.Status().Phase != PhaseOnline {
+		t.Fatal("the relay went offline instead of serving the shared credential")
+	}
+
+	// Re-upgrade: the broker speaks lease_sync again and the relay's token
+	// was cleared, so its next heartbeat fails and it registers again.
+	broker.mu.Lock()
+	broker.legacyLeases = false
+	broker.notFoundOnce = true
+	broker.mu.Unlock()
+	eventually(t, 5*time.Second, "renegotiated with the upgraded broker", func() bool {
+		_, bearers := broker.leaseStats()
+		return eng.Status().RelayID == "relay_3" && broker.applied() == legacyRevision && len(bearers) > 0 && bearers[len(bearers)-1] == "lease_relay_3"
+	})
+	eventually(t, 3*time.Second, "the broker's set re-installed", func() bool {
+		return users.has(kept.Credential) && !users.has(revoked.Credential)
+	})
+	snapshotOnNew := false
+	answers := broker.answers()
+	_, bearers := broker.leaseStats()
+	for i, answer := range answers {
+		snapshotOnNew = snapshotOnNew || (answer == "snapshot" && bearers[i] == "lease_relay_3")
+	}
+	if !snapshotOnNew {
+		t.Fatalf("no snapshot on the renegotiated session: answers %v", answers)
 	}
 }

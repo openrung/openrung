@@ -1624,6 +1624,10 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 	// rather than abandoning credentials with their expiry worker gone.
 	var onlineOnce sync.Once
 	leaseSess := &leaseSession{}
+	// leaseRenegotiate carries the syncer's request to register again after
+	// the broker answered a lease poll in another protocol (it was rolled
+	// back or replaced); the heartbeat loop below serves it.
+	leaseRenegotiate := make(chan struct{}, 1)
 	var syncer *leaseSync
 	var stopLeases func()
 	defer func() {
@@ -1637,6 +1641,12 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		if capable && syncer == nil {
 			syncer = newLeaseSync(broker, leaseSess, credentials.users, cfg.HeartbeatInterval, e.logf)
 			syncer.onApplied = func() { onlineOnce.Do(goOnline) }
+			syncer.onMismatch = func() {
+				select {
+				case leaseRenegotiate <- struct{}{}:
+				default:
+				}
+			}
 			leaseCtx, cancelLeases := context.WithCancel(ctx)
 			leaseDone := make(chan struct{})
 			go func() {
@@ -1760,6 +1770,21 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 		reRegister(at, "re-register for the access host")
 	}
 
+	// renegotiateLeases registers again so the broker's echo of lease_sync
+	// decides, afresh, whether this session synchronises leases. Until a
+	// registration goes through, every heartbeat tick retries it in place of
+	// the heartbeat (a registration renews like one), so a broker outage at
+	// the wrong moment cannot leave leases off for good.
+	renegotiatePending := false
+	renegotiateLeases := func() {
+		at := time.Now()
+		if credentials != nil {
+			req.ClientID = credentials.announce(ctx, at)
+			defer credentials.retire(ctx, at)
+		}
+		renegotiatePending = !reRegister(at, "re-register to renegotiate lease sync")
+	}
+
 	// One heartbeat, shared by the ticker and the rotation boundary. A rotating
 	// session announces the newest accepted credential, learns which one the
 	// broker now serves, and only then retires the rest — so a credential the
@@ -1838,8 +1863,14 @@ func (e *Engine) runDirectSession(ctx context.Context, broker *relayruntime.Brok
 			}
 		case <-accessRecheckC:
 			recheckAccessHost()
+		case <-leaseRenegotiate:
+			renegotiateLeases()
 		case <-heartbeat.C:
-			sendHeartbeat()
+			if renegotiatePending {
+				renegotiateLeases()
+			} else {
+				sendHeartbeat()
+			}
 		}
 	}
 }

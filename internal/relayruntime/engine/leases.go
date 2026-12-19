@@ -111,7 +111,11 @@ type leaseSync struct {
 	// (the point at which the relay is fully online for lease holders: its
 	// next poll acknowledges that set).
 	onApplied func()
-	now       func() time.Time
+	// onMismatch runs when the broker answered a poll in a protocol this
+	// relay does not speak; the session re-registers, and the registration's
+	// echo decides whether synchronisation resumes. Must not block.
+	onMismatch func()
+	now        func() time.Time
 
 	mu        sync.Mutex
 	installed map[string]installedLease // by lease ID
@@ -322,6 +326,10 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 	if err != nil {
 		return l.handleBrokerError(ctx, "poll", err, changed)
 	}
+	if updated && resp.LeaseSync != relay.LeaseSyncVersion {
+		l.protocolMismatch(resp.LeaseSync)
+		return false
+	}
 	if !updated {
 		if after < 0 {
 			// A snapshot request is always answered with a snapshot; "no
@@ -370,6 +378,23 @@ func (l *leaseSync) cycle(ctx context.Context, id, token string, generation uint
 		l.onApplied()
 	}
 	return true
+}
+
+// protocolMismatch handles an answer in a protocol this relay does not
+// speak — typically a broker rolled back to the retired one, whose whole-set
+// answer would read as a delta and leave revoked credentials installed. The
+// answer is not applied. The syncer stops trusting the broker at once: it
+// switches to draining, so every installed lease is removed even if the
+// broker stays unreachable, and asks the session to register again. The
+// echo of that registration decides what follows: a broker that confirms
+// this relay's version turns synchronisation back on (with a snapshot); any
+// other leaves it off.
+func (l *leaseSync) protocolMismatch(version int) {
+	l.logf("lease poll: the broker answered with lease sync version %d, not %d; removing installed leases and registering again", version, relay.LeaseSyncVersion)
+	l.setActive(false)
+	if l.onMismatch != nil {
+		l.onMismatch()
+	}
 }
 
 // jitteredSnapshotInterval is leaseSnapshotInterval ± up to a quarter, so

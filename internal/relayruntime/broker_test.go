@@ -529,9 +529,9 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 			}
 			switch r.URL.Query().Get("after") {
 			case "":
-				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{ServerTime: serverTime, Revision: 7, Snapshot: true, Leases: []relay.LeaseEntry{{ID: "abc", Credential: "uuid", ExpiresAt: serverTime.Add(time.Hour)}}})
+				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: serverTime, Revision: 7, Snapshot: true, Leases: []relay.LeaseEntry{{ID: "abc", Credential: "uuid", ExpiresAt: serverTime.Add(time.Hour)}}})
 			case "7":
-				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{ServerTime: serverTime, Revision: 8, Leases: []relay.LeaseEntry{}, Removed: []string{"abc"}})
+				writeBrokerJSON(w, http.StatusOK, relay.LeaseSyncResponse{LeaseSync: relay.LeaseSyncVersion, ServerTime: serverTime, Revision: 8, Leases: []relay.LeaseEntry{}, Removed: []string{"abc"}})
 			default:
 				w.WriteHeader(http.StatusNoContent)
 			}
@@ -546,7 +546,7 @@ func TestBrokerClientLeaseSyncRoutes(t *testing.T) {
 
 	client := &BrokerClient{BaseURL: server.URL, Token: "relay-token", HTTPClient: server.Client()}
 	snapshot, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", -1)
-	if err != nil || !changed || !snapshot.Snapshot || snapshot.Revision != 7 || len(snapshot.Leases) != 1 || snapshot.Leases[0].ID != "abc" || !snapshot.ServerTime.Equal(serverTime) {
+	if err != nil || !changed || snapshot.LeaseSync != relay.LeaseSyncVersion || !snapshot.Snapshot || snapshot.Revision != 7 || len(snapshot.Leases) != 1 || snapshot.Leases[0].ID != "abc" || !snapshot.ServerTime.Equal(serverTime) {
 		t.Fatalf("snapshot poll = %+v, %v, %v", snapshot, changed, err)
 	}
 	delta, changed, err := client.PollLeases(context.Background(), "relay_canonical", "lease_canonical", 7)

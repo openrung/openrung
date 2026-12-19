@@ -804,9 +804,13 @@ when the echo names its own version, so a broker that speaks another version
 leaves the relay serving the shared credential alone. The retired
 `access_leases` flag (version 1: the whole set on every answer and a separate
 acknowledgement) is ignored: a relay that sends only it registers without the
-capability. A registration recorded under it loses its lease token when the
-broker first speaks version 2, so its next heartbeat is refused and the relay
-registers again. The capability is private registration state
+capability. When a broker that speaks version 2 starts on a database that a
+broker predating `lease_sync` has run on, it clears the lease token and
+`lease_sync` of every registration carrying either capability. That covers
+the first upgrade and a re-upgrade after a rollback, when the older broker
+may have re-registered a relay while keeping a stale `lease_sync`. Each such
+relay's next heartbeat is refused, and it registers again, negotiating the
+capability afresh. The capability is private registration state
 and never appears in relay lists.
 
 ### Relay usage page
@@ -1288,6 +1292,7 @@ marked `"snapshot": true`, even when empty at revision `0`.
 
 ```json
 {
+  "lease_sync": 2,
   "server_time": "2026-10-16T12:00:00Z",
   "revision": 42,
   "snapshot": true,
@@ -1311,6 +1316,7 @@ its revision moves past *N* and answers with a **delta**, the changes after
 
 ```json
 {
+  "lease_sync": 2,
   "server_time": "2026-10-16T12:05:00Z",
   "revision": 44,
   "leases": [
@@ -1336,6 +1342,14 @@ ahead of its revision (its state went back, as after a restored backup) or
 when more leases changed than a snapshot could hold
 (`OPENRUNG_MAX_LEASES_PER_RELAY`). `after` must be a non-negative integer
 (`400` otherwise).
+
+Every answer carries `lease_sync`, the protocol version (`2`), and a relay
+applies only answers that carry its own. A broker that predates `lease_sync`
+(one rolled back to the retired protocol) answers with its whole set and no
+marker, which would otherwise read as a delta and leave revoked credentials
+installed. A relay that gets such an answer, or one with another version,
+applies none of it. It removes every installed lease and registers again, and
+the registration's echo decides whether synchronisation resumes.
 
 A relay advances its cursor only after every xray add and remove of an answer
 succeeded; after a partial result it drops the cursor, and its next poll takes

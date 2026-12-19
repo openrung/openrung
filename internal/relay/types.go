@@ -480,6 +480,12 @@ const LeaseSyncVersion = 2
 // applied an answer has applied every change up to Revision and polls next
 // with after=Revision.
 //
+// LeaseSync names the protocol of the answer and is always
+// LeaseSyncVersion: a broker that speaks another version (or none, such as
+// one rolled back to the retired protocol, which answers with its whole set
+// and no marker) is detected rather than misread, because a relay applies
+// only answers that carry its own version.
+//
 // With Snapshot set, Leases is the relay's whole live set: install them and
 // remove every lease not listed. Otherwise the answer holds only the changes
 // after the poll's cursor: install Leases (new or extended) and remove
@@ -489,6 +495,7 @@ const LeaseSyncVersion = 2
 // relay and broker never shortens or extends a lease. Leases carry no user
 // identity: relays only ever see the lease label.
 type LeaseSyncResponse struct {
+	LeaseSync  int          `json:"lease_sync"`
 	ServerTime time.Time    `json:"server_time"`
 	Revision   int64        `json:"revision"`
 	Snapshot   bool         `json:"snapshot,omitempty"`
