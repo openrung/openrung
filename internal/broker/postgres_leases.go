@@ -201,10 +201,14 @@ func (s *PostgresStore) RelayLeaseChanges(parent context.Context, relayID, lease
 	}
 	if after >= 0 && after <= changes.Revision {
 		// access_leases_relay_revision_idx serves the range; one row past
-		// the limit is enough to know the delta overflows.
+		// the limit is enough to know the delta overflows. The ORDER BY is
+		// for the planner, not the caller: revisions count per relay, so the
+		// table-wide statistics overestimate the range, and an unordered
+		// LIMIT then reads the whole table instead of the index.
 		changed, err := scanLeases(tx.Query(ctx, `
 			SELECT `+leaseColumns+` FROM access_leases
 			WHERE relay_id = $1 AND revision > $2
+			ORDER BY revision
 			LIMIT $3`, relayID, after, limit+1))
 		if err != nil {
 			return RelayLeaseChanges{}, fmt.Errorf("read relay lease changes: %w", err)
