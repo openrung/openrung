@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -55,6 +56,10 @@ func (ui *UI) MarkHealthy() { ui.updater.MarkHealthy() }
 // proxy from its own environment at startup, so the download names it. TUN
 // mode captures the whole device and needs no proxy.
 func (ui *UI) tunnelProxy(*http.Request) (*url.URL, error) {
+	// Asked again for every request of the download, redirects included.
+	if ui.svc.GetState().Status != vpnservice.StatusConnected {
+		return nil, errors.New("the tunnel is not connected")
+	}
 	if ui.svc.GetTunnelMode().Mode == "tun" {
 		return nil, nil
 	}
