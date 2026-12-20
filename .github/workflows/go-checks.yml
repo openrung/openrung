@@ -373,11 +373,10 @@ jobs:
       # landed on main in case two PRs independently chose the same bump.
       - name: Find comparison commit
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            oldrev="$(git merge-base "$BASE_SHA" HEAD)"
+            oldrev="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
           else
             oldrev="$BEFORE_SHA"
             if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
