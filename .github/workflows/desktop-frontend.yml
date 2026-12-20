@@ -19,6 +19,7 @@ on:
       - "desktop/VERSION"
       - "desktop/wails.json"
       - "LICENSE"
+      - "THIRD_PARTY_NOTICES.md"
       - ".github/workflows/desktop-frontend.yml"
   pull_request:
     paths:
@@ -29,6 +30,7 @@ on:
       - "desktop/VERSION"
       - "desktop/wails.json"
       - "LICENSE"
+      - "THIRD_PARTY_NOTICES.md"
       - ".github/workflows/desktop-frontend.yml"
 
 jobs:
