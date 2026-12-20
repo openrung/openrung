@@ -568,7 +568,7 @@ func TestPostgresStoreLateHeartbeatKeepsNewerSessionOwner(t *testing.T) {
 	if !lastHeartbeatAt.Equal(now.Add(time.Minute)) || terminalAt != nil {
 		t.Fatalf("last heartbeat = %s, terminal = %v, want the newer heartbeat and no terminal", lastHeartbeatAt, terminalAt)
 	}
-	snapshots, _, err := newerStore.metricSnapshots(context.Background(), now.Add(time.Minute))
+	snapshots, err := newerStore.metricSnapshots(context.Background(), now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)
 	}
@@ -604,7 +604,7 @@ func TestPostgresStoreLateHeartbeatDoesNotResurrectEndedSession(t *testing.T) {
 	if terminalAt == nil || !terminalAt.Equal(stoppedAt) {
 		t.Fatalf("terminal = %v, want %s: the earlier heartbeat resurrected the session", terminalAt, stoppedAt)
 	}
-	snapshots, _, err := newerStore.metricSnapshots(context.Background(), now.Add(time.Minute))
+	snapshots, err := newerStore.metricSnapshots(context.Background(), now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)
 	}
@@ -663,7 +663,7 @@ func TestPostgresStoreLateTerminalDoesNotEndLiveSession(t *testing.T) {
 				sessionID, relayID, clientID, lastHeartbeatAt, after.ID, heartbeatAt)
 		}
 	}
-	snapshots, _, err := newerStore.metricSnapshots(context.Background(), heartbeatAt)
+	snapshots, err := newerStore.metricSnapshots(context.Background(), heartbeatAt)
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)
 	}
@@ -1406,7 +1406,7 @@ func TestPostgresStoreRankingIgnoresSpeedTests(t *testing.T) {
 		t.Fatalf("record telemetry: %v", err)
 	}
 	flushPostgresRelayTelemetry(t, store)
-	snapshots, _, err := store.metricSnapshots(context.Background(), now.Add(time.Minute))
+	snapshots, err := store.metricSnapshots(context.Background(), now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)
 	}
@@ -1422,7 +1422,7 @@ func TestPostgresStoreMetricSnapshotsUseLatencyMedians(t *testing.T) {
 		t.Fatalf("record telemetry: %v", err)
 	}
 	flushPostgresRelayTelemetry(t, store)
-	snapshots, _, err := store.metricSnapshots(context.Background(), now.Add(time.Minute))
+	snapshots, err := store.metricSnapshots(context.Background(), now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("metric snapshots: %v", err)
 	}

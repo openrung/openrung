@@ -284,7 +284,7 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			return
 		}
 
-		relays, ranking, err := h.store.ListRanked(now, 0)
+		relays, ranking, err := listClientRelays(h.store, now)
 		if err != nil {
 			slog.Error("could not list relays for access", "error", err)
 			writeError(w, http.StatusServiceUnavailable, "could not list relays")
