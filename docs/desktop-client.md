@@ -49,9 +49,13 @@ download page in the system browser for native releases.
 The optional UI release in that manifest uses the shared Go updater in
 `desktop/mobile-app/android/punchbridge/uiupdate`. Packaged builds pass the
 raw manifest to Go for independent verification of both signatures. Go
-stages only assets for the running desktop version. On the next launch
-Wails serves the verified ZIP from memory, falling back to embedded
-assets when needed. The webview acknowledges a successful mount. See
+stages only assets for the running desktop version, and fetches the
+archive (a GitHub release asset) only while the tunnel is connected:
+through the loopback proxy in proxy mode, over the device route in TUN
+mode. The staged archive lives in `os.UserConfigDir()/openrung/ui`, next
+to the other per-install state. An instance elevated under a different
+account keeps its own copy. On the next launch Wails serves the verified
+ZIP from memory, falling back to embedded assets when needed. The webview acknowledges a successful mount. See
 [UI updates](../desktop/mobile-app/docs/UPDATE_MANIFEST.md#ui-updates)
 for publishing and rollback.
 

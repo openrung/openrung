@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,10 +35,35 @@ var assets embed.FS
 var ruleSetAssets embed.FS
 
 // UI exposes only staging and acknowledgement to the webview.
-type UI struct{ updater *uiupdate.Updater }
+type UI struct {
+	updater *uiupdate.Updater
+	svc     *vpnservice.Service
+}
 
-func (ui *UI) Stage(raw string) error { return ui.updater.Stage(raw) }
-func (ui *UI) MarkHealthy()           { ui.updater.MarkHealthy() }
+// Stage fetches a UI archive only while the tunnel is connected.
+func (ui *UI) Stage(raw string) error {
+	if ui.svc.GetState().Status != vpnservice.StatusConnected {
+		return nil
+	}
+	return ui.updater.Stage(raw)
+}
+
+func (ui *UI) MarkHealthy() { ui.updater.MarkHealthy() }
+
+// tunnelProxy sends the archive download through the tunnel. Proxy mode
+// captures only what uses the loopback proxy, and this process removed that
+// proxy from its own environment at startup, so the download names it. TUN
+// mode captures the whole device and needs no proxy.
+func (ui *UI) tunnelProxy(*http.Request) (*url.URL, error) {
+	if ui.svc.GetTunnelMode().Mode == "tun" {
+		return nil, nil
+	}
+	info, err := ui.svc.GetProxyInfo()
+	if err != nil {
+		return nil, err
+	}
+	return &url.URL{Scheme: "http", Host: info.Endpoint}, nil
+}
 
 func main() {
 	// If this process was launched from a shell using OpenRung's helper, remove
@@ -103,10 +130,12 @@ func main() {
 		return
 	}
 
-	ui := &UI{}
+	ui := &UI{svc: svc}
 	var frontend fs.FS = assets
-	if base, err := os.UserCacheDir(); err == nil && client.AppVersion() != "dev" {
-		ui.updater = uiupdate.New(filepath.Join(base, "OpenRung"), "desktop", client.AppVersion())
+	// Next to the rest of the per-install state (internal/clientstate).
+	if base, err := os.UserConfigDir(); err == nil && client.AppVersion() != "dev" {
+		ui.updater = uiupdate.New(filepath.Join(base, "openrung"), "desktop", client.AppVersion())
+		ui.updater.Proxy = ui.tunnelProxy
 		if updated, _ := ui.updater.Launch(); updated != nil {
 			frontend = updated
 		}
