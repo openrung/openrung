@@ -92,49 +92,14 @@ jobs:
           OPENRUNG_TEST_SHELL=/bin/bash sh deploy/relay/volunteer-up_test.sh
           docker run --rm -v "$PWD:/src:ro" -w /src alpine:3 sh deploy/relay/volunteer-up_test.sh
 
-  go:
+  go-root:
     runs-on: ubuntu-latest
     steps:
-      # The desktop app embeds the split-tunnel rule sets from the
-      # desktop/mobile-app submodule, so its cross-build below needs them.
       - uses: actions/checkout@v4
-        with:
-          submodules: true
 
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.x'
-
-      # For the desktop version injection contract below.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Component version sources
-        run: |
-          for file in cmd/broker/VERSION cmd/client/VERSION cmd/relay/VERSION cmd/relayhub/VERSION cmd/wsssidecar/VERSION desktop/VERSION desktop-volunteer/VERSION; do
-            version="$(tr -d '\r\n' < "$file")"
-            if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-              echo "invalid $file \"$version\" (want X.Y.Z)" >&2
-              exit 1
-            fi
-            echo "$file -> $version"
-          done
-
-      # The two Wails apps keep an info.productVersion copy in wails.json only
-      # because Wails stamps it into the native package metadata. VERSION is
-      # canonical; reject drift at PR time rather than at release time.
-      - name: Wails packaging version copies
-        run: |
-          for app in desktop desktop-volunteer; do
-            version="$(tr -d '\r\n' < "$app/VERSION")"
-            copy="$(jq -r '.info.productVersion' "$app/wails.json")"
-            if [ "$copy" != "$version" ]; then
-              echo "$app/wails.json info.productVersion ($copy) disagrees with $app/VERSION ($version); VERSION is canonical" >&2
-              exit 1
-            fi
-            echo "$app/wails.json info.productVersion == $app/VERSION ($version)"
-          done
 
       # The bundled sing-box runtime's build tags — the configuration every
       # shipped cmd/client binary uses (see client-release.yml): with_utls
@@ -202,6 +167,20 @@ jobs:
       - name: Client windows cross-build (bundled sing-box tags)
         run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags with_utls,with_external_windivert -o /dev/null ./cmd/client
 
+  go-shared:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            brokerapi/go.mod
+            punchcore/go.mod
+            wsscore/go.sum
+            connectcore/go.sum
+
       - name: brokerapi module (vet + test)
         working-directory: brokerapi
         run: |
@@ -223,7 +202,7 @@ jobs:
       # Standalone, not just through the root module's replace. Note this is
       # still not the build a fetching consumer sees: connectcore's own
       # replace directives resolve the sibling modules from in-tree source.
-      # The require-pin step below keeps the published requires equal to the
+      # The versions job keeps the published requires equal to the
       # sibling versions this step actually tests.
       - name: connectcore module (vet + test)
         working-directory: connectcore
@@ -231,26 +210,26 @@ jobs:
           go vet ./...
           go test -race ./...
 
-      # connectcore is fetched by external consumers through its go.mod
-      # requires, while every in-repo build resolves siblings through replace
-      # directives — so the requires are never compiled against here. Keeping
-      # each require equal to the sibling's VERSION file means the
-      # configuration CI tests is the one external consumers fetch; a stale
-      # require would publish a tag that fails to resolve or compile only
-      # outside this repository.
-      - name: connectcore sibling require pins
-        run: |
-          for sibling in brokerapi punchcore wsscore; do
-            version="v$(cat "$sibling/VERSION")"
-            require="$(cd connectcore && go mod edit -json | \
-              jq -r --arg path "github.com/openrung/openrung/$sibling" \
-              '.Require[] | select(.Path == $path) | .Version')"
-            if [ "$require" != "$version" ]; then
-              echo "connectcore/go.mod requires $sibling $require but $sibling/VERSION is $version; bump them together (docs/architecture.md, connectcore pin/upgrade procedure)" >&2
-              exit 1
-            fi
-            echo "connectcore requires $sibling $version (== $sibling/VERSION)"
-          done
+  go-apps:
+    runs-on: ubuntu-latest
+    steps:
+      # The desktop app embeds the split-tunnel rule sets from the
+      # desktop/mobile-app submodule, so its cross-build below needs them.
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: |
+            desktop/go.sum
+            desktop-volunteer/go.sum
+
+      # For the desktop version injection contract below.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: desktop module (vet + test + build)
         working-directory: desktop
@@ -299,7 +278,7 @@ jobs:
 
   # The SDK core is a nested module with its own Go version: it links
   # Xray-core, whose go.mod asks for a newer toolchain than the rest of the
-  # repository uses, so it gets a job of its own rather than a step in `go`.
+  # repository uses, so it gets a job of its own with that toolchain.
   sdkcore:
     runs-on: ubuntu-latest
     steps:
@@ -330,299 +309,120 @@ jobs:
       - name: sdkcore license gate
         run: sh sdkcore/license-gate.sh
 
-      # Same reason as the connectcore pins in the `go` job: a fetched
-      # sdkcore resolves its siblings through these requires, while this job
-      # compiles them from in-tree source.
-      - name: sdkcore sibling require pins
+  # Keep the job ID referenced by connectcore/contract/README.md.
+  contract-vectors-version:
+    name: versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdkcore/go.mod
+          cache: false
+
+      - name: Component version sources
         run: |
-          for sibling in brokerapi connectcore punchcore wsscore; do
-            version="v$(cat "$sibling/VERSION")"
-            require="$(cd sdkcore && go mod edit -json | \
-              jq -r --arg path "github.com/openrung/openrung/$sibling" \
-              '.Require[] | select(.Path == $path) | .Version')"
-            if [ "$require" != "$version" ]; then
-              echo "sdkcore/go.mod requires $sibling $require but $sibling/VERSION is $version; bump them together (docs/versioning.md)" >&2
+          for file in cmd/broker/VERSION cmd/client/VERSION cmd/relay/VERSION cmd/relayhub/VERSION cmd/wsssidecar/VERSION desktop/VERSION desktop-volunteer/VERSION; do
+            version="$(tr -d '\r\n' < "$file")"
+            if ! grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<< "$version"; then
+              echo "invalid $file \"$version\" (want X.Y.Z)" >&2
               exit 1
             fi
-            echo "sdkcore requires $sibling $version (== $sibling/VERSION)"
+            echo "$file -> $version"
           done
 
-  # A punchcore change that merges without a VERSION bump would never get a
-  # punchcore/vX.Y.Z tag (punchcore-tag.yml triggers on VERSION changes), so
-  # the mobile repo could never pin it. Enforce the bump at PR time and make
-  # sure the bumped version is not already tagged. README-only edits are
-  # exempt. Like contract-vectors-version, this also runs on pushes to main:
-  # two independently green PRs can race the same bump and merge cleanly, and
-  # the second merge would ship module code the existing tag does not name —
-  # the push run judges exactly what landed and turns main red instead. The
-  # tag-freshness probe stays PR-only, because on a push the tag workflow may
-  # be creating this very tag concurrently and probing would race it into a
-  # false failure.
-  punchcore-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Require a fresh VERSION when punchcore changes
+      # The two Wails apps keep an info.productVersion copy in wails.json only
+      # because Wails stamps it into the native package metadata. VERSION is
+      # canonical; reject drift at PR time rather than at release time.
+      - name: Wails packaging version copies
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+          for app in desktop desktop-volunteer; do
+            version="$(tr -d '\r\n' < "$app/VERSION")"
+            copy="$(jq -r '.info.productVersion' "$app/wails.json")"
+            if [ "$copy" != "$version" ]; then
+              echo "$app/wails.json info.productVersion ($copy) disagrees with $app/VERSION ($version); VERSION is canonical" >&2
+              exit 1
+            fi
+            echo "$app/wails.json info.productVersion == $app/VERSION ($version)"
+          done
+
+      # Local replacements mask stale pins that external consumers would fetch.
+      - name: Check sibling module pins
+        run: |
+          for module in connectcore sdkcore; do
+            siblings=(brokerapi punchcore wsscore)
+            if [ "$module" = sdkcore ]; then
+              siblings+=(connectcore)
+            fi
+            manifest="$(cd "$module" && go mod edit -json)"
+            for sibling in "${siblings[@]}"; do
+              version="v$(cat "$sibling/VERSION")"
+              require="$(jq -r --arg path "github.com/openrung/openrung/$sibling" \
+                '.Require[] | select(.Path == $path) | .Version' <<< "$manifest")"
+              if [ "$require" != "$version" ]; then
+                echo "$module/go.mod requires $sibling $require but $sibling/VERSION is $version; bump them together" >&2
+                exit 1
+              fi
+            done
+          done
+
+      # Check the merged PR tree against its base, and recheck what actually
+      # landed on main in case two PRs independently chose the same bump.
+      - name: Find comparison commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            oldrev="$(git merge-base "$BASE_SHA" HEAD)"
           else
-            oldrev="${{ github.event.before }}"
+            oldrev="$BEFORE_SHA"
             if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
-              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
+              echo "No reachable before-commit for this push"
               exit 0
             fi
           fi
-          changed="$(git diff --name-only "$oldrev" HEAD -- punchcore/ ':!punchcore/README.md')"
-          if [ -z "$changed" ]; then
-            echo "punchcore/ untouched"
-            exit 0
-          fi
-          if git diff --quiet "$oldrev" HEAD -- punchcore/VERSION; then
-            echo "punchcore/ changed without a punchcore/VERSION bump:" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
-          version="$(tr -d '[:space:]' < punchcore/VERSION)"
-          if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-            echo "invalid punchcore/VERSION \"$version\" (want X.Y.Z)" >&2
-            exit 1
-          fi
-          tag="punchcore/v$version"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "punchcore/VERSION -> $version"
-            exit 0
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "punchcore/VERSION is $version but $tag already exists; bump to a new version" >&2
-            exit 1
-          fi
-          echo "punchcore/VERSION -> $version (will tag $tag on merge)"
+          echo "oldrev=$oldrev" >> "$GITHUB_ENV"
 
-  # Keep the independently consumable WSS transport module releasable by
-  # requiring every non-documentation change to declare a fresh module version.
-  # Push-mode and the PR-only tag probe: see the note on punchcore-version.
-  wsscore-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Require a fresh VERSION when wsscore changes
+      # Only probe tags on PRs. On main the tag workflow runs concurrently.
+      - name: Require fresh shared module versions
+        if: env.oldrev != ''
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
-          else
-            oldrev="${{ github.event.before }}"
-            if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
-              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
-              exit 0
+          for module in brokerapi punchcore wsscore connectcore sdkcore; do
+            changed="$(git diff --name-only "$oldrev" HEAD -- "$module/" ":!$module/README.md")"
+            if [ -z "$changed" ]; then
+              continue
             fi
-          fi
-          changed="$(git diff --name-only "$oldrev" HEAD -- wsscore/ ':!wsscore/README.md')"
-          if [ -z "$changed" ]; then
-            echo "wsscore/ untouched"
-            exit 0
-          fi
-          if git diff --quiet "$oldrev" HEAD -- wsscore/VERSION; then
-            echo "wsscore/ changed without a wsscore/VERSION bump:" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
-          version="$(tr -d '[:space:]' < wsscore/VERSION)"
-          if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-            echo "invalid wsscore/VERSION \"$version\" (want X.Y.Z)" >&2
-            exit 1
-          fi
-          tag="wsscore/v$version"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "wsscore/VERSION -> $version"
-            exit 0
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "wsscore/VERSION is $version but $tag already exists; bump to a new version" >&2
-            exit 1
-          fi
-          echo "wsscore/VERSION -> $version (will tag $tag on merge)"
-
-  # Keep the client policy engine module releasable by requiring every
-  # non-documentation change to declare a fresh module version.
-  # Push-mode and the PR-only tag probe: see the note on punchcore-version.
-  connectcore-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Require a fresh VERSION when connectcore changes
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
-          else
-            oldrev="${{ github.event.before }}"
-            if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
-              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
-              exit 0
+            if git diff --quiet "$oldrev" HEAD -- "$module/VERSION"; then
+              echo "$module/ changed without a VERSION bump:" >&2
+              echo "$changed" >&2
+              exit 1
             fi
-          fi
-          changed="$(git diff --name-only "$oldrev" HEAD -- connectcore/ ':!connectcore/README.md')"
-          if [ -z "$changed" ]; then
-            echo "connectcore/ untouched"
-            exit 0
-          fi
-          if git diff --quiet "$oldrev" HEAD -- connectcore/VERSION; then
-            echo "connectcore/ changed without a connectcore/VERSION bump:" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
-          version="$(tr -d '[:space:]' < connectcore/VERSION)"
-          if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-            echo "invalid connectcore/VERSION \"$version\" (want X.Y.Z)" >&2
-            exit 1
-          fi
-          tag="connectcore/v$version"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "connectcore/VERSION -> $version"
-            exit 0
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "connectcore/VERSION is $version but $tag already exists; bump to a new version" >&2
-            exit 1
-          fi
-          echo "connectcore/VERSION -> $version (will tag $tag on merge)"
-
-  # Keep the SDK core module releasable by requiring every non-documentation
-  # change to declare a fresh module version.
-  # Push-mode and the PR-only tag probe: see the note on punchcore-version.
-  sdkcore-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Require a fresh VERSION when sdkcore changes
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
-          else
-            oldrev="${{ github.event.before }}"
-            if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
-              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
-              exit 0
+            version="$(tr -d '[:space:]' < "$module/VERSION")"
+            if ! grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' <<< "$version"; then
+              echo "invalid $module/VERSION $version (want X.Y.Z)" >&2
+              exit 1
             fi
-          fi
-          changed="$(git diff --name-only "$oldrev" HEAD -- sdkcore/ ':!sdkcore/README.md')"
-          if [ -z "$changed" ]; then
-            echo "sdkcore/ untouched"
-            exit 0
-          fi
-          if git diff --quiet "$oldrev" HEAD -- sdkcore/VERSION; then
-            echo "sdkcore/ changed without a sdkcore/VERSION bump:" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
-          version="$(tr -d '[:space:]' < sdkcore/VERSION)"
-          if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-            echo "invalid sdkcore/VERSION \"$version\" (want X.Y.Z)" >&2
-            exit 1
-          fi
-          tag="sdkcore/v$version"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "sdkcore/VERSION -> $version"
-            exit 0
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "sdkcore/VERSION is $version but $tag already exists; bump to a new version" >&2
-            exit 1
-          fi
-          echo "sdkcore/VERSION -> $version (will tag $tag on merge)"
-
-  # Keep the independently consumable broker control-plane client releasable
-  # by requiring every non-documentation change to declare a fresh version.
-  # Push-mode and the PR-only tag probe: see the note on punchcore-version.
-  brokerapi-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Require a fresh VERSION when brokerapi changes
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
-          else
-            oldrev="${{ github.event.before }}"
-            if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
-              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
-              exit 0
+            tag="$module/v$version"
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+                echo "$tag already exists; bump to a new version" >&2
+                exit 1
+              elif [ "$?" -ne 2 ]; then
+                echo "Could not check $tag" >&2
+                exit 1
+              fi
             fi
-          fi
-          changed="$(git diff --name-only "$oldrev" HEAD -- brokerapi/ ':!brokerapi/README.md')"
-          if [ -z "$changed" ]; then
-            echo "brokerapi/ untouched"
-            exit 0
-          fi
-          if git diff --quiet "$oldrev" HEAD -- brokerapi/VERSION; then
-            echo "brokerapi/ changed without a brokerapi/VERSION bump:" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
-          version="$(tr -d '[:space:]' < brokerapi/VERSION)"
-          if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-            echo "invalid brokerapi/VERSION \"$version\" (want X.Y.Z)" >&2
-            exit 1
-          fi
-          tag="brokerapi/v$version"
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "brokerapi/VERSION -> $version"
-            exit 0
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "brokerapi/VERSION is $version but $tag already exists; bump to a new version" >&2
-            exit 1
-          fi
-          echo "brokerapi/VERSION -> $version (will tag $tag on merge)"
+            echo "$module/VERSION -> $version"
+          done
 
-  # The contract vectors are vendored byte for byte by the mobile repo, and a
-  # file's top-level "version" is what routes an edit to every copy
-  # (contract/README.md). The Go suites pin the version they were written
-  # against, but a PR that edits a file and forgets the bump would leave main
-  # and the vendored copies agreeing on a version that now names two different
-  # contents. Enforce a strictly increasing bump — a downgrade or a reused
-  # number would also make one version name two contents across history — with
-  # no exemption for "small" edits: once vendored, every edit including row
-  # additions coordinates copies. A file new in the PR has no copy to
-  # coordinate yet and passes at the version it will land on, which is the
-  # README's drafting rule. Runs on pull requests AND on pushes to main: the
-  # repo has no up-to-date-branch protection, so two independently green PRs
-  # can race the same bump and merge cleanly (the #75 failure mode) — the push
-  # run judges exactly what landed and turns main red instead of shipping a
-  # version that names untested content.
-  contract-vectors-version:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
+      # Mobile consumers vendor these files by version, including renames.
       - name: Require a version bump on every vectors edit
+        if: env.oldrev != ''
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            oldrev="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
-          else
-            oldrev="${{ github.event.before }}"
-            if ! git cat-file -e "$oldrev^{commit}" 2>/dev/null; then
-              echo "no reachable before-commit (branch creation or forced push); nothing to compare"
-              exit 0
-            fi
-          fi
           # NUL-delimited --name-status rather than line-oriented --name-only:
           # core.quotepath would C-quote a non-ASCII filename and route it into
           # the wrong arm, and without -M a rename is an unchecked delete+add
@@ -640,7 +440,7 @@ jobs:
             case "$state" in
               A)
                 new="$(jq '.version' "$dest")"
-                if ! printf '%s\n' "$new" | grep -Eq '^[1-9][0-9]*$'; then
+                if ! grep -Eq '^[1-9][0-9]*$' <<< "$new"; then
                   echo "$dest carries version $new, want a positive integer" >&2
                   status=1
                   continue
@@ -653,13 +453,13 @@ jobs:
                 ;;
               M|R*|C*)
                 new="$(jq '.version' "$dest")"
-                if ! printf '%s\n' "$new" | grep -Eq '^[1-9][0-9]*$'; then
+                if ! grep -Eq '^[1-9][0-9]*$' <<< "$new"; then
                   echo "$dest carries version $new, want a positive integer" >&2
                   status=1
                   continue
                 fi
                 old="$(git show "$oldrev:$file" | jq '.version')"
-                if ! printf '%s\n' "$old" | grep -Eq '^[1-9][0-9]*$'; then
+                if ! grep -Eq '^[1-9][0-9]*$' <<< "$old"; then
                   # Fail closed: an unreadable old version must never be treated
                   # as 0 and wave a downgrade through.
                   echo "$file carries unreadable version $old at the base revision; refusing to fail open" >&2
