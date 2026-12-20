@@ -41,15 +41,8 @@ type UI struct {
 	svc     *vpnservice.Service
 }
 
-// Stage fetches a UI archive only while the tunnel is connected.
-func (ui *UI) Stage(raw string) error {
-	if ui.svc.GetState().Status != vpnservice.StatusConnected {
-		return nil
-	}
-	return ui.updater.Stage(raw)
-}
-
-func (ui *UI) MarkHealthy() { ui.updater.MarkHealthy() }
+func (ui *UI) Stage(raw string) { ui.updater.Offer(raw) }
+func (ui *UI) MarkHealthy()     { ui.updater.MarkHealthy() }
 
 // tunnelProxy sends the archive download through the tunnel. Proxy mode
 // captures only what uses the loopback proxy, and this process removed that
@@ -63,7 +56,7 @@ func (ui *UI) tunnelProxy(*http.Request) (*url.URL, error) {
 	if ui.svc.GetTunnelMode().Mode == "tun" {
 		return nil, nil
 	}
-	info, err := ui.svc.GetProxyInfo()
+	info, err := vpnservice.ProxyEndpoint(ui.svc)
 	if err != nil {
 		return nil, err
 	}
@@ -158,12 +151,14 @@ func main() {
 			// vpnservice stays free of wails imports (Emitter isolation, see
 			// plan §Wails v2→v3); the runtime coupling is confined to here.
 			svc.Emitter = func(state vpnservice.NativeVpnState) {
+				ui.updater.SetConnected(state.Status == vpnservice.StatusConnected)
 				wailsruntime.EventsEmit(ctx, "openrungStateChanged", state)
 			}
 			svc.Quit = func() { wailsruntime.Quit(ctx) }
 			svc.Startup(ctx)
 		},
 		OnShutdown: func(ctx context.Context) {
+			ui.updater.SetConnected(false)
 			svc.Shutdown(ctx)
 		},
 		Bind: []interface{}{svc, ui},

@@ -280,15 +280,21 @@ func (s *Service) GetIdentity() NativeIdentity {
 	return NativeIdentity{ClientID: id, SessionID: session}
 }
 
+// ProxyEndpoint resolves the loopback address without writing the shell helper.
+// Keep it off the Wails-bound Service method set.
+func ProxyEndpoint(s *Service) (proxyconfig.Info, error) {
+	port, err := s.engine.LocalProxyPort()
+	if err != nil {
+		return proxyconfig.Info{}, err
+	}
+	return proxyconfig.EndpointInfo(port)
+}
+
 // GetProxyInfo returns the stable loopback endpoint and copyable shell helper
 // commands. Sourcing the helper is explicit because a GUI process cannot
 // mutate an already-running parent shell's environment.
 func (s *Service) GetProxyInfo() (NativeProxyInfo, error) {
-	port, err := s.engine.LocalProxyPort()
-	if err != nil {
-		return NativeProxyInfo{}, err
-	}
-	info, err := proxyconfig.EndpointInfo(port)
+	info, err := ProxyEndpoint(s)
 	if err != nil {
 		return NativeProxyInfo{}, err
 	}
@@ -305,7 +311,7 @@ func (s *Service) GetProxyInfo() (NativeProxyInfo, error) {
 	if !native.ShellIntegration {
 		return native, nil
 	}
-	info, err = proxyconfig.WriteShellHelper(s.helperStore(), port)
+	info, err = proxyconfig.WriteShellHelper(s.helperStore(), info.Port)
 	if err != nil {
 		message := err.Error()
 		native.ShellIntegrationError = &message
