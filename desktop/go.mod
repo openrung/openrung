@@ -3,6 +3,7 @@ module openrung/desktop
 go 1.25.5
 
 require (
+	github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate v0.1.0
 	github.com/openrung/openrung/brokerapi v0.13.1
 	github.com/openrung/openrung/connectcore v0.0.0
 	github.com/wailsapp/wails/v2 v2.12.0
@@ -221,3 +222,5 @@ replace github.com/openrung/openrung/punchcore => ../punchcore
 replace github.com/openrung/openrung/wsscore => ../wsscore
 
 replace github.com/sagernet/sing-box => github.com/openrung/sing-box v1.14.0-beta.17.openrung.1
+
+replace github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate => ./mobile-app/android/punchbridge/uiupdate

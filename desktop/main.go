@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/wailsapp/wails/v2"
@@ -15,6 +16,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate"
+	"github.com/openrung/openrung/connectcore/client"
 	"github.com/openrung/openrung/connectcore/proxyconfig"
 	"openrung/desktop/vpnservice"
 	"openrung/internal/singboxruntime"
@@ -28,6 +31,12 @@ var assets embed.FS
 //
 //go:embed mobile-app/rulesets/dist/*.srs
 var ruleSetAssets embed.FS
+
+// UI exposes only staging and acknowledgement to the webview.
+type UI struct{ updater *uiupdate.Updater }
+
+func (ui *UI) Stage(raw string) error { return ui.updater.Stage(raw) }
+func (ui *UI) MarkHealthy()           { ui.updater.MarkHealthy() }
 
 func main() {
 	// If this process was launched from a shell using OpenRung's helper, remove
@@ -94,6 +103,14 @@ func main() {
 		return
 	}
 
+	ui := &UI{}
+	var frontend fs.FS = assets
+	if base, err := os.UserCacheDir(); err == nil && client.AppVersion() != "dev" {
+		ui.updater = uiupdate.New(filepath.Join(base, "OpenRung"), "desktop", client.AppVersion())
+		if updated, _ := ui.updater.Launch(); updated != nil {
+			frontend = updated
+		}
+	}
 	err := wails.Run(&options.App{
 		Title:            "OpenRung",
 		Width:            defaultWindowWidth,
@@ -101,7 +118,7 @@ func main() {
 		MinWidth:         minWindowWidth,
 		MinHeight:        minWindowHeight,
 		BackgroundColour: &options.RGBA{R: 4, G: 12, B: 9, A: 1},
-		AssetServer:      &assetserver.Options{Assets: assets},
+		AssetServer:      &assetserver.Options{Assets: frontend},
 		OnStartup: func(ctx context.Context) {
 			fitWindowToScreen(ctx)
 			// vpnservice stays free of wails imports (Emitter isolation, see
@@ -115,7 +132,7 @@ func main() {
 		OnShutdown: func(ctx context.Context) {
 			svc.Shutdown(ctx)
 		},
-		Bind: []interface{}{svc},
+		Bind: []interface{}{svc, ui},
 		Mac: &mac.Options{
 			Appearance: mac.NSAppearanceNameDarkAqua,
 		},
