@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/wailsapp/wails/v2"
@@ -15,6 +19,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate"
+	"github.com/openrung/openrung/connectcore/client"
 	"github.com/openrung/openrung/connectcore/proxyconfig"
 	"openrung/desktop/vpnservice"
 	"openrung/internal/singboxruntime"
@@ -28,6 +34,34 @@ var assets embed.FS
 //
 //go:embed mobile-app/rulesets/dist/*.srs
 var ruleSetAssets embed.FS
+
+// UI exposes only staging and acknowledgement to the webview.
+type UI struct {
+	updater *uiupdate.Updater
+	svc     *vpnservice.Service
+}
+
+func (ui *UI) Stage(raw string) { ui.updater.Offer(raw) }
+func (ui *UI) MarkHealthy()     { ui.updater.MarkHealthy() }
+
+// tunnelProxy sends the archive download through the tunnel. Proxy mode
+// captures only what uses the loopback proxy, and this process removed that
+// proxy from its own environment at startup, so the download names it. TUN
+// mode captures the whole device and needs no proxy.
+func (ui *UI) tunnelProxy(*http.Request) (*url.URL, error) {
+	// Asked again for every request of the download, redirects included.
+	if ui.svc.GetState().Status != vpnservice.StatusConnected {
+		return nil, errors.New("the tunnel is not connected")
+	}
+	if ui.svc.GetTunnelMode().Mode == "tun" {
+		return nil, nil
+	}
+	info, err := vpnservice.ProxyEndpoint(ui.svc)
+	if err != nil {
+		return nil, err
+	}
+	return &url.URL{Scheme: "http", Host: info.Endpoint}, nil
+}
 
 func main() {
 	// If this process was launched from a shell using OpenRung's helper, remove
@@ -94,6 +128,16 @@ func main() {
 		return
 	}
 
+	ui := &UI{svc: svc}
+	var frontend fs.FS = assets
+	// Next to the rest of the per-install state (internal/clientstate).
+	if base, err := os.UserConfigDir(); err == nil && client.AppVersion() != "dev" {
+		ui.updater = uiupdate.New(filepath.Join(base, "openrung"), "desktop", client.AppVersion())
+		ui.updater.Proxy = ui.tunnelProxy
+		if updated, _ := ui.updater.Launch(); updated != nil {
+			frontend = updated
+		}
+	}
 	err := wails.Run(&options.App{
 		Title:            "OpenRung",
 		Width:            defaultWindowWidth,
@@ -101,21 +145,23 @@ func main() {
 		MinWidth:         minWindowWidth,
 		MinHeight:        minWindowHeight,
 		BackgroundColour: &options.RGBA{R: 4, G: 12, B: 9, A: 1},
-		AssetServer:      &assetserver.Options{Assets: assets},
+		AssetServer:      &assetserver.Options{Assets: frontend},
 		OnStartup: func(ctx context.Context) {
 			fitWindowToScreen(ctx)
 			// vpnservice stays free of wails imports (Emitter isolation, see
 			// plan §Wails v2→v3); the runtime coupling is confined to here.
 			svc.Emitter = func(state vpnservice.NativeVpnState) {
+				ui.updater.SetConnected(state.Status == vpnservice.StatusConnected)
 				wailsruntime.EventsEmit(ctx, "openrungStateChanged", state)
 			}
 			svc.Quit = func() { wailsruntime.Quit(ctx) }
 			svc.Startup(ctx)
 		},
 		OnShutdown: func(ctx context.Context) {
+			ui.updater.SetConnected(false)
 			svc.Shutdown(ctx)
 		},
-		Bind: []interface{}{svc},
+		Bind: []interface{}{svc, ui},
 		Mac: &mac.Options{
 			Appearance: mac.NSAppearanceNameDarkAqua,
 		},

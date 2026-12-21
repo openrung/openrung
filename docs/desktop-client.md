@@ -44,8 +44,22 @@ The webview cannot fetch the manifest itself, so
 `vpnservice.FetchManifestCandidate` fetches the bytes of one of the app's
 three fixed candidate URLs and nothing else. Signature verification and the
 freshness and rollback rules stay in the app. The update button opens the
-download page in the system browser; the app does not download or install
-anything.
+download page in the system browser for native releases.
+
+The optional UI release in that manifest uses the shared Go updater in
+`desktop/mobile-app/android/punchbridge/uiupdate`. Packaged builds pass the
+raw manifest to Go for independent verification of both signatures. Go
+stages only assets for the running desktop version. It fetches the GitHub
+release archive while connected, through the loopback proxy in proxy mode
+or over the device route in TUN mode. A disconnect cancels the download.
+On reconnect Go retries the latest offer.
+
+The staged archive lives in `os.UserConfigDir()/openrung/ui`, next
+to the other per-install state. An instance elevated under a different
+account keeps its own copy. On the next launch Wails serves the verified
+ZIP from memory, falling back to embedded assets when needed. The webview acknowledges a successful mount. See
+[UI updates](../desktop/mobile-app/docs/UPDATE_MANIFEST.md#ui-updates)
+for publishing and rollback.
 
 The manifest advertises the highest `desktop-vX.Y.Z` release of this
 repository. Its publisher in `openrung-mobile-app` looks that release up every

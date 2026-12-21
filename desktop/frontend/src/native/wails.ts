@@ -52,7 +52,10 @@ declare global {
   const __APP_VERSION__: string;
 
   interface Window {
-    go?: { vpnservice?: { Service?: WailsServiceBindings } };
+    go?: {
+      vpnservice?: { Service?: WailsServiceBindings };
+      main?: { UI?: { Stage(raw: string): Promise<void>; MarkHealthy(): Promise<void> } };
+    };
     runtime?: WailsRuntime;
   }
 }

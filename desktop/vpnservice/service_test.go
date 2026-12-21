@@ -83,6 +83,20 @@ func TestGetDiagnosticsReturnsTheEngineReport(t *testing.T) {
 	}
 }
 
+func TestProxyEndpointDoesNotWriteShellHelper(t *testing.T) {
+	t.Setenv(proxyconfig.PortEnv, "46685")
+	s := New()
+	dir := t.TempDir()
+	s.store = clientstate.NewInDir(dir)
+	info, err := ProxyEndpoint(s)
+	if err != nil || info.Endpoint != "127.0.0.1:46685" {
+		t.Fatalf("ProxyEndpoint: %+v, %v", info, err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected helper files: %v, %v", files, err)
+	}
+}
+
 func TestGetProxyInfoUsesStableConfiguredEndpoint(t *testing.T) {
 	t.Setenv(proxyconfig.PortEnv, "46685")
 	s := New()

@@ -72,6 +72,14 @@ export function installNativeModules(): void {
     return;
   }
 
+  const ui = window.go?.main?.UI;
+  if (ui) {
+    NativeModules.OpenRungUI = {
+      stage: (raw: string) => ui.Stage(raw).catch(() => {}),
+      markHealthy: () => ui.MarkHealthy().catch(() => {}),
+    };
+  }
+
   NativeModules.OpenRungVpn = {
     prepare: () => service.Prepare(),
     // The Go binding takes plain strings; the contract's nulls map to "".

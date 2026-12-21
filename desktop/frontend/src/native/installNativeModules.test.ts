@@ -22,6 +22,7 @@ interface DesktopModule {
 }
 
 const modules = NativeModules as {
+  OpenRungUI?: { stage(raw: string): void; markHealthy(): void };
   OpenRungVpn?: VpnModule;
   OpenRungBroker?: BrokerModule;
   OpenRungDesktop?: DesktopModule;
@@ -76,6 +77,7 @@ function fakeWails() {
 }
 
 afterEach(() => {
+  delete modules.OpenRungUI;
   delete modules.OpenRungVpn;
   delete modules.OpenRungBroker;
   delete modules.OpenRungDesktop;
@@ -100,6 +102,17 @@ describe('installNativeModules without the Wails runtime (browser preview)', () 
 });
 
 describe('installNativeModules under Wails', () => {
+  it('forwards the unchanged envelope and acknowledges the mounted UI', () => {
+    fakeWails();
+    const UI = { Stage: vi.fn(async () => {}), MarkHealthy: vi.fn(async () => {}) };
+    window.go!.main = { UI };
+    installNativeModules();
+    modules.OpenRungUI!.stage('raw');
+    modules.OpenRungUI!.markHealthy();
+    expect(UI.Stage).toHaveBeenCalledWith('raw');
+    expect(UI.MarkHealthy).toHaveBeenCalledOnce();
+  });
+
   it('maps the bridge contract onto the Go service bindings', async () => {
     const { service } = fakeWails();
     installNativeModules();
