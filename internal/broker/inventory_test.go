@@ -233,7 +233,7 @@ func TestRelayInventoryMethodHandlingLeaksNothingAndStaysUncacheable(t *testing.
 // that depends only on which relays exist.
 func TestRelayInventoryReturnsWholeFleetInRelayIDOrder(t *testing.T) {
 	pinRankingOrder(t)
-	const fleetSize = 25 // deliberately past the client list's limit of 20
+	const fleetSize = 55 // deliberately past the client list's limit of 50
 	store := NewStore()
 	registerInventoryFleet(t, store, fleetSize)
 	server := inventoryServer(t, store)

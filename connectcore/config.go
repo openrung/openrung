@@ -29,7 +29,7 @@ const (
 	// broker's maximum page size (larger is rejected with HTTP 400), used to
 	// populate the exit-node map.
 	RelayLimit          = 5
-	DirectoryRelayLimit = 20
+	DirectoryRelayLimit = 50
 
 	// MaxRecents bounds the main-screen "Recents" row.
 	MaxRecents = 8
