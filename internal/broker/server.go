@@ -26,7 +26,7 @@ const maxRegisterBodyBytes = 64 << 10
 // Relay-list page sizes applied when Config leaves them zero.
 const (
 	DefaultRelayListLimit    = 5
-	DefaultRelayListMaxLimit = 20
+	DefaultRelayListMaxLimit = 50
 )
 
 type Config struct {

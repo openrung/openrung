@@ -708,7 +708,7 @@ docker inspect openrung-broker \
 | `OPENRUNG_TRUSTED_PROXY_CIDRS`       | no       | none                                | Proxy CIDRs trusted for forwarded client IPs                   |
 | `OPENRUNG_RATE_LIMIT_<ENDPOINT>`     | no       | built in                            | Per-client budget `<rate>:<burst>` for `RELAY_LIST`, `WSS_TICKET`, `USER_AUTH`, `ACCESS`, `TELEMETRY`, `RELAY_REGISTRATION` (see [API](../../docs/api.md#abuse-limits)) |
 | `OPENRUNG_RELAY_LIST_DEFAULT_LIMIT`  | no       | built in                            | Relay-list page size when a request names none                 |
-| `OPENRUNG_RELAY_LIST_MAX_LIMIT`      | no       | built in                            | Largest relay-list page a request may ask for; keep it at or above shipped clients' requests |
+| `OPENRUNG_RELAY_LIST_MAX_LIMIT`      | no       | `50` (`20` before 0.21.0)           | Largest relay-list page a request may ask for; keep it at or above shipped clients' requests (clients on connectcore 0.22.0 or later ask for 50, so deploy broker 0.21.0 before them) |
 | `OPENRUNG_WSS_TICKET_TTL`            | no       | built in                            | Lifetime of an issued WSS ticket (`2s`–`5m`)                   |
 | `OPENRUNG_WSS_TICKET_MAX_STREAMS`    | no       | built in                            | Stream budget of one WSS ticket (`1`–`1024`)                   |
 | `OPENRUNG_RELAY_USAGE_PAGE_URL`      | no       | —                                   | Public `https` base URL of the [relay usage page](../../docs/api.md#relay-usage-page); set it to hand relays their private link and serve `/relay/…` |
