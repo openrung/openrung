@@ -404,6 +404,7 @@ func TestListRelaysBodyFields(t *testing.T) {
 	}{
 		{"limit 1", "?limit=1", 1},
 		{"limit 20", "?limit=20", 20},
+		{"limit 50", "?limit=50", 50},
 		{"default", "", 5},
 	}
 	for _, tc := range cases {
