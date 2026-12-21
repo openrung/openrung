@@ -102,6 +102,11 @@ interfaces remain in their owning applications.
 - 📊 **Operational visibility** — opt-in colored per-connection logs for relay
   operators and an opt-in, token-protected telemetry dashboard.
 
+While connected, the desktop and mobile apps can download signed interface
+updates from GitHub release assets. They verify the update against the
+installed app version and apply it on the next launch.
+See [desktop updates](docs/desktop-client.md#update-check).
+
 ## Quick start
 
 ### Volunteer: run a relay on your VPS
