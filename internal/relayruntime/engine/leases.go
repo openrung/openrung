@@ -613,10 +613,3 @@ func (l *leaseSync) removeAll(ctx context.Context) bool {
 	}
 	return drained
 }
-
-// installedCount reports how many leases Xray currently accepts (status).
-func (l *leaseSync) installedCount() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.installed)
-}
