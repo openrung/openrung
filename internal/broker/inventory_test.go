@@ -298,13 +298,13 @@ func TestRelayInventoryReturnsWholeFleetInRelayIDOrder(t *testing.T) {
 
 	// The client directory still pages; the inventory is the untruncated set.
 	pageRecorder := httptest.NewRecorder()
-	server.ServeHTTP(pageRecorder, httptest.NewRequest(http.MethodGet, "/api/v1/relays?limit=20", nil))
+	server.ServeHTTP(pageRecorder, httptest.NewRequest(http.MethodGet, "/api/v1/relays?limit=50", nil))
 	if pageRecorder.Code != http.StatusOK {
 		t.Fatalf("client relay list: expected 200, got %d: %s", pageRecorder.Code, pageRecorder.Body.String())
 	}
 	page := decodeInventory(t, pageRecorder.Body.Bytes())
-	if len(page.Relays) != 20 {
-		t.Fatalf("client relay list returned %d relays, want the 20-relay maximum page", len(page.Relays))
+	if len(page.Relays) != 50 {
+		t.Fatalf("client relay list returned %d relays, want the 50-relay maximum page", len(page.Relays))
 	}
 }
 
