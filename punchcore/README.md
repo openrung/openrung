@@ -50,7 +50,7 @@ protocol change and must be treated as one (see `ProtoVersion`).
    consistent.
 2. Bump `punchcore/VERSION` in the same PR — a `go-checks` job fails any PR
    that changes punchcore without a fresh, untagged version.
-3. Merge. `punchcore-tag.yml` tags `punchcore/v$(VERSION)` on the merge commit
+3. Merge. `module-tag.yml` tags `punchcore/v$(VERSION)` on the merge commit
    automatically (the nested-module tag is what makes the module fetchable via
    the Go proxy). No manual tagging.
 4. Dependabot in the mobile repo (scoped to this module) opens the

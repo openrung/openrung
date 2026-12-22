@@ -1429,11 +1429,10 @@ main() {
     docker start "$CANDIDATE_ID" >/dev/null \
         || die "the relay candidate failed to start; automatic rollback will restore the previous relay"
 
-    CANDIDATE_BLOCKED=0
     if verify_candidate "$NEW_CONTAINER"; then
         :
     else
-        [ "$?" -eq 2 ] && CANDIDATE_BLOCKED=1 \
+        [ "$?" -eq 2 ] \
             || die "the relay candidate failed verification; automatic rollback will restore the previous relay"
     fi
 

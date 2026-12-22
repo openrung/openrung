@@ -72,7 +72,7 @@ namespace, and no workflow triggers on them anymore.
 pull request that changes files in `brokerapi/`, `connectcore/`, `punchcore/`,
 `sdkcore/` or `wsscore/`
 must also advance that module's strict `X.Y.Z` `VERSION`; CI rejects a version
-whose nested tag already exists. After merge, the matching `*-tag` workflow
+whose nested tag already exists. After merge, the `module-tag` workflow
 creates `<module>/vX.Y.Z` on the merge commit. Consumers pin that tag rather
 than copying the implementation.
 

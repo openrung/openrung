@@ -11,9 +11,9 @@
 #
 # Components: broker | client | relay | relayhub | desktop | desktop-volunteer
 #
-# Shared Go modules (brokerapi, punchcore, wsscore) are not released here:
-# merging their VERSION bump is the release, and the matching *-tag workflow
-# creates the <module>/vX.Y.Z tag on the merge commit.
+# Shared Go modules (brokerapi, connectcore, punchcore, sdkcore, wsscore) are
+# not released here: merging their VERSION bump is the release, and the
+# module-tag workflow creates the <module>/vX.Y.Z tag on the merge commit.
 #
 # See docs/versioning.md for the full scheme.
 set -euo pipefail
@@ -27,8 +27,8 @@ case "$component" in
   relayhub) version_path="cmd/relayhub/VERSION" ;;
   desktop) version_path="desktop/VERSION" ;;
   desktop-volunteer) version_path="desktop-volunteer/VERSION" ;;
-  brokerapi | punchcore | wsscore)
-    echo "error: $component is a shared Go module, not an application: merging its VERSION bump is the release, and the ${component}-tag workflow creates the ${component}/vX.Y.Z tag." >&2
+  brokerapi | connectcore | punchcore | sdkcore | wsscore)
+    echo "error: $component is a shared Go module, not an application: merging its VERSION bump is the release, and the module-tag workflow creates the ${component}/vX.Y.Z tag." >&2
     exit 1
     ;;
   *)
@@ -92,7 +92,7 @@ case "$reply" in
     ;;
 esac
 
-# Lightweight, not annotated (same as the module *-tag workflows): for an
+# Lightweight, not annotated (same as the module-tag workflow): for an
 # annotated tag push, GITHUB_SHA is the tag object's SHA, not the commit's,
 # and the release workflows would stamp that non-commit SHA into binaries and
 # image labels as the revision. --no-sign because a plain `git tag` honors

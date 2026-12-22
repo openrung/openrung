@@ -225,7 +225,7 @@ fallback when punching is unavailable, fails, or becomes unstable.
    atomically consistent.
 2. Bump `punchcore/VERSION` in the same PR — the `go-checks` workflow fails
    any PR that changes `punchcore/` without a fresh, untagged version.
-3. Merge. The `punchcore-tag.yml` workflow tags `punchcore/v$(VERSION)` on the
+3. Merge. The `module-tag.yml` workflow tags `punchcore/v$(VERSION)` on the
    merge commit automatically (the nested-module tag makes it fetchable
    through the Go proxy); no manual tagging.
 4. Dependabot in the mobile repo (scoped to punchcore) opens the

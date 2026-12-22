@@ -48,7 +48,7 @@ flushes and heartbeats; recovery to no-SNI explicitly clears the old mode. Befor
   application artifacts through their normal version and release process.
 
 Do not tag or publish as part of this PR. **Merging its VERSION changes to
-main automatically creates both module tags** via the existing tag workflows.
+main automatically creates both module tags** via the existing tag workflow.
 Keep the PR unmerged until those releases are intended. Before mobile upgrades,
 verify both tags exist; connectcore's required brokerapi tag must be fetchable.
 

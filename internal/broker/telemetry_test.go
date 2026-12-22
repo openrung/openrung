@@ -160,31 +160,6 @@ func TestTelemetryHandlerRejectsMalformedConnectionCount(t *testing.T) {
 	}
 }
 
-// gatedWriter blocks the handler's first body write until released, keeping a
-// speed-test stream "in flight" so concurrency limits can be observed.
-type gatedWriter struct {
-	header  http.Header
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
-	written int
-}
-
-func newGatedWriter() *gatedWriter {
-	return &gatedWriter{header: make(http.Header), started: make(chan struct{}), release: make(chan struct{})}
-}
-
-func (w *gatedWriter) Header() http.Header { return w.header }
-func (w *gatedWriter) WriteHeader(int)     {}
-func (w *gatedWriter) Write(p []byte) (int, error) {
-	w.once.Do(func() {
-		close(w.started)
-		<-w.release
-	})
-	w.written += len(p)
-	return len(p), nil
-}
-
 func TestJSONLTelemetrySinkLoadsOnlyRecentRecords(t *testing.T) {
 	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
 	path := filepath.Join(t.TempDir(), "telemetry.jsonl")
