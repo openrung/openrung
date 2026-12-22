@@ -11,9 +11,9 @@
 #
 # Components: broker | client | relay | relayhub | desktop | desktop-volunteer
 #
-# Shared Go modules (brokerapi, punchcore, wsscore) are not released here:
-# merging their VERSION bump is the release, and the module-tag workflow
-# creates the <module>/vX.Y.Z tag on the merge commit.
+# Shared Go modules (brokerapi, connectcore, punchcore, sdkcore, wsscore) are
+# not released here: merging their VERSION bump is the release, and the
+# module-tag workflow creates the <module>/vX.Y.Z tag on the merge commit.
 #
 # See docs/versioning.md for the full scheme.
 set -euo pipefail
@@ -27,7 +27,7 @@ case "$component" in
   relayhub) version_path="cmd/relayhub/VERSION" ;;
   desktop) version_path="desktop/VERSION" ;;
   desktop-volunteer) version_path="desktop-volunteer/VERSION" ;;
-  brokerapi | punchcore | wsscore)
+  brokerapi | connectcore | punchcore | sdkcore | wsscore)
     echo "error: $component is a shared Go module, not an application: merging its VERSION bump is the release, and the module-tag workflow creates the ${component}/vX.Y.Z tag." >&2
     exit 1
     ;;
