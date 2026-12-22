@@ -94,6 +94,20 @@ jobs:
 
   go-root:
     runs-on: ubuntu-latest
+    # Throwaway database for the broker's Postgres store and telemetry tests.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: openrung_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d openrung_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v4
 
@@ -140,6 +154,20 @@ jobs:
           go vet ./...
           go vet -tags with_utls,with_external_windivert ./...
           go test -race -tags with_utls,with_external_windivert ./...
+
+      # These tests skip themselves when the variable is not set, which the run
+      # above relies on, so a skip here means they did not run: fail on any.
+      - name: Broker tests against Postgres
+        shell: bash
+        env:
+          OPENRUNG_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/openrung_test?sslmode=disable
+        run: |
+          log="$RUNNER_TEMP/broker-postgres.log"
+          go test -race -v -tags with_utls,with_external_windivert ./internal/broker/ | tee "$log"
+          if grep -E '^ *--- SKIP' "$log"; then
+            echo "the broker tests above were skipped; this step must run them all" >&2
+            exit 1
+          fi
 
       # The Linux proxy controller shells out to gsettings and
       # kwriteconfig/kreadconfig, which exit 0 even when a write is lost, and
@@ -226,7 +254,7 @@ jobs:
             desktop/go.sum
             desktop-volunteer/go.sum
 
-      # For the desktop version injection contract below.
+      # For the desktop version injection contract and the broker proxy below.
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -268,6 +296,12 @@ jobs:
       - name: Desktop version injection contract
         working-directory: desktop
         run: node --test scripts/version-injection.test.mjs
+
+      # The broker proxy worker has no dependencies to install. It runs here
+      # because this job already sets up Node.
+      - name: Broker proxy worker tests
+        working-directory: deploy/broker-proxy
+        run: node --test
 
       - name: desktop-volunteer module (vet + test)
         working-directory: desktop-volunteer
