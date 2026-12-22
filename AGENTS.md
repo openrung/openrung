@@ -69,6 +69,9 @@ Format changed Go files with `gofmt`; check affected modules and consumers.
 | `desktop-volunteer/` | `go vet ./directsetup/... ./volunteerservice/...`; `go test ./directsetup/... ./volunteerservice/...`; `go test version.go version_test.go` |
 | Either `frontend/` | `npm ci`; `npm test`; `npm run build` |
 
+- Broker Postgres tests skip unless `OPENRUNG_TEST_POSTGRES_URL` names a throwaway
+  database; `go-checks` runs them against Postgres 16. `deploy/broker-proxy` is
+  tested with `node --test`.
 - Root tests exclude nested modules. `make test` also omits `connectcore` and both apps.
 - Client builds need `-tags with_utls,with_external_windivert` for Reality support
   and exclusion of the embedded WinDivert driver.
