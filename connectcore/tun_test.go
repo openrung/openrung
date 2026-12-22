@@ -54,7 +54,7 @@ func TestTUNConnectRefusedWithoutPrivileges(t *testing.T) {
 		return nil
 	})
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	state := waitForStatus(t, s, StatusFailed)
@@ -79,7 +79,7 @@ func TestTUNConnectRefusedWithoutElevationHook(t *testing.T) {
 	if err := s.SetMode(ModeTUN); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	state := waitForStatus(t, s, StatusFailed)
@@ -96,7 +96,7 @@ func TestProxyModeNeverElevates(t *testing.T) {
 	hook := &failingElevation{}
 	s.Elevation = hook
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -132,7 +132,7 @@ func TestTUNConnectSkipsProxyPortAndOSProxy(t *testing.T) {
 		return nil
 	})
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -214,7 +214,7 @@ func TestTUNModeFallsBackToWSS(t *testing.T) {
 		return nil
 	})
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -343,7 +343,7 @@ func TestTUNModeSkipsWSSFallback(t *testing.T) {
 		return brokerapi.WSSTicketResponse{}, errors.New("unreachable")
 	}
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusFailed)
@@ -368,7 +368,7 @@ func TestSetModeRefusedWhileConnected(t *testing.T) {
 	fixtures := []brokerapi.RelayDescriptor{relayAt("a", "JP", "Tokyo", "Japan", "127.0.0.10")}
 	s, _ := newLadderService(t, func() []brokerapi.RelayDescriptor { return fixtures })
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -667,7 +667,7 @@ func TestTUNConnectPointsSystemDNSAtTunnelAndRestores(t *testing.T) {
 		return nil
 	})
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -706,7 +706,7 @@ func TestProxyModeNeverTouchesSystemDNS(t *testing.T) {
 	dns := &fakeDNSController{supported: true}
 	s.OSDNS = dns
 
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -857,7 +857,7 @@ func TestTunnelDNSWaitsForLeftoverSnapshotRestore(t *testing.T) {
 
 	connectAndDisconnect := func() {
 		t.Helper()
-		if err := s.Connect("", "", ""); err != nil {
+		if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 			t.Fatalf("Connect: %v", err)
 		}
 		waitForStatus(t, s, StatusConnected)
@@ -883,7 +883,7 @@ func TestTunnelDNSWaitsForLeftoverSnapshotRestore(t *testing.T) {
 	// Once the retry succeeds, the session proceeds and its own snapshot
 	// replaces the restored leftover, then is cleared on disconnect.
 	dns.restoreErr = nil
-	if err := s.Connect("", "", ""); err != nil {
+	if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 	waitForStatus(t, s, StatusConnected)
@@ -928,7 +928,7 @@ func TestProxyModeWaitsForLeftoverDNSSnapshotRestore(t *testing.T) {
 
 	connect := func() {
 		t.Helper()
-		if err := s.Connect("", "", ""); err != nil {
+		if err := s.Connect(newTelemetrySink(t).srv.URL, "", ""); err != nil {
 			t.Fatalf("Connect: %v", err)
 		}
 		waitForStatus(t, s, StatusConnected)
