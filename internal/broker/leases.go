@@ -53,7 +53,12 @@ const (
 	maxAccessLeaseTTL     = 24 * time.Hour
 
 	defaultMaxLeasesPerUser  = 10
-	defaultMaxLeasesPerRelay = 2000
+	defaultMaxLeasesPerRelay = 4000
+
+	// targetedLeaseReserve is the share (one in N) of a relay's lease cap
+	// kept for requests that name the relay or its country. An untargeted
+	// request takes another relay instead; one that names its target cannot.
+	targetedLeaseReserve = 5
 
 	// leaseRetention keeps expired and revoked leases resolvable through the
 	// operational API for as long as relay logs plausibly refer to them.

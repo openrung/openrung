@@ -297,6 +297,105 @@ func TestAccessTargetedRequestIssuesOnlyForTheTarget(t *testing.T) {
 	}
 }
 
+// fillRelay gives n other users a live lease on the relay.
+func (h *accessHarness) fillRelay(desc relay.Descriptor, n int) {
+	h.t.Helper()
+	for range n {
+		user := enrollLeaseUser(h.t, h.store, h.now())
+		if _, err := h.access.issueLeases(context.Background(), user.ID, []string{desc.ID}, true); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+func TestAccessReplacesRelaysAtTheirLeaseCap(t *testing.T) {
+	h := newAccessHarness(t)
+	h.access.maxLeasesPerRelay = 5
+	var relays []relay.Descriptor
+	for i, name := range []string{"a", "b", "c", "d"} {
+		desc := h.addRelay(name, byte('a'+i), "JP", nil)
+		h.autoAck(desc)
+		relays = append(relays, desc)
+	}
+	// Only d has room, whatever the ranking puts first.
+	for _, desc := range relays[:3] {
+		h.fillRelay(desc, 5)
+	}
+	token, userID := h.token()
+	rec, resp := h.request(token, `{"limit":2}`)
+	if rec.Code != http.StatusOK || len(resp.Relays) != 1 || resp.Relays[0].ID != relays[3].ID {
+		t.Fatalf("answer with three full relays: %d %s", rec.Code, rec.Body.String())
+	}
+	if leases := h.liveLeases(userID); len(leases) != 1 {
+		t.Fatalf("leases = %+v", leases)
+	}
+}
+
+func TestAccessRefillStopsAtTheLimitAndKeepsIssuedLeases(t *testing.T) {
+	h := newAccessHarness(t)
+	h.access.maxLeasesPerRelay = 5
+	h.access.maxLeasesPerUser = 2
+	var candidates []relay.Descriptor
+	for i, name := range []string{"a", "b", "c", "d", "e"} {
+		candidates = append(candidates, h.addRelay(name, byte('a'+i), "JP", nil))
+	}
+	user := enrollLeaseUser(t, h.store, h.now())
+	h.fillRelay(candidates[1], 5)
+	h.fillRelay(candidates[2], 5)
+	asked, leases, err := h.handler.issueRanked(context.Background(), user.ID, candidates[:2], candidates, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// b is full, then its replacement c; d is the second replacement and e is
+	// never needed.
+	if len(asked) != 4 || asked[2].ID != candidates[2].ID || asked[3].ID != candidates[3].ID {
+		t.Fatalf("asked = %+v", asked)
+	}
+	if len(leases) != 2 || leases[0].RelayID != candidates[0].ID || leases[1].RelayID != candidates[3].ID {
+		t.Fatalf("leases = %+v", leases)
+	}
+	if live := h.liveLeases(user.ID); len(live) != 2 {
+		t.Fatalf("a refill evicted a lease the request had just issued: %+v", live)
+	}
+
+	// The refills are bounded: with every relay full, some are never asked.
+	for _, desc := range candidates {
+		h.fillRelay(desc, 5)
+	}
+	other := enrollLeaseUser(t, h.store, h.now())
+	asked, leases, err = h.handler.issueRanked(context.Background(), other.ID, candidates[:1], candidates, 1, false)
+	if err != nil || len(leases) != 0 || len(asked) != 1+maxAccessRefills {
+		t.Fatalf("full fleet: asked %d, leases %+v, %v", len(asked), leases, err)
+	}
+}
+
+func TestAccessKeepsRoomForTargetedRequests(t *testing.T) {
+	h := newAccessHarness(t)
+	h.access.maxLeasesPerRelay = 5
+	a := h.addRelay("a", 'a', "JP", nil)
+	h.autoAck(a)
+	h.fillRelay(a, 4)
+
+	// Four of five leases taken: the last is kept for targeted requests.
+	token, _ := h.token()
+	if rec, resp := h.request(token, `{}`); rec.Code != http.StatusOK || len(resp.Relays) != 0 {
+		t.Fatalf("untargeted request took the reserved room: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec, resp := h.request(token, `{"country":"JP"}`); rec.Code != http.StatusOK || len(resp.Relays) != 1 {
+		t.Fatalf("country request: %d %s", rec.Code, rec.Body.String())
+	}
+	// The user now holds a lease, so an untargeted request extends it even
+	// though the relay has no room.
+	if rec, resp := h.request(token, `{}`); rec.Code != http.StatusOK || len(resp.Relays) != 1 {
+		t.Fatalf("extension on a full relay: %d %s", rec.Code, rec.Body.String())
+	}
+	// The cap itself holds for targeted requests too.
+	other, _ := h.token()
+	if rec, resp := h.request(other, `{"limit":1,"relay_id":"`+a.ID+`"}`); rec.Code != http.StatusOK || len(resp.Relays) != 0 {
+		t.Fatalf("targeted request past the cap: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestAccessRenewalKeepsTheCredentialAndExtendsExpiry(t *testing.T) {
 	h := newAccessHarness(t)
 	a := h.addRelay("a", 'a', "JP", nil)

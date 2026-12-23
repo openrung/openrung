@@ -1378,8 +1378,11 @@ needs.
 Issuance is bounded: a user holds at most `OPENRUNG_MAX_LEASES_PER_USER`
 (default 10) live leases — at the cap the least recently renewed leases
 outside the current request are revoked to make room — and a relay holds at
-most `OPENRUNG_MAX_LEASES_PER_RELAY` (default 2000); a relay at its cap is
-skipped. Leases live for `OPENRUNG_ACCESS_LEASE_TTL` (default `1h`, between
+most `OPENRUNG_MAX_LEASES_PER_RELAY` (default 4000). A fifth of that is kept
+for requests that name the relay or its country, so other requests stop at
+four fifths. A relay without room is skipped, and the next-ranked relays for
+the request take its place. Extending a live lease is never refused for want
+of room. Leases live for `OPENRUNG_ACCESS_LEASE_TTL` (default `1h`, between
 `1m` and `24h`); renewal extends the same credential rather than minting a
 new one. Expired and revoked leases stay resolvable through the operational
 API for seven days.

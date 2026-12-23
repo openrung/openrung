@@ -27,7 +27,8 @@ import (
 // An authenticated user asks for relays. The broker picks them exactly as the
 // public list does (ranking, the WSS reservation), restricted to relays that
 // can install per-client credentials and to the request's target, issues or
-// extends one lease per relay, waits until each relay has acknowledged the
+// extends one lease per relay (the next-ranked relays stand in for those at
+// their lease cap), waits until each relay has acknowledged the
 // revision carrying its lease, and answers with a signed relay list on the
 // access channel whose client_id values are the lease credentials. Relays that
 // do not acknowledge in time are left out; when none did, the answer is 503
@@ -57,6 +58,11 @@ const (
 	// A relay whose last heartbeat is older than this has missed one: it is
 	// treated as gone rather than slow, and nothing waits for it.
 	relayHeartbeatInterval = 30 * time.Second
+
+	// maxAccessRefills bounds how many times one request goes back to the
+	// ranking for relays to replace those at their lease cap; each time is
+	// one more store transaction.
+	maxAccessRefills = 2
 
 	// accessSummaryInterval spaces the periodic INFO summary of access
 	// answers, so access health is readable from the broker log after the
@@ -290,17 +296,14 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			writeError(w, http.StatusServiceUnavailable, "could not list relays")
 			return
 		}
-		page := reserveWSSCandidate(accessCandidates(withoutUnreachable(relays, h.withholdUnreachable), relayID, country), limit, ranking.Weights)
+		candidates := accessCandidates(withoutUnreachable(relays, h.withholdUnreachable), relayID, country)
+		page := reserveWSSCandidate(candidates, limit, ranking.Weights)
 		if len(page) == 0 || (relayID != "" && !relay.WellFormedRelayID(relayID)) {
 			h.writeAccess(w, now, nil, time.Time{})
 			return
 		}
 
-		ids := make([]string, len(page))
-		for i, desc := range page {
-			ids[i] = desc.ID
-		}
-		leases, err := h.access.issueLeases(r.Context(), userID, ids)
+		page, leases, err := h.issueRanked(r.Context(), userID, page, candidates, limit, relayID != "" || country != "")
 		switch {
 		case errors.Is(err, ErrUserDisabled):
 			writeError(w, http.StatusForbidden, "user is disabled")
@@ -322,7 +325,7 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			return
 		}
 		if len(leases) == 0 {
-			// Every candidate relay was at its lease capacity.
+			// Every relay asked for was at its lease capacity.
 			h.writeAccess(w, now, nil, time.Time{})
 			return
 		}
@@ -378,6 +381,43 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 		}
 		h.writeAccess(w, h.access.now().UTC(), out, expiresAt)
 	}
+}
+
+// issueRanked issues leases on page and, while relays at their lease cap
+// leave the answer short of limit, on the best-ranked candidates not asked
+// yet, up to maxAccessRefills times. It returns every relay it asked, in the
+// order it asked them, and the leases issued. A refill never evicts a lease
+// this request just issued: the request holds at most limit leases, which is
+// within the user's cap, and the user's older leases are evicted first.
+func (h *clientAccessHandler) issueRanked(ctx context.Context, userID string, page, candidates []relay.Descriptor, limit int, targeted bool) ([]relay.Descriptor, []Lease, error) {
+	asked := make(map[string]bool, len(page))
+	var relays []relay.Descriptor
+	var leases []Lease
+	for refills := 0; len(page) > 0; refills++ {
+		ids := make([]string, len(page))
+		for i, desc := range page {
+			ids[i] = desc.ID
+			asked[desc.ID] = true
+		}
+		issued, err := h.access.issueLeases(ctx, userID, ids, targeted)
+		if err != nil {
+			return nil, nil, err
+		}
+		relays, leases = append(relays, page...), append(leases, issued...)
+		if refills == maxAccessRefills {
+			break
+		}
+		page = nil
+		for _, desc := range candidates {
+			if len(leases)+len(page) == limit {
+				break
+			}
+			if !asked[desc.ID] {
+				page = append(page, desc)
+			}
+		}
+	}
+	return relays, leases, nil
 }
 
 // requestOverIPv6 reports whether the request came from an IPv6 address.

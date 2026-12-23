@@ -95,11 +95,17 @@ func newBrokerInstance() string {
 }
 
 // issueLeases issues or extends the user's leases on relayIDs and wakes every
-// relay whose desired set changed.
-func (a *accessService) issueLeases(ctx context.Context, userID string, relayIDs []string) ([]Lease, error) {
+// relay whose desired set changed. New leases for an untargeted request stop
+// short of the relay's cap, by the share kept for targeted ones
+// (targetedLeaseReserve).
+func (a *accessService) issueLeases(ctx context.Context, userID string, relayIDs []string, targeted bool) ([]Lease, error) {
+	maxPerRelay := a.maxLeasesPerRelay
+	if !targeted {
+		maxPerRelay -= maxPerRelay / targetedLeaseReserve
+	}
 	result, err := a.store.IssueLeases(ctx, LeaseIssueRequest{
 		UserID: userID, RelayIDs: relayIDs, TTL: a.leaseTTL,
-		MaxPerUser: a.maxLeasesPerUser, MaxPerRelay: a.maxLeasesPerRelay,
+		MaxPerUser: a.maxLeasesPerUser, MaxPerRelay: maxPerRelay,
 	}, a.now().UTC())
 	if err != nil {
 		return nil, err
