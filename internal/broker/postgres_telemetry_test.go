@@ -332,6 +332,7 @@ func TestPostgresTelemetrySinkRepairsSessionHours(t *testing.T) {
 	ctx := context.Background()
 	seen := map[string]time.Duration{
 		"session-live":   10 * time.Minute,
+		"session-day":    23 * time.Hour,
 		"session-recent": telemetrySessionHourRepairWindow - 10*time.Minute,
 		"session-old":    telemetrySessionHourRepairWindow + 2*time.Hour,
 	}
@@ -375,7 +376,7 @@ func TestPostgresTelemetrySinkRepairsSessionHours(t *testing.T) {
 	if err := sink.pool.QueryRow(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, telemetrySessionHourIndex).Scan(&valid); err != nil || !valid {
 		t.Fatalf("hour index valid=%t after a start: %v", valid, err)
 	}
-	for _, sessionID := range []string{"session-live", "session-recent"} {
+	for _, sessionID := range []string{"session-live", "session-day", "session-recent"} {
 		if hour := hourOf(sessionID); hour == nil || !hour.Equal(now.Add(-seen[sessionID]).Truncate(time.Hour)) {
 			t.Fatalf("%s repaired to last_seen_hour %v", sessionID, hour)
 		}
@@ -388,9 +389,17 @@ func TestPostgresTelemetrySinkRepairsSessionHours(t *testing.T) {
 		t.Fatal("the hour column must be vouched for exactly as far back as the repair reached")
 	}
 	// A window reaching past that scans, and so still finds session-old.
-	sessions, total, err := reopened.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{})
-	if err != nil || total != 3 || len(sessions) != 3 {
-		t.Fatalf("24h sessions = %d of %d, %v", len(sessions), total, err)
+	sessions, total, err := reopened.TelemetrySessions(now, telemetryRetention, 0, 10, sessionSort{})
+	if err != nil || total != len(seen) || len(sessions) != len(seen) {
+		t.Fatalf("7d sessions = %d of %d, %v", len(sessions), total, err)
+	}
+	// The 24h window goes through the repaired column from the start.
+	if where, ok := reopened.rollupSessionsWhere(now, 24*time.Hour); !ok || where != telemetryRecentSessionsWhere {
+		t.Fatalf("24h window is served with %q (ok=%t) after a start", where, ok)
+	}
+	if sessions, total, err = reopened.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{}); err != nil || total != 2 ||
+		sessions[0].SessionID != "session-live" || sessions[1].SessionID != "session-day" {
+		t.Fatalf("24h sessions = %+v (total %d), %v", sessions, total, err)
 	}
 	if sessions, total, err = reopened.TelemetrySessions(now, time.Hour, 0, 10, sessionSort{}); err != nil || total != 1 || sessions[0].SessionID != "session-live" {
 		t.Fatalf("1h sessions = %+v (total %d), %v", sessions, total, err)
@@ -732,7 +741,7 @@ func newTestPostgresTelemetrySinkWithoutCleanup(t *testing.T, now time.Time) *Po
 		t.Fatalf("open postgres telemetry sink: %v", err)
 	}
 	waitForRollupBackfill(t, sink)
-	// Likewise the hour index and repair, so short windows go through
+	// Likewise the hour index and repair, so the 1h and 24h windows go through
 	// last_seen_hour deterministically.
 	select {
 	case <-sink.sessionHourExited:

@@ -40,7 +40,7 @@ button,select,input[type=search]{border:1px solid #327448;background:#0a1710;col
 input[type=search]{cursor:text;min-width:220px}
 button:hover,select:hover,input[type=search]:hover,input[type=search]:focus{border-color:var(--green);outline:none}
 button.primary{background:var(--green);color:#041007;border-color:var(--green);font-weight:800}
-button:disabled{opacity:.5;cursor:default}
+button:disabled,select:disabled{opacity:.5;cursor:default}
 .logout{display:inline}.logout button{border-color:#63343a;color:#ffc1c4}
 main{width:100%;max-width:1560px;padding:22px var(--gutter) 60px;margin:0 auto}
 
