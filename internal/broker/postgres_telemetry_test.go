@@ -394,8 +394,8 @@ func TestPostgresTelemetrySinkRepairsSessionHours(t *testing.T) {
 		t.Fatalf("7d sessions = %d of %d, %v", len(sessions), total, err)
 	}
 	// The 24h window goes through the repaired column from the start.
-	if where, ok := reopened.rollupSessionsWhere(now, 24*time.Hour); !ok || where != telemetryRecentSessionsWhere {
-		t.Fatalf("24h window is served with %q (ok=%t) after a start", where, ok)
+	if sessions, ok := reopened.rollupSessions(now, 24*time.Hour); !ok || sessions != telemetryRecentSessions {
+		t.Fatalf("24h window is served from %+v (ok=%t) after a start", sessions, ok)
 	}
 	if sessions, total, err = reopened.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{}); err != nil || total != 2 ||
 		sessions[0].SessionID != "session-live" || sessions[1].SessionID != "session-day" {
@@ -772,7 +772,7 @@ func cleanupPostgresTelemetry(t *testing.T, sink *PostgresTelemetrySink) {
 	if _, err := sink.pool.Exec(context.Background(), `TRUNCATE telemetry_events`); err != nil {
 		t.Fatalf("cleanup telemetry events: %v", err)
 	}
-	if _, err := sink.pool.Exec(context.Background(), `TRUNCATE telemetry_app_counts, telemetry_sessions, telemetry_event_counts`); err != nil {
+	if _, err := sink.pool.Exec(context.Background(), `TRUNCATE telemetry_app_counts, telemetry_sessions, telemetry_sessions_archive, telemetry_event_counts`); err != nil {
 		t.Fatalf("cleanup telemetry rollups: %v", err)
 	}
 	sink.mu.Lock()

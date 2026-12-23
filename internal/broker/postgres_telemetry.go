@@ -33,9 +33,14 @@ const (
 	postgresTelemetryFlushTimeout = 15 * time.Second
 	postgresTelemetryQueryTimeout = 30 * time.Second
 
-	// postgresTelemetrySessionPruneTimeout bounds each prune statement over
-	// telemetry_sessions. Those read the whole table, which outgrows the
-	// request-sized query timeout; they run off the request path, on the
+	// postgresTelemetryLongQueryTimeout is the limit for the dashboard windows
+	// longer than telemetryRetention, which read up to a month of sessions. It
+	// is well inside the time the broker gives a response (cmd/broker).
+	postgresTelemetryLongQueryTimeout = time.Minute
+
+	// postgresTelemetrySessionPruneTimeout bounds each statement that may read
+	// all of telemetry_sessions or its archive, which outgrows the
+	// request-sized query timeout. Those run off the request path, on the
 	// prune's own cadence, so a long deadline costs nothing.
 	postgresTelemetrySessionPruneTimeout = 10 * time.Minute
 
@@ -75,7 +80,8 @@ const (
 	// telemetryRollupRetention is how long the rollup tables outlive the raw
 	// events (telemetryRetention), so the long dashboard windows keep counts
 	// and trends after the partitions are dropped. Rollup sessions older than
-	// telemetryRetention keep no IP-level fields (see PruneTelemetry).
+	// telemetryRetention move to telemetry_sessions_archive and keep no
+	// IP-level fields (see PruneTelemetry).
 	telemetryRollupRetention = 31 * 24 * time.Hour
 
 	// The rollup backfill folds stored events into the rollup tables one
@@ -94,9 +100,9 @@ const (
 	telemetryPartitionPrefix = "telemetry_events_"
 )
 
-// telemetryRollupBackfillPause separates backfill chunks so the two production
-// vCPUs keep serving relay polls while the rollup catches up. A variable so
-// tests can run the backfill flat out.
+// telemetryRollupBackfillPause separates backfill chunks, and the steps of the
+// walk in archiveSessions, so the two production vCPUs keep serving relay polls
+// meanwhile. A variable so tests can run both flat out.
 var telemetryRollupBackfillPause = 250 * time.Millisecond
 
 // PostgresTelemetrySink drops whole aged-out daily partitions rather than
@@ -157,9 +163,10 @@ CREATE TABLE IF NOT EXISTS telemetry_app_counts (
 -- on last_seen_at, which every heartbeat changes. The only secondary index is
 -- on last_seen_hour, the UTC hour of last_seen_at, whose value changes once per
 -- session per hour (it is built outside this schema, see prepareSessionHour).
--- Short windows find their sessions through it; the long windows scan the
--- whole table. Rows do not stay in last_seen_at order (space freed in old pages
--- is reused by new sessions), so the BRIN index earlier versions kept on
+-- Short windows find their sessions through it; the 7d window scans the whole
+-- table, which holds little else, because older sessions move to the archive
+-- below. Rows do not stay in last_seen_at order (space freed in old pages is
+-- reused by new sessions), so the BRIN index earlier versions kept on
 -- last_seen_at matched most of the table and read it block by block, slower
 -- than the sequential scan it replaced; it is dropped below.
 CREATE TABLE IF NOT EXISTS telemetry_sessions (
@@ -243,6 +250,37 @@ DROP INDEX IF EXISTS telemetry_sessions_last_seen_brin;
 ALTER TABLE telemetry_sessions
 	ADD COLUMN IF NOT EXISTS last_seen_hour timestamptz;
 
+-- The sessions silent for longer than the raw events are kept (see
+-- telemetrySessionArchiveColumns): telemetry_sessions without the IP-level
+-- fields, which are blank by then, and the columns only the merge needs.
+CREATE TABLE IF NOT EXISTS telemetry_sessions_archive (
+	session_id text PRIMARY KEY,
+	client_id text NOT NULL,
+	client_ids text[] NOT NULL,
+	started_at timestamptz NOT NULL,
+	last_occurred_at timestamptz NOT NULL,
+	last_seen_at timestamptz NOT NULL,
+	relay_id text NOT NULL,
+	relay_node_class text NOT NULL,
+	operating_system text NOT NULL,
+	device_manufacturer text NOT NULL,
+	device_model text NOT NULL,
+	app_version text NOT NULL,
+	country text NOT NULL,
+	failure_stage text NOT NULL,
+	failure_reason text NOT NULL,
+	failure_detail text NOT NULL,
+	last_heartbeat_at timestamptz,
+	running_duration_ms bigint NOT NULL,
+	ended_duration_ms bigint NOT NULL,
+	bytes_sent bigint NOT NULL,
+	bytes_received bigint NOT NULL,
+	attempted boolean NOT NULL,
+	succeeded boolean NOT NULL,
+	failed boolean NOT NULL,
+	terminal boolean NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS telemetry_event_counts (
 	hour timestamptz NOT NULL,
 	kind text NOT NULL,
@@ -324,9 +362,17 @@ type PostgresTelemetrySink struct {
 	sessionHourFrom   atomic.Int64
 	sessionHourExited chan struct{}
 
-	// flushMu serialises flushes so a ticker flush and a threshold flush
-	// cannot reorder or interleave batches.
-	flushMu   sync.Mutex
+	// sessionsWalked reports that archiveSessions has gone through all of
+	// telemetry_sessions once in this process. Only PruneTelemetry, which runs
+	// one pass at a time, touches it.
+	sessionsWalked bool
+
+	// flushMu serialises flushes so a background flush and one ahead of a read
+	// cannot reorder or interleave batches, and keeps them apart from sessions
+	// on their way to the archive.
+	flushMu sync.Mutex
+	// flushNow has the flush loop flush ahead of its next tick.
+	flushNow  chan struct{}
 	stop      chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
@@ -364,6 +410,7 @@ func newPostgresTelemetrySink(ctx context.Context, databaseURL string, now func(
 		now:            now,
 		pendingLimit:   maxTelemetryPendingBytes,
 		partitions:     make(map[string]struct{}),
+		flushNow:       make(chan struct{}, 1),
 		stop:           make(chan struct{}),
 		done:           make(chan struct{}),
 		backfillDone:   make(chan struct{}),
@@ -452,11 +499,13 @@ func (s *PostgresTelemetrySink) WriteTelemetry(ctx context.Context, records []Te
 	}
 
 	// The insert itself is asynchronous (buffered like the JSONL sink's
-	// bufio writer): a failed flush is retried by the ticker, so the handler
-	// acks batches without waiting on Postgres.
+	// bufio writer): the flush loop does it and retries a failed one, so the
+	// handler acks batches without waiting on Postgres, even while a
+	// maintenance command has a telemetry table locked.
 	if shouldFlush {
-		if err := s.flush(); err != nil {
-			slog.Error("could not flush telemetry to postgres", "error", err)
+		select {
+		case s.flushNow <- struct{}{}:
+		default: // already asked
 		}
 	}
 	return nil
@@ -625,11 +674,12 @@ func (s *PostgresTelemetrySink) flushLoop(flushInterval time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			if err := s.flush(); err != nil {
-				slog.Error("could not flush telemetry to postgres", "error", err)
-			}
+		case <-s.flushNow:
 		case <-s.stop:
 			return
+		}
+		if err := s.flush(); err != nil {
+			slog.Error("could not flush telemetry to postgres", "error", err)
 		}
 	}
 }
@@ -759,13 +809,20 @@ func (s *PostgresTelemetrySink) insertBatch(ctx context.Context, batch []storedT
 
 	for start := 0; start < len(batch); start += postgresTelemetryInsertChunk {
 		chunk := batch[start:min(start+postgresTelemetryInsertChunk, len(batch))]
+		sessionIDs := make([]string, 0, len(chunk))
 		args := make([]any, 0, len(chunk)*len(telemetryInsertTypes))
 		for _, stored := range chunk {
+			sessionIDs = append(sessionIDs, stored.record.Event.SessionID)
 			args = append(args, telemetryInsertArgs(stored.record, now)...)
 		}
 		// One statement folds the chunk into the dashboard rollup and inserts
-		// the events it keeps as rows, so they land (or fail) together.
-		if _, err := s.pool.Exec(ctx, telemetryRollupInsertStatement(len(chunk)), args...); err != nil {
+		// the events it keeps as rows, so they land (or fail) together, and
+		// with them the return of the chunk's archived sessions: a batch is one
+		// transaction.
+		statements := &pgx.Batch{}
+		statements.Queue(telemetrySessionReturnStatement, sessionIDs)
+		statements.Queue(telemetryRollupInsertStatement(len(chunk)), args...)
+		if err := s.pool.SendBatch(ctx, statements).Close(); err != nil {
 			return fmt.Errorf("insert telemetry events: %w", err)
 		}
 	}
@@ -921,7 +978,8 @@ func (s *PostgresTelemetrySink) ensurePartition(ctx context.Context, at time.Tim
 // left untouched, so the dashboard's 7-day view and the status-log reader
 // never lose data they would query. The dashboard rollup is kept for the
 // longer telemetryRollupRetention, minus the IP-level fields of every session
-// older than telemetryRetention.
+// older than telemetryRetention, which spends the rest of that time in
+// telemetry_sessions_archive.
 //
 // Every step runs under its own deadline and a failed step does not stop the
 // ones after it, so one slow statement cannot starve the rest of the pass.
@@ -947,13 +1005,15 @@ func (s *PostgresTelemetrySink) PruneTelemetry(now time.Time) ([]string, error) 
 	rollupCutoff := now.UTC().Add(-telemetryRollupRetention)
 	step("prune telemetry event counts", postgresTelemetryQueryTimeout,
 		`DELETE FROM telemetry_event_counts WHERE hour < $1`, rollupCutoff.Truncate(time.Hour))
-	step("prune telemetry sessions", postgresTelemetrySessionPruneTimeout,
-		`DELETE FROM telemetry_sessions WHERE last_seen_at < $1`, rollupCutoff)
 	// Sessions past the raw-event retention keep their counts but not their
 	// IP-level fields, so per-client network detail is held no longer than the
-	// events it came from.
+	// events it came from. Moving to the archive leaves those fields behind;
+	// the ones that cannot move yet are blanked where they are.
+	errs = append(errs, s.archiveSessions(cutoff))
 	step("blank aged telemetry session IPs", postgresTelemetrySessionPruneTimeout,
 		telemetrySessionBlankIPStatement, cutoff)
+	step("prune archived telemetry sessions", postgresTelemetrySessionPruneTimeout,
+		`DELETE FROM telemetry_sessions_archive WHERE last_seen_at < $1`, rollupCutoff)
 	return dropped, errors.Join(errs...)
 }
 
@@ -1041,35 +1101,38 @@ func (s *PostgresTelemetrySink) listPartitions(ctx context.Context) ([]string, e
 	return names, rows.Err()
 }
 
-// rollupSessionsWhere is the telemetry_sessions membership predicate a
-// dashboard window is served with, and whether the rollup tables can serve it
-// at all: they cover every stored event only once the backfill has completed,
-// and until then a window is aggregated from the stored events instead. A
-// window of up to telemetrySessionHourWindow goes through last_seen_hour where
-// that is known to be set.
-func (s *PostgresTelemetrySink) rollupSessionsWhere(now time.Time, window time.Duration) (where string, ok bool) {
-	if !s.rollupReady.Load() {
-		return "", false
-	}
+// rollupSessions is where a dashboard window finds its sessions, and whether
+// the rollup tables can serve it at all: they cover every stored event only once
+// the backfill has completed, and until then a window is aggregated from the
+// stored events instead. A window of up to telemetrySessionHourWindow goes
+// through last_seen_hour where that is known to be set, and one longer than
+// telemetryRetention reads the archive too.
+func (s *PostgresTelemetrySink) rollupSessions(now time.Time, window time.Duration) (sessions telemetrySessionScope, ok bool) {
+	switch {
+	case !s.rollupReady.Load():
+		return telemetrySessionScope{}, false
+	case window > telemetryRetention:
+		return telemetryLongSessions, true
 	// The window's receipt bound is widened as in telemetryWindowArgs.
-	if window <= telemetrySessionHourWindow && s.sessionHourCovers(now.Add(-window-maxTelemetryFutureSkew)) {
-		return telemetryRecentSessionsWhere, true
+	case window <= telemetrySessionHourWindow && s.sessionHourCovers(now.Add(-window-maxTelemetryFutureSkew)):
+		return telemetryRecentSessions, true
+	default:
+		return telemetryRollupSessions, true
 	}
-	return telemetryRollupSessionsWhere, true
 }
 
 // rollupPathCTEs is the preamble the overview and relay statistics of a
 // window are aggregated under, when the rollup tables can serve it: the
 // recent path for a short window, the rollup path for a long one.
 func (s *PostgresTelemetrySink) rollupPathCTEs(now time.Time, window time.Duration) (ctes string, ok bool) {
-	where, ok := s.rollupSessionsWhere(now, window)
+	sessions, ok := s.rollupSessions(now, window)
 	switch {
 	case !ok:
 		return "", false
 	case window < telemetryLongWindow:
-		return telemetryRecentPathCTEs(where), true
+		return telemetryRecentPathCTEs(sessions), true
 	default:
-		return telemetryRollupPathCTEs(where), true
+		return telemetryRollupPathCTEs(sessions), true
 	}
 }
 
