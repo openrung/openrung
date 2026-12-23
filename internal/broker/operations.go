@@ -2,7 +2,16 @@ package broker
 
 import "time"
 
-const activeSessionTimeout = 150 * time.Second
+// activeSessionTimeout is how long after its latest heartbeat a session still
+// counts as active. It leaves room for one missed heartbeat of a client that
+// sends one every three minutes.
+const activeSessionTimeout = 450 * time.Second
+
+// operationalSince is the start of what the status counters read: the window,
+// or the active timeout when that reaches further back.
+func operationalSince(now time.Time, window time.Duration) time.Time {
+	return now.Add(-max(window, activeSessionTimeout))
+}
 
 type OperationalTelemetryStats struct {
 	ClientsSeen     int
@@ -21,19 +30,20 @@ type OperationalTelemetryQuerier interface {
 }
 
 // OperationalTelemetry returns the status counters for the window ending at
-// now, from the store itself when it can aggregate and otherwise from its
-// records. BuildOperationalTelemetryStats defines what is counted; a store
+// now, with the sessions active at now however short the window is, from the
+// store itself when it can aggregate and otherwise from its records.
+// BuildOperationalTelemetryStats defines what is counted; a store
 // that keeps heartbeat state per session rather than as records says where
 // its reading of that state differs (see telemetryOperationalStatsQueryFor).
 func OperationalTelemetry(reader TelemetryReader, now time.Time, window time.Duration) (OperationalTelemetryStats, error) {
 	if querier, ok := reader.(OperationalTelemetryQuerier); ok {
 		return querier.OperationalTelemetryStats(now, window)
 	}
-	return BuildOperationalTelemetryStats(reader.TelemetryRecords(now.Add(-window)), now, window), nil
+	return BuildOperationalTelemetryStats(reader.TelemetryRecords(operationalSince(now, window)), now, window), nil
 }
 
 func BuildOperationalTelemetryStats(records []TelemetryRecord, now time.Time, window time.Duration) OperationalTelemetryStats {
-	start := now.Add(-window)
+	start, since := now.Add(-window), operationalSince(now, window)
 	clients := make(map[string]struct{})
 	sessionsStarted := make(map[string]struct{})
 	failures := make(map[string]struct{})
@@ -47,10 +57,11 @@ func BuildOperationalTelemetryStats(records []TelemetryRecord, now time.Time, wi
 
 	for _, record := range records {
 		event := record.Event
-		if event.OccurredAt.Before(start) || event.OccurredAt.After(now) {
+		if event.OccurredAt.Before(since) || event.OccurredAt.After(now) {
 			continue
 		}
-		if event.ClientID != "" {
+		inWindow := !event.OccurredAt.Before(start)
+		if inWindow && event.ClientID != "" {
 			clients[event.ClientID] = struct{}{}
 		}
 		sessionActivity := activityBySession[event.SessionID]
@@ -60,11 +71,14 @@ func BuildOperationalTelemetryStats(records []TelemetryRecord, now time.Time, wi
 		}
 		switch event.Event {
 		case "connection_attempted":
-			if event.SessionID != "" {
+			if inWindow && event.SessionID != "" {
 				sessionsStarted[event.SessionID] = struct{}{}
 			}
 		case "connection_failed":
 			sessionActivity.terminal = true
+			if !inWindow {
+				continue
+			}
 			key := event.EventID
 			if key == "" {
 				key = event.SessionID
