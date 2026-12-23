@@ -17,7 +17,8 @@ import (
 //     so a window costs one pass over its sessions rather than over every
 //     event. Window membership is per session (a session is in the window
 //     when its latest event is) and the event-grain edge is hour-granular,
-//     exactly like top_applications. It serves the 24h and longer windows.
+//     exactly like top_applications. It serves the 24h and longer windows,
+//     and finds the 24h one's sessions through last_seen_hour, not a scan.
 //   - The recent path (1h) takes its sessions from telemetry_sessions too,
 //     since only that table knows the heartbeats, finding them through
 //     last_seen_hour instead of a scan. Everything that counts connection
@@ -685,20 +686,24 @@ func telemetrySessionOrder(order sessionSort) (clause string, custom bool) {
 }
 
 // telemetrySessionPageRollupQueryFor is the same page straight off
-// telemetry_sessions under a membership predicate and in the given order,
-// with the window's total as a scalar subquery. No index follows any sort
-// column, so every order costs the same pass over the window's sessions.
+// telemetry_sessions under a membership predicate and in the given order. The
+// `page` CTE ranks and counts the window's sessions in one pass, holding only
+// each one's ID and sort columns, and the page's full rows are then read by
+// primary key. A separate count would read the window's sessions a second
+// time, and from disk once the table has outgrown the server's memory. No
+// index follows any sort column, so every order costs the same pass.
 func telemetrySessionPageRollupQueryFor(where, order string) string {
-	return `WITH session_rows AS (
-	SELECT ` + telemetrySessionColumns + `
+	return `WITH page AS (
+	SELECT session_id, COUNT(*) OVER () AS total_count
 	FROM telemetry_sessions
 	` + where + `
 	ORDER BY ` + order + `
 	LIMIT $4 OFFSET $5
 )
 SELECT ` + telemetrySessionPageColumns + `,
-	` + telemetrySessionCountRollupQueryFor(where) + ` AS total_count
-FROM session_rows
+	total_count
+FROM telemetry_sessions
+JOIN page USING (session_id)
 ORDER BY ` + order
 }
 
@@ -725,8 +730,10 @@ FROM telemetry_events
 WHERE received_at > $1 AND occurred_at >= $2 AND occurred_at <= $3
 	AND event <> 'application_connection'`
 
+// telemetrySessionCountRollupQueryFor is the same empty-page fallback for the
+// rollup path.
 func telemetrySessionCountRollupQueryFor(where string) string {
-	return `(SELECT COUNT(*) FROM telemetry_sessions ` + where + `)::bigint`
+	return `SELECT COUNT(*) FROM telemetry_sessions ` + where
 }
 
 // telemetryRelayStatsBody aggregates the window per relay for the relays
@@ -1008,7 +1015,7 @@ func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Dur
 		pageQuery = telemetrySessionPageSortedEventsQueryFor(orderBy)
 	}
 	if where, ok := s.rollupSessionsWhere(now, window); ok {
-		pageQuery, countQuery = telemetrySessionPageRollupQueryFor(where, orderBy), `SELECT `+telemetrySessionCountRollupQueryFor(where)
+		pageQuery, countQuery = telemetrySessionPageRollupQueryFor(where, orderBy), telemetrySessionCountRollupQueryFor(where)
 	}
 	page, total, err := s.queryTelemetrySessionPage(ctx, pageQuery, eventArgs, now, limit, offset)
 	if err != nil {

@@ -464,11 +464,12 @@ To find recent sessions without reading the whole table, 0.19.0 adds a
 `last_seen_hour` column to `telemetry_sessions` and an index on it. The first
 start builds the index without blocking writes, and every start fills the
 column in on recently seen sessions that lack it; both run in the background
-and are logged. Rolling back to an earlier version is safe: it ignores the
-column, stores heartbeats as rows again, and the next start of 0.19.0 or later
-repairs the sessions written meanwhile. During such a rollback the 1-hour
-window and the status log undercount running sessions until an hour of
-heartbeat rows has built up again.
+and are logged. From 0.21.2 the 24-hour window finds its sessions this way too;
+the longer windows still read the whole table. Rolling back to an earlier
+version is safe: it ignores the column, stores heartbeats as rows again, and
+the next start of 0.19.0 or later repairs the sessions written meanwhile.
+During such a rollback the 1-hour window and the status log undercount running
+sessions until an hour of heartbeat rows has built up again.
 
 High-volume `application_connection` events
 are not stored as rows in either store: ingestion folds them into an hourly

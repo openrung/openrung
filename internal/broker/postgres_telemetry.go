@@ -45,27 +45,31 @@ const (
 	telemetryDashboardWorkMem = "32MB"
 
 	// telemetryLongWindow is the shortest dashboard window served wholly from
-	// the rollup tables, by a scan of telemetry_sessions. A shorter one (1h)
-	// holds few enough of that table's rows to find them through
-	// last_seen_hour, and counts its connection events directly, where the
-	// rollup's hour-granular edge would be coarse.
+	// the rollup tables. A shorter one (1h) counts its connection events
+	// directly, where the rollup's hour-granular edge would be coarse.
 	telemetryLongWindow = 24 * time.Hour
+
+	// telemetrySessionHourWindow is the longest dashboard window that finds
+	// its sessions through last_seen_hour. A longer one holds so much of
+	// telemetry_sessions that it scans the table.
+	telemetrySessionHourWindow = 24 * time.Hour
 
 	// telemetryHeartbeatEvent is folded into its session's rollup row at
 	// ingestion and never stored as a telemetry_events row (see
 	// telemetryRollupInsertStatement).
 	telemetryHeartbeatEvent = "session_heartbeat"
 
-	// telemetrySessionHourIndex finds the sessions of a short window (see
-	// prepareSessionHour for why it is not in the schema).
+	// telemetrySessionHourIndex finds the sessions of a window up to
+	// telemetrySessionHourWindow long (see prepareSessionHour for why it is
+	// not in the schema).
 	telemetrySessionHourIndex = "telemetry_sessions_last_seen_hour_idx"
 
 	// telemetrySessionHourRepairWindow is how far back each start brings
 	// last_seen_hour up to date on rows this version did not write. It spans
-	// the 1h dashboard window, the receipt bound's extra hour
-	// (maxTelemetryFutureSkew) and an hour to spare; a window reaching further
-	// back scans the table instead (see sessionHourCovers).
-	telemetrySessionHourRepairWindow = 3 * time.Hour
+	// the longest window that uses the column, the receipt bound's extra hour
+	// and an hour to spare; a window reaching further back scans the table
+	// instead (see sessionHourCovers).
+	telemetrySessionHourRepairWindow = telemetrySessionHourWindow + maxTelemetryFutureSkew + time.Hour
 	telemetrySessionHourRetry        = time.Minute
 
 	// telemetryRollupRetention is how long the rollup tables outlive the raw
@@ -1041,13 +1045,14 @@ func (s *PostgresTelemetrySink) listPartitions(ctx context.Context) ([]string, e
 // dashboard window is served with, and whether the rollup tables can serve it
 // at all: they cover every stored event only once the backfill has completed,
 // and until then a window is aggregated from the stored events instead. A
-// short window goes through last_seen_hour where that is known to be set.
+// window of up to telemetrySessionHourWindow goes through last_seen_hour where
+// that is known to be set.
 func (s *PostgresTelemetrySink) rollupSessionsWhere(now time.Time, window time.Duration) (where string, ok bool) {
 	if !s.rollupReady.Load() {
 		return "", false
 	}
 	// The window's receipt bound is widened as in telemetryWindowArgs.
-	if window < telemetryLongWindow && s.sessionHourCovers(now.Add(-window-maxTelemetryFutureSkew)) {
+	if window <= telemetrySessionHourWindow && s.sessionHourCovers(now.Add(-window-maxTelemetryFutureSkew)) {
 		return telemetryRecentSessionsWhere, true
 	}
 	return telemetryRollupSessionsWhere, true
@@ -1099,7 +1104,7 @@ func (s *PostgresTelemetrySink) sessionHourLoop() {
 	}
 }
 
-// prepareSessionHour makes last_seen_hour usable for short windows: it builds
+// prepareSessionHour makes last_seen_hour usable for the dashboard: it builds
 // the index, then sets the column on every recently seen row that lacks the
 // right value. Those are the rows a version without the column wrote, whether
 // before the upgrade or during a rollback, which leaves the column untouched.
