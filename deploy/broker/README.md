@@ -702,7 +702,7 @@ docker inspect openrung-broker \
 | `OPENRUNG_ENROLLMENT_EXEMPT_CIDRS`   | no       | none                                | Source CIDRs never refused as datacenter sources               |
 | `OPENRUNG_ACCESS_LEASE_TTL`          | no       | `1h`                                | Lifetime of a per-client relay credential (access lease) without renewal (`1m`–`24h`) |
 | `OPENRUNG_MAX_LEASES_PER_USER`       | no       | `10`                                | Live access leases one user may hold across the fleet; the least recently renewed are revoked at the cap |
-| `OPENRUNG_MAX_LEASES_PER_RELAY`      | no       | `2000`                              | Live access leases one relay may hold; a relay at the cap is skipped by issuance |
+| `OPENRUNG_MAX_LEASES_PER_RELAY`      | no       | `4000`                              | Live access leases one relay may hold, a fifth of them kept for requests that name the relay or its country; a relay without room is replaced by the next-ranked one |
 | `OPENRUNG_DASHBOARD_TOKEN`           | no       | —                                   | Enables the protected `/admin/dashboard` dashboard             |
 | `OPENRUNG_API_TOKEN`                 | no       | —                                   | Enables `/admin/api/relays/inventory` and the ranking-weight endpoints; must differ from every other credential |
 | `OPENRUNG_ADDR`                      | no       | `:8080`                             | HTTP listen address                                            |

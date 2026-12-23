@@ -148,7 +148,8 @@ type Config struct {
 	// (OPENRUNG_MAX_LEASES_PER_USER, default 10); at the cap the least
 	// recently renewed leases outside a request are revoked to make room.
 	// MaxLeasesPerRelay caps one relay's live leases
-	// (OPENRUNG_MAX_LEASES_PER_RELAY, default 2000); a relay at its cap is
+	// (OPENRUNG_MAX_LEASES_PER_RELAY, default 4000), a fifth of it kept for
+	// requests that name the relay or its country; a relay without room is
 	// skipped by issuance.
 	MaxLeasesPerUser  int
 	MaxLeasesPerRelay int

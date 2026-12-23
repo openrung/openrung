@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,8 @@ import (
 // An authenticated user asks for relays. The broker picks them exactly as the
 // public list does (ranking, the WSS reservation), restricted to relays that
 // can install per-client credentials and to the request's target, issues or
-// extends one lease per relay, waits until each relay has acknowledged the
+// extends one lease per relay (the next-ranked relays stand in for those at
+// their lease cap), waits until each relay has acknowledged the
 // revision carrying its lease, and answers with a signed relay list on the
 // access channel whose client_id values are the lease credentials. Relays that
 // do not acknowledge in time are left out; when none did, the answer is 503
@@ -57,6 +59,11 @@ const (
 	// A relay whose last heartbeat is older than this has missed one: it is
 	// treated as gone rather than slow, and nothing waits for it.
 	relayHeartbeatInterval = 30 * time.Second
+
+	// maxAccessRefills bounds how many times one request goes back to the
+	// ranking for relays to replace those at their lease cap; each time is
+	// one more store transaction.
+	maxAccessRefills = 2
 
 	// accessSummaryInterval spaces the periodic INFO summary of access
 	// answers, so access health is readable from the broker log after the
@@ -290,17 +297,13 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			writeError(w, http.StatusServiceUnavailable, "could not list relays")
 			return
 		}
-		page := reserveWSSCandidate(accessCandidates(withoutUnreachable(relays, h.withholdUnreachable), relayID, country), limit, ranking.Weights)
-		if len(page) == 0 || (relayID != "" && !relay.WellFormedRelayID(relayID)) {
+		candidates := accessCandidates(withoutUnreachable(relays, h.withholdUnreachable), relayID, country)
+		if len(candidates) == 0 || (relayID != "" && !relay.WellFormedRelayID(relayID)) {
 			h.writeAccess(w, now, nil, time.Time{})
 			return
 		}
 
-		ids := make([]string, len(page))
-		for i, desc := range page {
-			ids[i] = desc.ID
-		}
-		leases, err := h.access.issueLeases(r.Context(), userID, ids)
+		page, leases, err := h.issueRanked(r.Context(), userID, candidates, limit, ranking.Weights, relayID != "" || country != "")
 		switch {
 		case errors.Is(err, ErrUserDisabled):
 			writeError(w, http.StatusForbidden, "user is disabled")
@@ -322,7 +325,7 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			return
 		}
 		if len(leases) == 0 {
-			// Every candidate relay was at its lease capacity.
+			// Every relay asked for was at its lease capacity.
 			h.writeAccess(w, now, nil, time.Time{})
 			return
 		}
@@ -377,6 +380,34 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			}
 		}
 		h.writeAccess(w, h.access.now().UTC(), out, expiresAt)
+	}
+}
+
+// issueRanked removes full relays from the request's private candidate
+// slice and reapplies the WSS reservation in rank order. Only the final
+// page changes leases: an earlier page could otherwise evict a credential
+// the refill needs to extend.
+func (h *clientAccessHandler) issueRanked(ctx context.Context, userID string, candidates []relay.Descriptor, limit int, weights map[string]float64, targeted bool) ([]relay.Descriptor, []Lease, error) {
+	for refills := 0; ; refills++ {
+		page := reserveWSSCandidate(candidates, limit, weights)
+		ids := make([]string, len(page))
+		for i, desc := range page {
+			ids[i] = desc.ID
+		}
+		// Accept a partial page once there are no more replacements to try.
+		result, err := h.access.issueLeases(ctx, LeaseIssueRequest{
+			UserID: userID, RelayIDs: ids,
+			RequireAll: refills < maxAccessRefills && len(candidates) > limit,
+		}, targeted)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(result.FullRelayIDs) == 0 {
+			return page, result.Leases, nil
+		}
+		candidates = slices.DeleteFunc(candidates, func(desc relay.Descriptor) bool {
+			return slices.Contains(result.FullRelayIDs, desc.ID)
+		})
 	}
 }
 
