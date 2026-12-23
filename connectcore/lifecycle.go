@@ -101,10 +101,10 @@ func (s *Engine) Shutdown(flushBudget time.Duration) error {
 func (s *Engine) shutdownLocked(flushBudget time.Duration) error {
 	s.mu.Lock()
 	conn := s.conn
-	var inFlightFlush context.CancelFunc
+	var inFlightFlush, inFlightFront context.CancelFunc
 	if conn != nil {
 		conn.flushBudget = flushBudget
-		inFlightFlush = conn.flushCancel
+		inFlightFlush, inFlightFront = conn.flushCancel, conn.flushFrontCancel
 	}
 	s.mu.Unlock()
 	if conn == nil {
@@ -118,8 +118,8 @@ func (s *Engine) shutdownLocked(flushBudget time.Duration) error {
 		if budget <= 0 {
 			budget = defaultFlushBudget
 		}
-		shorten := time.AfterFunc(budget, inFlightFlush)
-		defer shorten.Stop()
+		defer time.AfterFunc(budget, inFlightFlush).Stop()
+		defer time.AfterFunc(telemetryFrontShare(budget), inFlightFront).Stop()
 	}
 	s.teardownExisting()
 	s.mu.Lock()

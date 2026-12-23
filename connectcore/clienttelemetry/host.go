@@ -30,6 +30,7 @@ func NewWithIdentity(brokerURL, appVersion string, platform brokerapi.Platform, 
 		hostIdentity: true,
 		poster:       HTTPClient{BaseURL: brokerURL, HTTP: httpClient, AppVersion: appVersion, Platform: platform, PlatformVersion: platformVersion},
 		appVersion:   appVersion, clientID: installID, now: time.Now,
+		relayChanged: make(chan struct{}, 1),
 	}
 	m.useReportedTraffic()
 	return m, nil

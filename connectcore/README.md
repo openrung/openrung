@@ -116,6 +116,15 @@ without `Stop` loses nothing, because the lock ends with the process. A
 mobile host opens the outbox itself and lends it (`MobileHost.Outbox`); the
 engine never closes that one.
 
+Uploads go to the dedicated telemetry front (`brokerapi.TelemetryFrontURL`)
+first, and to the front discovery chose when that fails; the engine then leaves
+the dedicated front out for 30 minutes (`clienttelemetry.DedicatedFront`).
+Only the discovery front's refusal makes the outbox discard a batch. A host's
+outbox send function takes part without any change: it is called with the URL,
+and the Azure TLS mode in the context, of each front in turn, and reports a
+refusal as `clienttelemetry.ErrBatchRejected`. With a custom broker every
+upload goes to that broker.
+
 `Engine.TelemetryDisabled` turns telemetry off. No telemetry session is begun,
 so no event is recorded, queued or uploaded and no heartbeat is sent; the
 outbox in `TelemetryOutboxDirectory` is not opened and its directory is not

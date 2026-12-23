@@ -4,7 +4,7 @@ go 1.25.5
 
 require (
 	github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate v0.0.0
-	github.com/openrung/openrung/brokerapi v0.13.1
+	github.com/openrung/openrung/brokerapi v0.14.0
 	github.com/openrung/openrung/connectcore v0.0.0
 	github.com/wailsapp/wails/v2 v2.12.0
 	golang.org/x/sys v0.47.0

@@ -3,8 +3,8 @@ module github.com/openrung/openrung/sdkcore
 go 1.26
 
 require (
-	github.com/openrung/openrung/brokerapi v0.13.1
-	github.com/openrung/openrung/connectcore v0.22.1
+	github.com/openrung/openrung/brokerapi v0.14.0
+	github.com/openrung/openrung/connectcore v0.23.0
 	github.com/xtls/xray-core v1.260327.0
 )
 

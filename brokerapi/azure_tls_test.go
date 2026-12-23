@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -265,6 +266,20 @@ func TestBrokerAzureConstantsStayLinked(t *testing.T) {
 	}
 	if azureFrontDoorAddress(net.JoinHostPort(cloudflareBrokerHost, "443")) {
 		t.Fatal("the Cloudflare front also matches the Azure path")
+	}
+}
+
+// The telemetry front serves no relay list, so discovery must never see it, and
+// WithAzureSNI must apply to it, or it would be dialed without SNI.
+func TestTelemetryFrontIsOnlyForTelemetry(t *testing.T) {
+	if slices.Contains(DefaultBrokerURLs(), TelemetryFrontURL) || slices.Contains(BrokerCandidates("").URLs, TelemetryFrontURL) {
+		t.Fatal("the telemetry front is a discovery candidate")
+	}
+	if !EndpointUnboundBrokerFront(TelemetryFrontURL) {
+		t.Fatalf("%s is not recognized as an Azure endpoint", TelemetryFrontURL)
+	}
+	if got, err := TelemetryURL(TelemetryFrontURL); err != nil || got != "https://"+telemetryFrontHost+"/api/v1/telemetry/events" {
+		t.Fatalf("telemetry URL = %q, %v", got, err)
 	}
 }
 
