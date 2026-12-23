@@ -63,7 +63,7 @@
   <script>
     const bytes=value=>{if(!value)return '—';const units=['B','KB','MB','GB','TB'];let n=value,i=0;while(n>=1024&&i<units.length-1){n/=1024;i++}return (i?n.toFixed(1):String(n))+' '+units[i]};
     // The overview's rankings arrive capped at the broker's top 10.
-    const PAGE_SIZE=25,RANK_LIMIT=10;let loading=false,sessionOffset=0,sessionSeq=0,lastTrend=null;
+    const PAGE_SIZE=25,RANK_LIMIT=10;let loading=false,loadSeq=0,sessionOffset=0,sessionSeq=0,lastTrend=null;
     function empty(cols){return `<tr><td colspan="${cols}" class="empty">No telemetry in this window</td></tr>`}
     function failureCell(x){const label=[x.failure_stage,x.failure_reason].filter(Boolean).join(' · ')||'—';return `<td${x.failure_detail?` title="${esc(x.failure_detail)}"`:''}>${esc(label)}</td>`}
     // One badge per session: live sessions read "active", finished successful
@@ -141,7 +141,10 @@
     // Latest-wins: a header click can start a page request while another is
     // in flight, and only the newest response is rendered.
     async function loadSessions(){
-      const seq=++sessionSeq,data=await fetchJSON('/admin/api/dashboard/sessions?'+new URLSearchParams({window:$('window').value,offset:String(sessionOffset),limit:String(PAGE_SIZE),...sortQuery('sessions')}));
+      const seq=++sessionSeq,params=new URLSearchParams({window:$('window').value,offset:String(sessionOffset),limit:String(PAGE_SIZE),...sortQuery('sessions')});
+      let data;
+      try{data=await fetchJSON('/admin/api/dashboard/sessions?'+params)}
+      catch(error){if(seq===sessionSeq)throw error;return}
       if(seq!==sessionSeq)return;
       // If the window shrank underneath the current page, snap back to the last one.
       if(!data.sessions?.length&&data.total>0&&sessionOffset>0){sessionOffset=Math.floor((data.total-1)/PAGE_SIZE)*PAGE_SIZE;return loadSessions()}
@@ -149,17 +152,30 @@
     }
     // The overview and the sessions table load side by side, and each shows as
     // soon as it arrives: one failing or being slow must not hide the other.
-    // quiet reloads (auto-refresh) keep the current page and skip the banner.
+    // A window change supersedes the whole load, including its error banner.
+    // Quiet reloads (auto-refresh) keep the current page and skip the banner.
     async function load({resetPage=false,quiet=false}={}){
-      if(loading)return;
+      if(loading&&quiet)return;
+      const seq=++loadSeq;
       loading=true;$('refresh').disabled=true;if(!quiet)status('Loading telemetry…');if(resetPage)sessionOffset=0;
-      const parts=await Promise.allSettled([fetchJSON('/admin/api/dashboard/overview?window='+encodeURIComponent($('window').value)).then(render),loadSessions()]);
+      const overview=fetchJSON('/admin/api/dashboard/overview?window='+encodeURIComponent($('window').value));
+      const parts=await Promise.allSettled([overview.then(data=>{if(seq===loadSeq)render(data)}),loadSessions()]);
+      if(seq!==loadSeq)return;
       const failed=parts.flatMap((part,i)=>part.status==='rejected'?[`Could not load ${['the overview','sessions'][i]}: ${part.reason.message}`]:[]);
       status(failed.join('. '),failed.length>0);
       loading=false;$('refresh').disabled=false;
     }
     async function flipPage(delta){if(loading)return;sessionOffset=Math.max(0,sessionOffset+delta*PAGE_SIZE);try{await loadSessions()}catch(error){status('Could not load sessions: '+error.message,true)}}
-    $('refresh').addEventListener('click',()=>load({resetPage:true}));setupWindow(()=>load({resetPage:true}));
+    $('refresh').addEventListener('click',()=>load({resetPage:true}));
+    setupWindow(()=>{
+      // Neither panel belongs to the new window until its own request succeeds.
+      lastTrend=null;
+      for(const id of ['updated','cards','trend','trendX','trendY','trendYTitle','failures','activeRelays','activeOs',
+        'countries','cities','isps','access','apps','relays','sessions'])$(id).innerHTML='';
+      $('pageInfo').textContent='';
+      $('prevPage').disabled=$('nextPage').disabled=true;
+      load({resetPage:true});
+    });
     $('prevPage').addEventListener('click',()=>flipPage(-1));$('nextPage').addEventListener('click',()=>flipPage(1));
     // The sessions table is sorted by the broker across every page, one key per
     // column; the relay column sorts by relay ID, so one relay's sessions group.

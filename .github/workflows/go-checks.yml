@@ -297,6 +297,9 @@ jobs:
         working-directory: desktop
         run: node --test scripts/version-injection.test.mjs
 
+      - name: Broker dashboard tests
+        run: node --test internal/broker/dashboard.test.mjs
+
       # The broker proxy worker has no dependencies to install. It runs here
       # because this job already sets up Node.
       - name: Broker proxy worker tests
