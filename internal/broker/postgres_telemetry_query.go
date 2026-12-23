@@ -410,25 +410,20 @@ event_counts AS (
 // The one event-grain row heartbeats feed is relay_seen (a relay's latest
 // receipt and class), so that row still comes from the hourly rollup, kept
 // to the hours whose latest receipt is inside the window.
+//
+// The session flags are lookups, each answered from one hash of the events,
+// and not a join: Postgres expects next to no sessions to be this recent, so
+// it would join by searching all of the window's events for every one of them.
 func telemetryRecentPathCTEs(sessionsWhere string) string {
 	return `WITH ` + telemetryEventsCTE + `,
-window_flags AS (
-	SELECT session_id,
-		bool_or(event = 'connection_attempted') AS attempted,
-		bool_or(event = 'connection_succeeded') AS succeeded,
-		bool_or(event = 'connection_failed') AS failed
-	FROM events
-	GROUP BY session_id
-),
 session_rows AS (
 	SELECT client_id, client_ids, relay_id, operating_system,
 		country, city, organization, asn, isp, last_heartbeat_at,
-		COALESCE(w.attempted, false) AS attempted,
-		COALESCE(w.succeeded, false) AS succeeded,
-		COALESCE(w.failed, false) AS failed,
+		session_id IN (SELECT session_id FROM events WHERE event = 'connection_attempted') AS attempted,
+		session_id IN (SELECT session_id FROM events WHERE event = 'connection_succeeded') AS succeeded,
+		session_id IN (SELECT session_id FROM events WHERE event = 'connection_failed') AS failed,
 		terminal
 	FROM telemetry_sessions
-	LEFT JOIN window_flags w USING (session_id)
 	` + sessionsWhere + `
 ),
 stored_counts AS (` + telemetryEventCountsSelect + `
