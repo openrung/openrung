@@ -170,6 +170,19 @@ func parityTelemetryRecords(now time.Time) []TelemetryRecord {
 		record(33, 33, "relay_attempt_failed", "client-relayfail", "session-relayfail", "relay-4", "192.0.2.71",
 			map[string]string{"error_type": "gamma"}, nil),
 
+		// client-p2, which joined session-precedence above, comes back with three
+		// sessions active at once, two of them on relay-1. Each is a session of
+		// its own, but the client counts once in the window, once per relay and
+		// once in the relays page's connected clients. Its blank city is no city.
+		record(10, 10, "client_seen", "client-p2", "session-return-1", "", "192.0.2.51",
+			map[string]string{"country": "CA", "city": " "}, nil),
+		record(1, 1, "session_heartbeat", "client-p2", "session-return-1", "relay-1", "192.0.2.51",
+			nil, map[string]int64{"session_duration_ms": 480000}),
+		record(1, 1, "session_heartbeat", "client-p2", "session-return-2", "relay-1", "192.0.2.51",
+			nil, map[string]int64{"session_duration_ms": 240000}),
+		record(1, 1, "session_heartbeat", "client-p2", "session-return-3", "relay-3", "192.0.2.51",
+			nil, map[string]int64{"session_duration_ms": 120000}),
+
 		// application_connection events: stored by neither backend — both fold
 		// them into the hourly top-apps rollup keyed by receipt hour and drop
 		// the record. The first is a legacy one-flow event; the second represents
@@ -1280,7 +1293,9 @@ func TestPostgresTelemetryRecentWindowCountsItsOwnConnections(t *testing.T) {
 // TestPostgresTelemetryRecentQueriesUseHourIndex pins that the predicates of
 // the 1h and 24h windows can be answered from the last_seen_hour index: with
 // sequential scans priced out, every query that carries one plans an index
-// scan on it.
+// scan on it. It also pins that Postgres streams the window's sessions instead
+// of storing them for a second reader (see telemetrySessionsCTE); the longer
+// windows share these query bodies.
 func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -1328,6 +1343,9 @@ func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
 		}
 		if !strings.Contains(plan, telemetrySessionHourIndex) {
 			t.Fatalf("%s does not plan through %s:\n%s", name, telemetrySessionHourIndex, plan)
+		}
+		if strings.Contains(plan, "CTE Scan on sessions") {
+			t.Fatalf("%s stores the window's sessions to read them more than once:\n%s", name, plan)
 		}
 	}
 }

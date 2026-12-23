@@ -273,7 +273,10 @@ var (
 )
 
 // telemetrySessionsCTE derives the window-dependent activity flag on top of
-// session_rows, whichever source produced them.
+// session_rows, whichever source produced them. A body reads it exactly once,
+// into groups small enough to read again: Postgres streams a CTE with one
+// reader, but stores the rows of one with several and rereads them all for
+// each, which for a week of sessions took longer than reading the table.
 const telemetrySessionsCTE = `
 sessions AS (
 	SELECT s.*, s.last_heartbeat_at > $4 AND NOT s.terminal AS active
@@ -369,9 +372,7 @@ const telemetryRecentSessionsWhere = `WHERE last_seen_hour > $1::timestamptz - i
 		AND last_seen_at > $1 AND last_occurred_at >= $2 AND started_at <= $3`
 
 // telemetryRollupAggregateColumns are the session columns the overview and
-// relay-stats bodies read. The rollup preamble selects only these: the
-// sessions CTE is materialized and rescanned once per panel, which on a 31-day
-// window dominates the query unless its rows stay narrow.
+// relay-stats bodies read.
 const telemetryRollupAggregateColumns = `client_id, client_ids, relay_id, operating_system,
 	country, city, organization, asn, isp, last_heartbeat_at, attempted, succeeded, failed, terminal`
 
@@ -469,50 +470,70 @@ const telemetrySessionISPLabel = `
 // The Go dispatcher feeds each kind through the same helpers the in-memory path
 // uses (trend bucket filling, sortedCounts, topRelaySummaries)
 // so ranking and tiebreaks stay byte-identical.
-const telemetryOverviewBody = `
+const telemetryOverviewBody = `,
+-- session_groups counts the window's sessions under every session-grain key in
+-- one pass: a row per distinct key of each grain, and the grand total as grain
+-- 'all'. OFFSET 0 keeps the planner from looking through the subquery: it would
+-- take each computed key (active_client, isp) for as many groups as the columns
+-- it reads have combinations, find those too many to hash, and sort every
+-- session instead.
+session_groups AS (
+	SELECT
+		CASE
+			WHEN GROUPING(client_ids) = 0 THEN 'client_ids'
+			WHEN GROUPING(active_client) = 0 THEN 'active_client'
+			WHEN GROUPING(country) = 0 THEN 'country'
+			WHEN GROUPING(city) = 0 THEN 'city'
+			WHEN GROUPING(isp) = 0 THEN 'isp'
+			WHEN GROUPING(relay_id) = 0 THEN 'relay'
+			WHEN GROUPING(operating_system) = 0 THEN 'os'
+			ELSE 'all'
+		END AS grain,
+		COALESCE(active_client, country, city, isp, relay_id, operating_system) AS name,
+		client_ids,
+		COUNT(*) AS sessions,
+		COUNT(*) FILTER (WHERE active) AS active,
+		COUNT(*) FILTER (WHERE attempted) AS attempts,
+		COUNT(*) FILTER (WHERE succeeded) AS successes,
+		COUNT(*) FILTER (WHERE failed) AS failures
+	FROM (
+		SELECT client_ids, CASE WHEN active THEN client_id END AS active_client,
+			country, city, ` + telemetrySessionISPLabel + ` AS isp, relay_id, operating_system,
+			active, attempted, succeeded, failed
+		FROM sessions
+		OFFSET 0
+	) AS window_sessions
+	GROUP BY GROUPING SETS ((), (client_ids), (active_client), (country), (city), (isp), (relay_id), (operating_system))
+)
 -- totals: one row per headline metric. clients counts every distinct client
 -- any in-window session named (a client seen only outside a session still
--- keys its own session), matching the in-memory clients set; the rest reduce
--- the sessions CTE, and active_clients is the distinct-client count among
--- active sessions. Both distinct counts are written so the planner can hash
--- (SELECT DISTINCT) and filter first (WHERE, not FILTER) rather than sort every
--- session of a 31-day window, and clients reads sessions rather than
--- session_rows so session_rows is not materialized a second time.
-SELECT 'totals'::text AS kind, 'clients'::text AS k1, NULL::text AS k2,
-	(SELECT COUNT(*) FROM (SELECT DISTINCT c FROM sessions CROSS JOIN LATERAL unnest(sessions.client_ids) AS c) AS distinct_clients)::bigint AS v1,
+-- keys its own session), matching the in-memory clients set, and is written so
+-- the planner can hash it; active_clients is the distinct-client count among
+-- active sessions.
+SELECT 'totals'::text AS kind, 'clients'::text AS k1, NULL::text AS k2, COUNT(*)::bigint AS v1,
 	NULL::bigint AS v2, NULL::bigint AS v3, NULL::bigint AS v4
+FROM (SELECT DISTINCT c FROM session_groups CROSS JOIN LATERAL unnest(client_ids) AS c WHERE grain = 'client_ids') AS distinct_clients
 UNION ALL
-SELECT 'totals', 'sessions', NULL, COUNT(*), NULL, NULL, NULL FROM sessions
+SELECT 'totals', 'active_clients', NULL, COUNT(name), NULL, NULL, NULL FROM session_groups WHERE grain = 'active_client'
 UNION ALL
-SELECT 'totals', 'attempts', NULL, COUNT(*) FILTER (WHERE attempted), NULL, NULL, NULL FROM sessions
-UNION ALL
-SELECT 'totals', 'successes', NULL, COUNT(*) FILTER (WHERE succeeded), NULL, NULL, NULL FROM sessions
-UNION ALL
-SELECT 'totals', 'failures', NULL, COUNT(*) FILTER (WHERE failed), NULL, NULL, NULL FROM sessions
-UNION ALL
-SELECT 'totals', 'active_clients', NULL, COUNT(DISTINCT client_id), NULL, NULL, NULL FROM sessions WHERE active
-UNION ALL
-SELECT 'totals', 'active_sessions', NULL, COUNT(*) FILTER (WHERE active), NULL, NULL, NULL FROM sessions
+SELECT 'totals', total.name, NULL, total.count, NULL, NULL, NULL
+FROM session_groups CROSS JOIN LATERAL (VALUES
+	('sessions', sessions), ('attempts', attempts), ('successes', successes), ('failures', failures),
+	('active_sessions', active)
+) AS total(name, count)
+WHERE grain = 'all'
 UNION ALL
 -- session-grain count groups, one distinct value per session (btrim mirrors the
 -- accumulator's non-empty test); sortedCounts ranks and truncates each kind.
-SELECT 'top_countries', country, NULL, COUNT(*), NULL, NULL, NULL FROM sessions WHERE btrim(country) <> '' GROUP BY country
-UNION ALL
-SELECT 'top_cities', city, NULL, COUNT(*), NULL, NULL, NULL FROM sessions WHERE btrim(city) <> '' GROUP BY city
-UNION ALL
-SELECT 'top_isps', ` + telemetrySessionISPLabel + `, NULL, COUNT(*), NULL, NULL, NULL
-FROM sessions WHERE btrim(` + telemetrySessionISPLabel + `) <> '' GROUP BY 2
-UNION ALL
-SELECT 'active_by_relay', relay_id, NULL, COUNT(*), NULL, NULL, NULL FROM sessions WHERE active AND btrim(relay_id) <> '' GROUP BY relay_id
-UNION ALL
-SELECT 'active_by_country', country, NULL, COUNT(*), NULL, NULL, NULL FROM sessions WHERE active AND btrim(country) <> '' GROUP BY country
-UNION ALL
-SELECT 'active_by_city', city, NULL, COUNT(*), NULL, NULL, NULL FROM sessions WHERE active AND btrim(city) <> '' GROUP BY city
-UNION ALL
-SELECT 'active_by_isp', ` + telemetrySessionISPLabel + `, NULL, COUNT(*), NULL, NULL, NULL
-FROM sessions WHERE active AND btrim(` + telemetrySessionISPLabel + `) <> '' GROUP BY 2
-UNION ALL
-SELECT 'active_by_os', operating_system, NULL, COUNT(*), NULL, NULL, NULL FROM sessions WHERE active AND btrim(operating_system) <> '' GROUP BY operating_system
+SELECT panel.kind, session_groups.name, NULL, panel.count, NULL, NULL, NULL
+FROM session_groups CROSS JOIN LATERAL (VALUES
+	('country', 'top_countries', sessions), ('country', 'active_by_country', active),
+	('city', 'top_cities', sessions), ('city', 'active_by_city', active),
+	('isp', 'top_isps', sessions), ('isp', 'active_by_isp', active),
+	('relay', 'active_by_relay', active),
+	('os', 'active_by_os', active)
+) AS panel(grain, kind, count)
+WHERE panel.grain = session_groups.grain AND btrim(session_groups.name) <> '' AND panel.count > 0
 UNION ALL
 -- trend: hourly attempt/success/failure counts. The hour rides in v1 as epoch
 -- seconds; the caller rebuilds it and adds it by index into the pre-filled
@@ -761,15 +782,20 @@ relay_events AS (
 	WHERE kind IN ('relay_ok', 'relay_fail', 'relay_seen')
 	GROUP BY k1
 ),
+relay_clients AS (
+	SELECT relay_id, client_id, COUNT(*) AS sessions, COUNT(*) FILTER (WHERE active) AS active
+	FROM sessions
+	WHERE relay_id <> ''
+	GROUP BY relay_id, client_id
+),
 relay_sessions AS (
 	SELECT
 		relay_id,
-		COUNT(*)::bigint AS sessions,
-		COUNT(DISTINCT client_id)::bigint AS clients,
-		COUNT(*) FILTER (WHERE active)::bigint AS active_sessions,
-		COUNT(DISTINCT client_id) FILTER (WHERE active)::bigint AS active_clients
-	FROM sessions
-	WHERE relay_id <> ''
+		SUM(sessions)::bigint AS sessions,
+		COUNT(*)::bigint AS clients,
+		SUM(active)::bigint AS active_sessions,
+		COUNT(*) FILTER (WHERE active > 0)::bigint AS active_clients
+	FROM relay_clients
 	GROUP BY relay_id
 ),
 -- The modal relay_attempt_failed reason per relay; the (occurrences DESC,
@@ -803,11 +829,12 @@ LEFT JOIN relay_top_reasons r USING (relay_id)
 WHERE e.node_class <> '' OR e.relay_id = ANY($5)
 UNION ALL
 SELECT '', '', 0, 0, '', 0, 0, 0,
-	COUNT(DISTINCT sessions.client_id) FILTER (WHERE sessions.active)::bigint,
+	COUNT(DISTINCT relay_clients.client_id)::bigint,
 	NULL
-FROM sessions
-JOIN relay_events trusted ON trusted.relay_id = sessions.relay_id
-	AND (trusted.node_class <> '' OR trusted.relay_id = ANY($5))`
+FROM relay_clients
+JOIN relay_events trusted ON trusted.relay_id = relay_clients.relay_id
+	AND (trusted.node_class <> '' OR trusted.relay_id = ANY($5))
+WHERE relay_clients.active > 0`
 
 var telemetryRelayStatsEventsQuery = telemetryEventPathCTEs + telemetryRelayStatsBody
 
@@ -1035,7 +1062,7 @@ func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Dur
 }
 
 // TelemetryRelayStats implements TelemetryQuerier with one statement: the
-// window's sessions and event counts each materialize once and only per-relay
+// window's sessions and event counts are each read once and only per-relay
 // rows (plus the sentinel totals row) travel back to Go.
 func (s *PostgresTelemetrySink) TelemetryRelayStats(now time.Time, window time.Duration, registeredIDs []string) (relayTelemetryStats, error) {
 	if err := s.flush(); err != nil {
