@@ -81,6 +81,12 @@ func (s *PostgresStore) IssueLeases(parent context.Context, req LeaseIssueReques
 		}
 		eligible[relayID] = count < req.MaxPerRelay
 	}
+	if req.RequireAll {
+		if full := plan.fullRelays(eligible); len(full) > 0 {
+			// The deferred rollback releases the locks and any new state rows.
+			return LeaseIssueResult{FullRelayIDs: full}, nil
+		}
+	}
 	victimsByRelay := plan.victims(eligible)
 
 	var result LeaseIssueResult

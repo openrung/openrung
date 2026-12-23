@@ -79,9 +79,14 @@ func (h *leaseHarness) applied() int64 {
 	return revisions[h.relay.ID]
 }
 
+func (a *accessService) issueOne(userID, relayID string) ([]Lease, error) {
+	result, err := a.issueLeases(context.Background(), LeaseIssueRequest{UserID: userID, RelayIDs: []string{relayID}}, true)
+	return result.Leases, err
+}
+
 func (h *leaseHarness) issue(user User) Lease {
 	h.t.Helper()
-	leases, err := h.access.issueLeases(context.Background(), user.ID, []string{h.relay.ID})
+	leases, err := h.access.issueOne(user.ID, h.relay.ID)
 	if err != nil || len(leases) != 1 {
 		h.t.Fatalf("issue: %v %v", leases, err)
 	}
@@ -409,7 +414,7 @@ func TestLeasePollRetainsNoStateForRefusedOrAbandonedRequests(t *testing.T) {
 func TestAdminLeaseLookupResolvesLabel(t *testing.T) {
 	h := newLeaseHarness(t)
 	user := enrollLeaseUser(t, h.store, h.now())
-	leases, err := h.access.issueLeases(context.Background(), user.ID, []string{h.relay.ID})
+	leases, err := h.access.issueOne(user.ID, h.relay.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,18 +609,18 @@ func TestLeaseServiceAppliesConfiguredCapsAndTTL(t *testing.T) {
 	access.now = func() time.Time { return now }
 	user := enrollLeaseUser(t, store, now)
 	a, b := "relay_"+strings.Repeat("a", 32), "relay_"+strings.Repeat("b", 32)
-	first, err := access.issueLeases(context.Background(), user.ID, []string{a})
+	first, err := access.issueOne(user.ID, a)
 	if err != nil || len(first) != 1 || !first[0].ExpiresAt.Equal(now.Add(10*time.Minute)) {
 		t.Fatalf("issue = %+v, %v", first, err)
 	}
-	second, err := access.issueLeases(context.Background(), user.ID, []string{b})
+	second, err := access.issueOne(user.ID, b)
 	if err != nil || len(second) != 1 {
 		t.Fatalf("second issue = %+v, %v", second, err)
 	}
 	if evicted, _ := store.LeaseByID(context.Background(), first[0].ID); evicted.RevokedAt.IsZero() {
 		t.Fatal("the per-user cap of 1 did not evict the first lease")
 	}
-	if _, err := access.issueLeases(context.Background(), "user_"+strings.Repeat("0", 32), []string{a}); err == nil {
+	if _, err := access.issueOne("user_"+strings.Repeat("0", 32), a); err == nil {
 		t.Fatal("issuing for an unknown user succeeded")
 	}
 	if newAccessService(relayOnlyStore{store}, Config{}) != nil {

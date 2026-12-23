@@ -297,6 +297,188 @@ func TestAccessTargetedRequestIssuesOnlyForTheTarget(t *testing.T) {
 	}
 }
 
+// fillRelay gives n other users a live lease on the relay.
+func (h *accessHarness) fillRelay(desc relay.Descriptor, n int) {
+	h.t.Helper()
+	for range n {
+		user := enrollLeaseUser(h.t, h.store, h.now())
+		if leases, err := h.access.issueOne(user.ID, desc.ID); err != nil || len(leases) != 1 {
+			h.t.Fatalf("fill %s: got %d leases, %v", desc.PublicHost, len(leases), err)
+		}
+	}
+}
+
+func TestAccessReplacesRelaysAtTheirLeaseCap(t *testing.T) {
+	h := newAccessHarness(t)
+	h.access.maxLeasesPerRelay = 5
+	var relays []relay.Descriptor
+	for i, name := range []string{"a", "b", "c", "d"} {
+		desc := h.addRelay(name, byte('a'+i), "JP", nil)
+		h.autoAck(desc)
+		relays = append(relays, desc)
+	}
+	// Only d has room, whatever the ranking puts first.
+	for _, desc := range relays[:3] {
+		h.fillRelay(desc, 5)
+	}
+	token, userID := h.token()
+	rec, resp := h.request(token, `{"limit":2}`)
+	if rec.Code != http.StatusOK || len(resp.Relays) != 1 || resp.Relays[0].ID != relays[3].ID {
+		t.Fatalf("answer with three full relays: %d %s", rec.Code, rec.Body.String())
+	}
+	if leases := h.liveLeases(userID); len(leases) != 1 {
+		t.Fatalf("leases = %+v", leases)
+	}
+}
+
+// Keep the ranking fixed across requests so each test controls exactly which
+// relays are selected, reserved and replaced.
+type fixedAccessRanking struct {
+	RelayStore
+	ranked  []relay.Descriptor
+	weights map[string]float64
+}
+
+func (s fixedAccessRanking) ListRanked(time.Time, int) ([]relay.Descriptor, RankingInputs, error) {
+	return s.ranked, RankingInputs{Weights: s.weights}, nil
+}
+
+func newRefillHarness(t *testing.T) (*accessHarness, []relay.Descriptor) {
+	t.Helper()
+	h := newAccessHarness(t)
+	h.access.maxLeasesPerRelay = 5
+	h.access.maxLeasesPerUser = 2
+	var ranked []relay.Descriptor
+	for i, name := range []string{"a", "b", "c", "d"} {
+		desc := h.addRelay(name, byte('a'+i), "JP", nil)
+		h.autoAck(desc)
+		ranked = append(ranked, desc)
+	}
+	h.handler.store = fixedAccessRanking{RelayStore: h.store, ranked: ranked}
+	return h, ranked
+}
+
+func TestAccessRefillStopsAtTheLimitAndKeepsIssuedLeases(t *testing.T) {
+	h, ranked := newRefillHarness(t)
+	h.fillRelay(ranked[1], 5)
+	h.fillRelay(ranked[2], 5)
+	token, userID := h.token()
+	rec, resp := h.request(token, `{"limit":2}`)
+	// B and its replacement C are full. Only A and D should be issued.
+	if rec.Code != http.StatusOK || len(resp.Relays) != 2 || resp.Relays[0].ID != ranked[0].ID || resp.Relays[1].ID != ranked[3].ID {
+		t.Fatalf("want A,D after two refills, got %d %s", rec.Code, rec.Body.String())
+	}
+	if live := h.liveLeases(userID); len(live) != 2 {
+		t.Fatalf("live leases = %+v", live)
+	}
+
+	// With A, B and C full and limit 1, D is beyond the two refills.
+	h.fillRelay(ranked[0], 4)
+	other, _ := h.token()
+	if rec, resp := h.request(other, `{"limit":1}`); rec.Code != http.StatusOK || len(resp.Relays) != 0 {
+		t.Fatalf("refill past the bound: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAccessRefillPreservesLiveCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		others int
+	}{
+		{"room", 0},
+		{"full", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ranked := newRefillHarness(t)
+			token, userID := h.token()
+			// C is oldest at the user cap. When B is full, the request
+			// needs A and C, so only D may be evicted to make room for A.
+			c, d := ranked[2], ranked[3]
+			var credential string
+			for _, desc := range []relay.Descriptor{c, d} {
+				rec, resp := h.request(token, `{"relay_id":"`+desc.ID+`"}`)
+				if rec.Code != http.StatusOK || len(resp.Relays) != 1 {
+					t.Fatalf("seed lease: %d %s", rec.Code, rec.Body.String())
+				}
+				if desc.ID == c.ID {
+					credential = resp.Relays[0].ClientID
+				}
+				h.advance(time.Second)
+			}
+			h.fillRelay(ranked[1], 5)
+			h.fillRelay(c, tc.others)
+			rec, resp := h.request(token, `{"limit":2}`)
+			if rec.Code != http.StatusOK || len(resp.Relays) != 2 || resp.Relays[0].ID != ranked[0].ID || resp.Relays[1].ID != c.ID {
+				t.Fatalf("want A,C after refill, got %d %s", rec.Code, rec.Body.String())
+			}
+			if resp.Relays[1].ClientID != credential {
+				t.Fatal("refill replaced C's live credential")
+			}
+			if live := h.liveLeases(userID); len(live) != 2 || live[0].RelayID == d.ID || live[1].RelayID == d.ID {
+				t.Fatalf("expected only D to be evicted, live leases = %+v", live)
+			}
+		})
+	}
+}
+
+func TestAccessRefillPreservesWSSAndRankOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		full      int
+		drainLast bool
+		want      [2]int
+	}{
+		{"replace reserved C with D", 2, false, [2]int{0, 3}},
+		{"rank B ahead of promoted C", 0, false, [2]int{1, 2}},
+		{"do not promote drained D", 2, true, [2]int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ranked := newRefillHarness(t)
+			// A and B are plain. C gets the reserved second slot.
+			for i := 2; i <= 3; i++ {
+				ranked[i].NodeClass = relay.NodeClassFoundation
+				ranked[i].WSSFronts = []relay.WSSFrontDescriptor{{ID: "front-a", URL: "wss://a.example.com/api/v1/wss-bridge", ProtocolVersion: relay.WSSProtocolVersion}}
+			}
+			if tc.drainLast {
+				h.handler.store = fixedAccessRanking{RelayStore: h.store, ranked: ranked, weights: map[string]float64{ranked[3].ID: 0}}
+			}
+			h.fillRelay(ranked[tc.full], 5)
+			token, _ := h.token()
+			rec, resp := h.request(token, `{"limit":2}`)
+			if rec.Code != http.StatusOK || len(resp.Relays) != 2 || resp.Relays[0].ID != ranked[tc.want[0]].ID || resp.Relays[1].ID != ranked[tc.want[1]].ID {
+				t.Fatalf("want ranks %v, got %d %s", tc.want, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestAccessKeepsRoomForTargetedRequests(t *testing.T) {
+	h := newAccessHarness(t)
+	h.access.maxLeasesPerRelay = 5
+	a := h.addRelay("a", 'a', "JP", nil)
+	h.autoAck(a)
+	h.fillRelay(a, 4)
+
+	// Four of five leases taken: the last is kept for targeted requests.
+	token, _ := h.token()
+	if rec, resp := h.request(token, `{}`); rec.Code != http.StatusOK || len(resp.Relays) != 0 {
+		t.Fatalf("untargeted request took the reserved room: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec, resp := h.request(token, `{"country":"JP"}`); rec.Code != http.StatusOK || len(resp.Relays) != 1 {
+		t.Fatalf("country request: %d %s", rec.Code, rec.Body.String())
+	}
+	// The user now holds a lease, so an untargeted request extends it even
+	// though the relay has no room.
+	if rec, resp := h.request(token, `{}`); rec.Code != http.StatusOK || len(resp.Relays) != 1 {
+		t.Fatalf("extension on a full relay: %d %s", rec.Code, rec.Body.String())
+	}
+	// The cap itself holds for targeted requests too.
+	other, _ := h.token()
+	if rec, resp := h.request(other, `{"limit":1,"relay_id":"`+a.ID+`"}`); rec.Code != http.StatusOK || len(resp.Relays) != 0 {
+		t.Fatalf("targeted request past the cap: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestAccessRenewalKeepsTheCredentialAndExtendsExpiry(t *testing.T) {
 	h := newAccessHarness(t)
 	a := h.addRelay("a", 'a', "JP", nil)
