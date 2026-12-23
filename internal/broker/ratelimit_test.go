@@ -3,6 +3,7 @@ package broker
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -104,6 +105,15 @@ func TestWSSTicketRateKeySeparatesClientsBehindSharedSource(t *testing.T) {
 			t.Fatalf("invalid client ID key = %q, want source fallback", got)
 		}
 	}
+
+	fromIPv6 := func(remote string) string {
+		r := request("client-1")
+		r.RemoteAddr = remote
+		return key(r)
+	}
+	if fromIPv6("[2001:db8:1:2::1]:1000") != fromIPv6("[2001:db8:1:2:ffff::9]:1000") {
+		t.Fatal("one client has a budget per address of its IPv6 /64")
+	}
 }
 
 func TestWSSTicketRateLimiterDoesNotCollapseSharedSourceClients(t *testing.T) {
@@ -136,6 +146,52 @@ func TestWSSTicketRateLimiterDoesNotCollapseSharedSourceClients(t *testing.T) {
 	}
 	if hits != 2 {
 		t.Fatalf("handler hits = %d, want one request for each client", hits)
+	}
+}
+
+// Every public budget counts one IPv6 /64, like one IPv4 address, as a source.
+// Only a relay's heartbeats and lease polls count by the full address.
+func TestServerRateLimitsGroupIPv6Sources(t *testing.T) {
+	once := RateLimit{PerSecond: 0.001, Burst: 1}
+	for endpoint, grouped := range map[string]bool{
+		"GET /api/v1/relays":               true,
+		"POST /api/v1/telemetry/events":    true,
+		"POST /api/v1/users/challenge":     true,
+		"POST /api/v1/users/auth":          true,
+		"POST /api/v1/access":              true,
+		"POST /api/v1/relays/register":     true,
+		"POST /api/v1/relays/id/heartbeat": false,
+		"GET /api/v1/relays/id/leases":     false,
+	} {
+		t.Run(endpoint, func(t *testing.T) {
+			server := NewServer(NewStore(), Config{
+				SigningSeed:   testSigningSeed(),
+				UserTokenKey:  testUserTokenKey(),
+				TelemetrySink: &memoryTelemetrySink{},
+				RateLimits:    RateLimits{RelayList: once, Telemetry: once, UserAuth: once, Access: once, RelayRegistration: once},
+			})
+			method, path, _ := strings.Cut(endpoint, " ")
+			for _, test := range []struct {
+				remote  string
+				limited bool
+			}{
+				{remote: "[2001:db8:1:2::1]:1000"},
+				{remote: "[2001:db8:1:2::1]:1001", limited: true},
+				{remote: "[2001:db8:1:2:ffff::9]:1000", limited: grouped},
+				{remote: "[2001:db8:1:3::1]:1000"},
+				{remote: "203.0.113.1:1000"},
+				{remote: "[::ffff:203.0.113.1]:1000", limited: true},
+				{remote: "203.0.113.2:1000"},
+			} {
+				request := httptest.NewRequest(method, path, nil)
+				request.RemoteAddr = test.remote
+				recorder := httptest.NewRecorder()
+				server.ServeHTTP(recorder, request)
+				if limited := recorder.Code == http.StatusTooManyRequests; limited != test.limited {
+					t.Fatalf("%s: status %d, want limited = %v", test.remote, recorder.Code, test.limited)
+				}
+			}
+		})
 	}
 }
 

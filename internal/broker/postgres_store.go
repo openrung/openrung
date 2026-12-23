@@ -2,7 +2,11 @@ package broker
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -179,11 +183,17 @@ CREATE TABLE IF NOT EXISTS relay_sessions (
 	last_heartbeat_at timestamptz NOT NULL,
 	terminal_at timestamptz,
 	updated_at timestamptz NOT NULL,
-	attributes jsonb NOT NULL DEFAULT '{}'::jsonb
+	attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+	source_key text NOT NULL DEFAULT ''
 );
 
 ALTER TABLE relay_sessions
 	ADD COLUMN IF NOT EXISTS attributes jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+-- source_key is the sourceKey of the session's first heartbeat. Rows from a
+-- broker without it share '' until their next heartbeat.
+ALTER TABLE relay_sessions
+	ADD COLUMN IF NOT EXISTS source_key text NOT NULL DEFAULT '';
 
 -- relay_sessions carries no secondary index. Prune keeps it down to the
 -- sessions of the last rankingWindow, which every reader scans whole, and
@@ -191,6 +201,9 @@ ALTER TABLE relay_sessions
 -- on (relay_id, last_heartbeat_at) was never chosen and grew with each one.
 DROP INDEX IF EXISTS relay_sessions_active_by_relay_idx;
 
+-- One row per relayReport, its latest: event_id is made of the sourceKey, the
+-- relay and the outcome, where earlier brokers stored each event under its own
+-- ID.
 CREATE TABLE IF NOT EXISTS relay_metrics (
 	event_id text PRIMARY KEY,
 	relay_id text NOT NULL,
@@ -337,6 +350,9 @@ type PostgresStore struct {
 	// ingestion (see RelayNodeClasses).
 	classes *relayClassCache
 
+	// sourceSecret keys sourceKey; it is random per process.
+	sourceSecret []byte
+
 	// pendingTelemetry buffers relay session and metric writes between
 	// flushes (see RecordRelayTelemetry). telemetryFlushMu serialises
 	// flushes so two cannot reorder the buffer.
@@ -363,9 +379,12 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	if err != nil {
 		return nil, fmt.Errorf("open relay database: %w", err)
 	}
+	sourceSecret := make([]byte, sha256.Size)
+	rand.Read(sourceSecret) // never returns an error
 	store := &PostgresStore{
 		pool:           pool,
 		classes:        newRelayClassCache(relayClassCacheTTL, relayClassCacheMaxEntries),
+		sourceSecret:   sourceSecret,
 		flushDone:      make(chan struct{}),
 		leaseIndexDone: make(chan struct{}),
 	}
@@ -914,7 +933,16 @@ func (s *PostgresStore) Prune(now time.Time) ([]relay.Descriptor, error) {
 	}
 
 	cutoff := now.Add(-rankingWindow)
-	if _, err := s.pool.Exec(ctx, `DELETE FROM relay_metrics WHERE observed_at < $1`, cutoff); err != nil {
+	// Both prunes skip a locked row, because a flush is writing it. Waiting for
+	// it could deadlock, or end in deleting what the flush has just renewed.
+	if _, err := s.pool.Exec(ctx, `
+		DELETE FROM relay_metrics
+		WHERE event_id IN (
+			SELECT event_id FROM relay_metrics
+			WHERE observed_at < $1
+			FOR UPDATE SKIP LOCKED
+		)
+	`, cutoff); err != nil {
 		return nil, err
 	}
 	// A session ages out by its terminal event, or by its last heartbeat when
@@ -926,6 +954,7 @@ func (s *PostgresStore) Prune(now time.Time) ([]relay.Descriptor, error) {
 			SELECT session_id FROM relay_sessions
 			WHERE COALESCE(terminal_at, last_heartbeat_at) < $1
 			LIMIT $2
+			FOR UPDATE SKIP LOCKED
 		)
 	`, cutoff, relaySessionPruneBatch); err != nil {
 		return nil, err
@@ -951,7 +980,7 @@ func (s *PostgresStore) Prune(now time.Time) ([]relay.Descriptor, error) {
 func (s *PostgresStore) RecordRelayTelemetry(_ context.Context, records []TelemetryRecord, now time.Time) error {
 	var ops relayTelemetryOps
 	for _, record := range records {
-		queueRelayTelemetry(&ops, record, now)
+		queueRelayTelemetry(&ops, record, s.sourceKey(record), now)
 	}
 	if len(ops) == 0 {
 		return nil
@@ -964,6 +993,15 @@ func (s *PostgresStore) RecordRelayTelemetry(_ context.Context, records []Teleme
 		slog.Warn("dropped buffered relay telemetry writes over pending cap", "dropped", dropped)
 	}
 	return nil
+}
+
+// sourceKey names the record's source without storing its address: an HMAC
+// whose key exists only in this process, so after a restart every source is a
+// new one.
+func (s *PostgresStore) sourceKey(record TelemetryRecord) string {
+	mac := hmac.New(sha256.New, s.sourceSecret)
+	mac.Write([]byte(rankingSource(record)))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)[:16])
 }
 
 // relayTelemetryOp is one buffered relay_sessions or relay_metrics statement.
@@ -1218,7 +1256,8 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 // metricSnapshots builds the ranking inputs: the 30-minute telemetry snapshot
 // per relay plus, as a parallel map, the operator ranking-weight overrides (a
 // relay without telemetry has no snapshot entry, so the weight cannot ride
-// inside it without its zero value reading as weight 0). Each latency is the
+// inside it without its zero value reading as weight 0). A source counts for at
+// most rankingMaxSourceSessions active sessions per relay. Each latency is the
 // median of the window's positive values; nulls and values <= 0 are not
 // measurements. A positive tcp_ms is one measured TCP handshake.
 func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map[string]RelayMetricsSnapshot, map[string]float64, error) {
@@ -1228,11 +1267,15 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 	}
 	snapshots := make(map[string]RelayMetricsSnapshot)
 	activeRows, err := s.pool.Query(ctx, `
-		SELECT relay_id, COUNT(*)::bigint
-		FROM relay_sessions
-		WHERE terminal_at IS NULL AND last_heartbeat_at > $1
+		SELECT relay_id, SUM(LEAST(sessions, $2))::bigint
+		FROM (
+			SELECT relay_id, COUNT(*) AS sessions
+			FROM relay_sessions
+			WHERE terminal_at IS NULL AND last_heartbeat_at > $1
+			GROUP BY relay_id, source_key
+		) AS by_source
 		GROUP BY relay_id
-	`, now.Add(-activeSessionTimeout))
+	`, now.Add(-activeSessionTimeout), int64(rankingMaxSourceSessions))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1298,7 +1341,7 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 	return snapshots, weights, metricRows.Err()
 }
 
-func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now time.Time) {
+func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, sourceKey string, now time.Time) {
 	event := record.Event
 	observedAt := record.ReceivedAt
 	if observedAt.IsZero() {
@@ -1314,8 +1357,8 @@ func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now t
 			return
 		}
 		batch.Queue(`
-			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
-			VALUES ($1, $2, $3, $4, NULL, $5)
+			INSERT INTO relay_sessions (session_id, client_id, relay_id, source_key, last_heartbeat_at, terminal_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, NULL, $6)
 			ON CONFLICT (session_id) DO UPDATE SET
 				-- The session belongs to the relay and client of its latest
 				-- heartbeat; one that is written late does not take it back.
@@ -1327,6 +1370,7 @@ func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now t
 					WHEN EXCLUDED.last_heartbeat_at >= relay_sessions.last_heartbeat_at THEN EXCLUDED.relay_id
 					ELSE relay_sessions.relay_id
 				END,
+				source_key = COALESCE(NULLIF(relay_sessions.source_key, ''), EXCLUDED.source_key),
 				last_heartbeat_at = GREATEST(relay_sessions.last_heartbeat_at, EXCLUDED.last_heartbeat_at),
 				terminal_at = CASE
 					WHEN relay_sessions.terminal_at IS NOT NULL
@@ -1335,27 +1379,26 @@ func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now t
 					ELSE NULL
 				END,
 				updated_at = EXCLUDED.updated_at
-		`, event.SessionID, event.ClientID, event.RelayID, observedAt, now)
+		`, event.SessionID, event.ClientID, event.RelayID, sourceKey, observedAt, now)
 	case "connection_succeeded", "relay_failover":
 		if event.RelayID != "" {
-			queueMetric(batch, event.EventID, event.RelayID, observedAt, true, false, event.Measurements)
+			queueMetric(batch, event, sourceKey, false, observedAt)
 		}
 	case "relay_attempt_failed":
 		if event.RelayID != "" {
-			queueMetric(batch, event.EventID, event.RelayID, observedAt, false, true, event.Measurements)
+			queueMetric(batch, event, sourceKey, true, observedAt)
 		}
 	case "connection_ended", "tunnel_stopped", "connection_failed":
 		queueSessionTerminal(batch, event, observedAt, now)
 	}
 }
 
-func queueMetric(batch *relayTelemetryOps, eventID, relayID string, observedAt time.Time, success, failure bool, measurements map[string]int64) {
-	successCount, failureCount := 0, 0
-	if success {
-		successCount = 1
-	}
-	if failure {
-		failureCount = 1
+// queueMetric stores the event as its source's latest success or failure at the
+// relay. The source is the one its session was stored with, else sourceKey.
+func queueMetric(batch *relayTelemetryOps, event TelemetryEvent, sourceKey string, failed bool, observedAt time.Time) {
+	outcome, successCount, failureCount, measurements := "success", 1, 0, event.Measurements
+	if failed {
+		outcome, successCount, failureCount, measurements = "failure", 0, 1, nil
 	}
 
 	batch.Queue(`
@@ -1368,17 +1411,27 @@ func queueMetric(batch *relayTelemetryOps, eventID, relayID string, observedAt t
 			tcp_ms,
 			tunnel_start_ms,
 			internet_probe_ms
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (event_id) DO NOTHING
+		) VALUES (
+			COALESCE((SELECT NULLIF(source_key, '') FROM relay_sessions WHERE session_id = $9), $10) || $1,
+			$2, $3, $4, $5, $6, $7, $8
+		)
+		ON CONFLICT (event_id) DO UPDATE SET
+			observed_at = EXCLUDED.observed_at,
+			tcp_ms = EXCLUDED.tcp_ms,
+			tunnel_start_ms = EXCLUDED.tunnel_start_ms,
+			internet_probe_ms = EXCLUDED.internet_probe_ms
+		WHERE EXCLUDED.observed_at >= relay_metrics.observed_at
 	`,
-		eventID,
-		relayID,
+		"/"+event.RelayID+"/"+outcome,
+		event.RelayID,
 		observedAt,
 		successCount,
 		failureCount,
 		positiveInt64(measurements["relay_tcp_ms"]),
 		positiveInt64(measurements["tunnel_start_ms"]),
 		positiveInt64(measurements["internet_probe_ms"]),
+		event.SessionID,
+		sourceKey,
 	)
 }
 

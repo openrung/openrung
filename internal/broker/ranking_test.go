@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"strings"
@@ -515,8 +516,8 @@ func TestRelayScoreHandshakeCarriesItsWeight(t *testing.T) {
 
 // latencyMedianEvents feed a relay TCP samples 100, 200, 5000 and one success
 // without a measurement (median 200), internet probe samples 3000 and 4000
-// (median 3500, interpolated like percentile_cont). Three handshakes were
-// measured, one of them resent.
+// (median 3500, interpolated like percentile_cont), each from its own source.
+// Three handshakes were measured, one of them resent.
 func latencyMedianEvents(relayID string, at time.Time) []TelemetryRecord {
 	samples := []map[string]int64{
 		{"relay_tcp_ms": 100, "internet_probe_ms": 3000},
@@ -526,7 +527,7 @@ func latencyMedianEvents(relayID string, at time.Time) []TelemetryRecord {
 	}
 	records := make([]TelemetryRecord, len(samples))
 	for i, measurements := range samples {
-		records[i] = TelemetryRecord{ReceivedAt: at, Event: TelemetryEvent{
+		records[i] = TelemetryRecord{ReceivedAt: at, SourceIP: fmt.Sprintf("198.51.100.%d", i+1), Event: TelemetryEvent{
 			EventID:      "latency-median-" + string(rune('a'+i)),
 			Event:        "connection_succeeded",
 			OccurredAt:   at,
@@ -557,4 +558,186 @@ func TestStoreMetricSnapshotsUseLatencyMedians(t *testing.T) {
 	snapshots, _ := store.metricSnapshotsLocked(now.Add(time.Minute))
 	store.mu.RUnlock()
 	assertLatencyMedians(t, snapshots["relay_median"])
+}
+
+// rankingFeed drives one store through its public interface: report uploads
+// events from a source, and snapshot reads a relay's ranking inputs back.
+type rankingFeed struct {
+	t     *testing.T
+	store RelayStore
+	sent  int
+}
+
+// eachRankingStore holds both stores to one scenario.
+func eachRankingStore(t *testing.T, scenario func(*rankingFeed)) {
+	t.Run("memory", func(t *testing.T) { scenario(&rankingFeed{t: t, store: NewStore()}) })
+	t.Run("postgres", func(t *testing.T) { scenario(&rankingFeed{t: t, store: newTestPostgresStore(t)}) })
+}
+
+func (f *rankingFeed) report(at time.Time, source string, event TelemetryEvent) {
+	f.t.Helper()
+	f.sent++
+	event.EventID = fmt.Sprintf("event-%d", f.sent)
+	event.OccurredAt = at
+	record := TelemetryRecord{ReceivedAt: at, SourceIP: source, Event: event}
+	if err := f.store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{record}, at); err != nil {
+		f.t.Fatalf("record relay telemetry: %v", err)
+	}
+}
+
+// succeeded reports a connection whose internet probe took ten times tcpMS.
+func (f *rankingFeed) succeeded(at time.Time, source, relayID string, tcpMS int64) {
+	f.t.Helper()
+	f.report(at, source, TelemetryEvent{Event: "connection_succeeded", RelayID: relayID, Measurements: map[string]int64{"relay_tcp_ms": tcpMS, "internet_probe_ms": 10 * tcpMS}})
+}
+
+// failed also claims a latency, which a failure never measures.
+func (f *rankingFeed) failed(at time.Time, source, relayID string) {
+	f.t.Helper()
+	f.report(at, source, TelemetryEvent{Event: "relay_attempt_failed", RelayID: relayID, Measurements: map[string]int64{"relay_tcp_ms": 9000}})
+}
+
+func (f *rankingFeed) heartbeat(at time.Time, source, relayID, sessionID string) {
+	f.t.Helper()
+	f.report(at, source, TelemetryEvent{Event: "session_heartbeat", RelayID: relayID, SessionID: sessionID, ClientID: "client-" + sessionID})
+}
+
+func (f *rankingFeed) want(at time.Time, relayID string, want RelayMetricsSnapshot) {
+	f.t.Helper()
+	if postgres, ok := f.store.(*PostgresStore); ok {
+		flushPostgresRelayTelemetry(f.t, postgres)
+	}
+	_, inputs, err := f.store.ListRanked(at, 0)
+	if err != nil {
+		f.t.Fatalf("list ranked: %v", err)
+	}
+	if got := inputs.Snapshots[relayID]; got != want {
+		f.t.Fatalf("%s snapshot = %+v, want %+v", relayID, got, want)
+	}
+}
+
+func TestRankingCountsEachOutcomeOncePerSourceAndRelay(t *testing.T) {
+	eachRankingStore(t, func(f *rankingFeed) {
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		const source, other = "203.0.113.7", "203.0.113.8"
+
+		// A later report replaces the source's earlier one, measurement included;
+		// so does the next one of the same moment.
+		for i := range 20 {
+			f.succeeded(now.Add(time.Duration(i)*time.Second), source, "relay_a", 5000)
+			f.failed(now.Add(time.Duration(i)*time.Second), source, "relay_b")
+		}
+		f.succeeded(now.Add(19*time.Second), source, "relay_a", 80)
+		f.want(now.Add(time.Minute), "relay_a", RelayMetricsSnapshot{Successes: 1, TCPMS: 80, InternetProbeMS: 800, TCPHandshakes: 1})
+		f.want(now.Add(time.Minute), "relay_b", RelayMetricsSnapshot{Failures: 1})
+
+		// Another source has reports of its own.
+		f.succeeded(now.Add(21*time.Second), other, "relay_a", 120)
+		f.want(now.Add(time.Minute), "relay_a", RelayMetricsSnapshot{Successes: 2, TCPMS: 100, InternetProbeMS: 1000, TCPHandshakes: 2})
+
+		// A failed direct path counts although the relay's WSS front then worked.
+		f.failed(now.Add(30*time.Second), source, "relay_a")
+		f.succeeded(now.Add(30*time.Second), source, "relay_a", 90)
+		both := RelayMetricsSnapshot{Successes: 2, Failures: 1, TCPMS: 105, InternetProbeMS: 1050, TCPHandshakes: 2}
+		f.want(now.Add(time.Minute), "relay_a", both)
+
+		// A report that is stored late does not replace a later one.
+		f.succeeded(now.Add(25*time.Second), source, "relay_a", 5000)
+		f.want(now.Add(time.Minute), "relay_a", both)
+
+		// A report leaves the ranking a window after it was made.
+		f.succeeded(now.Add(rankingWindow), other, "relay_a", 120)
+		f.want(now.Add(rankingWindow+time.Minute), "relay_a", RelayMetricsSnapshot{Successes: 1, TCPMS: 120, InternetProbeMS: 1200, TCPHandshakes: 1})
+	})
+}
+
+func TestRankingSourceGroupsIPv6ByEndSite(t *testing.T) {
+	eachRankingStore(t, func(f *rankingFeed) {
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		for _, source := range []string{
+			"2001:db8:1:1::1", "2001:db8:1:1::2", "2001:db8:1:2::1", "2001:db8:1:ffff::1", // one /48
+			"2001:db8:2::1",                     // another
+			"203.0.113.7", "::ffff:203.0.113.7", // one IPv4 address, in both spellings
+			"", "", // an unknown address counts once, too
+		} {
+			f.succeeded(now, source, "relay_a", 80)
+		}
+		f.want(now.Add(time.Minute), "relay_a", RelayMetricsSnapshot{Successes: 4, TCPMS: 80, InternetProbeMS: 800, TCPHandshakes: 4})
+	})
+}
+
+func TestRankingBoundsSessionsPerSourceAndRelay(t *testing.T) {
+	eachRankingStore(t, func(f *rankingFeed) {
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		const source, other = "203.0.113.7", "203.0.113.8"
+		session := func(i int) string { return fmt.Sprintf("session-%d", i) }
+
+		for i := range 3 * rankingMaxSourceSessions {
+			f.heartbeat(now, source, "relay_a", session(i))
+		}
+		f.want(now, "relay_a", RelayMetricsSnapshot{ActiveSessions: rankingMaxSourceSessions})
+
+		// Other sources and other relays have room of their own.
+		f.heartbeat(now, other, "relay_a", "other-1")
+		f.heartbeat(now, other, "relay_a", "other-2")
+		f.heartbeat(now, source, "relay_b", "elsewhere")
+		f.want(now, "relay_a", RelayMetricsSnapshot{ActiveSessions: rankingMaxSourceSessions + 2})
+		f.want(now, "relay_b", RelayMetricsSnapshot{ActiveSessions: 1})
+
+		// Only live sessions take room: once all but one have ended, one counts.
+		for i := range 3*rankingMaxSourceSessions - 1 {
+			f.report(now.Add(time.Second), source, TelemetryEvent{Event: "connection_ended", RelayID: "relay_a", SessionID: session(i)})
+		}
+		f.want(now.Add(time.Second), "relay_a", RelayMetricsSnapshot{ActiveSessions: 3})
+	})
+}
+
+// A session and what it reports count for the source it began from, also after
+// it changed relays: a client can go on from its relay's address, which it
+// shares with others.
+func TestRankingSessionKeepsItsFirstSource(t *testing.T) {
+	eachRankingStore(t, func(f *rankingFeed) {
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		const sessions = 3 * rankingMaxSourceSessions
+		session := func(i int) string { return fmt.Sprintf("session-%d", i) }
+
+		for i := range sessions {
+			// An end that arrives before the first heartbeat sets no source.
+			f.report(now.Add(-time.Second), "198.51.100.1", TelemetryEvent{Event: "connection_ended", RelayID: "relay_a", SessionID: session(i)})
+			own := fmt.Sprintf("203.0.113.%d", i)
+			f.report(now, own, TelemetryEvent{Event: "connection_succeeded", RelayID: "relay_a", SessionID: session(i)})
+			f.heartbeat(now, own, "relay_a", session(i))
+		}
+		for i := range sessions {
+			f.heartbeat(now.Add(time.Minute), "198.51.100.1", "relay_a", session(i))
+		}
+		f.want(now.Add(time.Minute), "relay_a", RelayMetricsSnapshot{Successes: sessions, ActiveSessions: sessions})
+
+		for i := range sessions {
+			f.report(now.Add(2*time.Minute), "198.51.100.2", TelemetryEvent{Event: "relay_attempt_failed", RelayID: "relay_a", SessionID: session(i)})
+			f.report(now.Add(2*time.Minute), "198.51.100.2", TelemetryEvent{Event: "relay_failover", RelayID: "relay_b", SessionID: session(i)})
+			f.heartbeat(now.Add(2*time.Minute), "198.51.100.2", "relay_b", session(i))
+		}
+		f.want(now.Add(2*time.Minute), "relay_a", RelayMetricsSnapshot{Successes: sessions, Failures: sessions})
+		f.want(now.Add(2*time.Minute), "relay_b", RelayMetricsSnapshot{Successes: sessions, ActiveSessions: sessions})
+	})
+}
+
+// The bound on a source's sessions at a relay includes those that came from
+// other relays, whether a heartbeat or an end was the first to name the relay.
+func TestRankingBoundsSessionsThatChangeRelays(t *testing.T) {
+	eachRankingStore(t, func(f *rankingFeed) {
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		const source = "203.0.113.7"
+		for i := range 2 * rankingMaxSourceSessions {
+			session, before := fmt.Sprintf("session-%d", i), fmt.Sprintf("relay_%d", i)
+			f.heartbeat(now, source, before, session)
+			f.want(now, before, RelayMetricsSnapshot{ActiveSessions: 1})
+			if i%2 == 0 {
+				f.report(now.Add(time.Second), source, TelemetryEvent{Event: "connection_ended", RelayID: "relay_a", SessionID: session})
+			}
+			f.heartbeat(now.Add(2*time.Second), source, "relay_a", session)
+		}
+		f.want(now.Add(2*time.Second), "relay_a", RelayMetricsSnapshot{ActiveSessions: rankingMaxSourceSessions})
+	})
 }

@@ -43,7 +43,7 @@ func TestTelemetryHandlerStoresSourceIPAndEvents(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
 	req.RemoteAddr = "203.0.113.42:54321"
 	recorder := httptest.NewRecorder()
-	telemetryHandler(sink, nil, newClientIPResolver(nil), nil).ServeHTTP(recorder, req)
+	telemetryHandler(sink, nil, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", recorder.Code, recorder.Body.String())
@@ -81,7 +81,7 @@ func TestTelemetryHandlerStoresBrokerAttestedRelayNodeClass(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
 	recorder := httptest.NewRecorder()
-	telemetryHandler(sink, store, newClientIPResolver(nil), nil).ServeHTTP(recorder, req)
+	telemetryHandler(sink, store, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", recorder.Code, recorder.Body.String())
@@ -89,6 +89,136 @@ func TestTelemetryHandlerStoresBrokerAttestedRelayNodeClass(t *testing.T) {
 	if len(sink.records) != 1 || sink.records[0].RelayNodeClass != relay.NodeClassFoundation {
 		t.Fatalf("stored telemetry class = %+v, want foundation", sink.records)
 	}
+}
+
+// An upload is one session's, so the ranking takes only the first it names;
+// the telemetry sink still receives every event.
+func TestTelemetryUploadFeedsRankingOneSession(t *testing.T) {
+	store := NewStore()
+	sink := &memoryTelemetrySink{}
+	event := func(name, sessionID string) TelemetryEvent {
+		return TelemetryEvent{
+			SchemaVersion: 1,
+			EventID:       name + "-" + sessionID,
+			Event:         name,
+			OccurredAt:    time.Now().UTC(),
+			ClientID:      "client-1",
+			SessionID:     sessionID,
+			RelayID:       "relay_a",
+		}
+	}
+	payload, err := json.Marshal(telemetryBatch{Events: []TelemetryEvent{
+		event("connection_succeeded", "mine"),
+		event("session_heartbeat", "other-1"),
+		event("session_heartbeat", "mine"),
+		event("connection_ended", "other-2"),
+	}})
+	if err != nil {
+		t.Fatalf("marshal telemetry: %v", err)
+	}
+	recorder := httptest.NewRecorder()
+	telemetryHandler(sink, store, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder,
+		httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload)))
+	if recorder.Code != http.StatusAccepted || len(sink.records) != 4 {
+		t.Fatalf("status %d with %d records stored, want 202 with all 4: %s", recorder.Code, len(sink.records), recorder.Body.String())
+	}
+	if _, ok := store.sessions["mine"]; !ok || len(store.sessions) != 1 || len(store.observations) != 1 {
+		t.Fatalf("ranking holds sessions %v and %d reports, want only the first session's", store.sessions, len(store.observations))
+	}
+}
+
+// A client in full-tunnel mode uploads from its relay's address, like every
+// other one there. The ranking counts it under the address it first asked for
+// relays from, also at the relays it changes to; the telemetry sink keeps the
+// one the upload came from.
+func TestRankingCountsTunneledClientsUnderTheirOwnAddress(t *testing.T) {
+	store := NewStore()
+	sink := &memoryTelemetrySink{}
+	server := NewServer(store, Config{SigningSeed: testSigningSeed(), TelemetrySink: sink})
+	register := func(host string) string {
+		req := validRegisterRequest()
+		req.PublicHost = host
+		desc, _ := registerOn(t, server, req)
+		return desc.ID
+	}
+	relayA, relayB := register("relay-a.example.com"), register("relay-b.example.com")
+	const exitA, exitB = "198.51.100.1", "198.51.100.2"
+	const clients = rankingMaxSourceSessions + 2
+
+	askForRelays := func(source, session string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/relays", nil)
+		req.RemoteAddr = source + ":4242"
+		req.Header.Set("X-OpenRung-Client-ID", "client-"+session)
+		req.Header.Set("X-OpenRung-Session-ID", session)
+		recorder := httptest.NewRecorder()
+		if server.ServeHTTP(recorder, req); recorder.Code != http.StatusOK {
+			t.Fatalf("relay list: %d %s", recorder.Code, recorder.Body.String())
+		}
+	}
+	upload := func(source, session string, events ...TelemetryEvent) {
+		t.Helper()
+		for i := range events {
+			events[i].SchemaVersion = 1
+			events[i].EventID = events[i].Event + "-" + session
+			events[i].OccurredAt = time.Now().UTC()
+			events[i].ClientID, events[i].SessionID = "client-"+session, session
+		}
+		payload, err := json.Marshal(telemetryBatch{Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
+		req.RemoteAddr = source + ":4242"
+		recorder := httptest.NewRecorder()
+		if server.ServeHTTP(recorder, req); recorder.Code != http.StatusAccepted {
+			t.Fatalf("telemetry: %d %s", recorder.Code, recorder.Body.String())
+		}
+	}
+	want := func(relayID string, successes, failures, sessions int) {
+		t.Helper()
+		_, inputs, err := store.ListRanked(time.Now().UTC(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := RelayMetricsSnapshot{Successes: successes, Failures: failures, ActiveSessions: sessions}
+		if got := inputs.Snapshots[relayID]; got != want {
+			t.Fatalf("ranking inputs = %+v, want %+v", got, want)
+		}
+	}
+
+	for i := range clients {
+		session := fmt.Sprintf("known-%d", i)
+		askForRelays(fmt.Sprintf("203.0.113.%d", i+1), session)
+		upload(exitA, session,
+			TelemetryEvent{Event: "connection_succeeded", RelayID: relayA},
+			TelemetryEvent{Event: "session_heartbeat", RelayID: relayA})
+		askForRelays(exitA, session) // again, now through the tunnel
+	}
+	want(relayA, clients, 0, clients)
+	for _, record := range sink.records {
+		if record.Event.Event == "connection_succeeded" && record.SourceIP != exitA {
+			t.Fatalf("telemetry stored under %s, want the uploading address %s", record.SourceIP, exitA)
+		}
+	}
+
+	// Their relay fails, and they all go on through another one.
+	for i := range clients {
+		upload(exitB, fmt.Sprintf("known-%d", i),
+			TelemetryEvent{Event: "relay_attempt_failed", RelayID: relayA},
+			TelemetryEvent{Event: "relay_failover", RelayID: relayB},
+			TelemetryEvent{Event: "session_heartbeat", RelayID: relayB})
+	}
+	want(relayA, clients, clients, 0)
+	want(relayB, clients, 0, clients)
+
+	// Sessions that never asked from elsewhere share the relay's address.
+	for i := range clients {
+		upload(exitB, fmt.Sprintf("unknown-%d", i),
+			TelemetryEvent{Event: "relay_failover", RelayID: relayB},
+			TelemetryEvent{Event: "session_heartbeat", RelayID: relayB})
+	}
+	want(relayB, clients+1, 0, clients+rankingMaxSourceSessions)
 }
 
 func TestRelayListRecordsPreTunnelClientIP(t *testing.T) {
@@ -123,7 +253,7 @@ func TestTelemetryHandlerRejectsMissingIdentity(t *testing.T) {
 	payload := []byte(`{"events":[{"schema_version":1,"event_id":"event-1","event":"connection_attempted","occurred_at":"2026-06-20T12:00:00Z","client_id":"","session_id":"session-1"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
 	recorder := httptest.NewRecorder()
-	telemetryHandler(sink, nil, newClientIPResolver(nil), nil).ServeHTTP(recorder, req)
+	telemetryHandler(sink, nil, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", recorder.Code)
@@ -148,7 +278,7 @@ func TestTelemetryHandlerRejectsMalformedConnectionCount(t *testing.T) {
 			))
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
 			recorder := httptest.NewRecorder()
-			telemetryHandler(sink, nil, newClientIPResolver(nil), nil).ServeHTTP(recorder, req)
+			telemetryHandler(sink, nil, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder, req)
 
 			if recorder.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400, got %d: %s", recorder.Code, recorder.Body.String())
@@ -313,7 +443,7 @@ func TestTelemetryHandlerRejectsFutureEvent(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
 	recorder := httptest.NewRecorder()
-	telemetryHandler(sink, nil, newClientIPResolver(nil), nil).ServeHTTP(recorder, req)
+	telemetryHandler(sink, nil, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for future-dated event, got %d: %s", recorder.Code, recorder.Body.String())
@@ -339,7 +469,7 @@ func TestTelemetryHandlerRejectsOversizedAttributeValue(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/telemetry/events", bytes.NewReader(payload))
 	recorder := httptest.NewRecorder()
-	telemetryHandler(sink, nil, newClientIPResolver(nil), nil).ServeHTTP(recorder, req)
+	telemetryHandler(sink, nil, newClientIPResolver(nil), nil, nil).ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for oversized attribute, got %d: %s", recorder.Code, recorder.Body.String())
@@ -551,17 +681,55 @@ func TestClientSeenDeduperSuppressesRepeatsWithinWindow(t *testing.T) {
 	dedup := newClientSeenDeduper(4*time.Minute, 10)
 	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
 
-	if !dedup.shouldRecord("client-1", "session-1", now) {
+	if !dedup.shouldRecord("client-1", "session-1", "203.0.113.7", now) {
 		t.Fatal("first sighting must record")
 	}
-	if dedup.shouldRecord("client-1", "session-1", now.Add(time.Minute)) {
+	if dedup.shouldRecord("client-1", "session-1", "203.0.113.7", now.Add(time.Minute)) {
 		t.Fatal("repeat inside the window must be suppressed")
 	}
-	if !dedup.shouldRecord("client-1", "session-2", now) {
+	if !dedup.shouldRecord("client-1", "session-2", "203.0.113.7", now) {
 		t.Fatal("a different session must record")
 	}
-	if !dedup.shouldRecord("client-1", "session-1", now.Add(5*time.Minute)) {
+	if !dedup.shouldRecord("client-1", "session-1", "203.0.113.7", now.Add(5*time.Minute)) {
 		t.Fatal("sighting after the window must record again")
+	}
+}
+
+// A session's first address is forgotten only once at least maxEntries others
+// have been in use since the session last was.
+func TestClientSeenDeduperRemembersFirstAddress(t *testing.T) {
+	const own, exit, maxEntries = "203.0.113.7", "198.51.100.200", 10
+	dedup := newClientSeenDeduper(4*time.Minute, maxEntries)
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	want := func(want string) {
+		t.Helper()
+		if got := dedup.origin(TelemetryRecord{SourceIP: exit, Event: TelemetryEvent{ClientID: "client-1", SessionID: "session-1"}}); got != want {
+			t.Fatalf("origin = %s, want %s", got, want)
+		}
+	}
+	others := 0
+	seeOthers := func(count int) {
+		for range count {
+			others++
+			dedup.shouldRecord("client-2", fmt.Sprintf("session-%d", others), "203.0.113.8", now)
+		}
+	}
+
+	want(exit)
+	dedup.shouldRecord("client-1", "session-1", own, now)
+	want(own)
+	if !dedup.shouldRecord("client-1", "session-1", exit, now.Add(time.Hour)) {
+		t.Fatal("sighting after the window must record again")
+	}
+	want(own)
+	for range 3 {
+		seeOthers(maxEntries)
+		want(own)
+	}
+	seeOthers(2 * maxEntries)
+	want(exit)
+	if entries := len(dedup.recent) + len(dedup.older); entries > 2*maxEntries {
+		t.Fatalf("%d sessions remembered, want at most %d", entries, 2*maxEntries)
 	}
 }
 

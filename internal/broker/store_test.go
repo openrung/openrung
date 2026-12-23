@@ -313,13 +313,20 @@ func TestStoreRankingCountsResentHandshakes(t *testing.T) {
 			relayID string
 			tcpMS   int64
 		}{{clean.ID, 80}, {lossy.ID, lossyTCPMS}} {
-			recordRelayMetric(t, store, now.Add(10*time.Second), TelemetryEvent{
-				EventID:      fmt.Sprintf("handshake-%s-%d", sample.relayID, i),
-				Event:        "connection_succeeded",
-				OccurredAt:   now.Add(10 * time.Second),
-				RelayID:      sample.relayID,
-				Measurements: map[string]int64{"relay_tcp_ms": sample.tcpMS},
-			})
+			at := now.Add(10 * time.Second)
+			if err := store.RecordRelayTelemetry(context.Background(), []TelemetryRecord{{
+				ReceivedAt: at,
+				SourceIP:   fmt.Sprintf("198.51.100.%d", i),
+				Event: TelemetryEvent{
+					EventID:      fmt.Sprintf("handshake-%s-%d", sample.relayID, i),
+					Event:        "connection_succeeded",
+					OccurredAt:   at,
+					RelayID:      sample.relayID,
+					Measurements: map[string]int64{"relay_tcp_ms": sample.tcpMS},
+				},
+			}}, at); err != nil {
+				t.Fatalf("record relay telemetry: %v", err)
+			}
 		}
 	}
 
@@ -436,20 +443,26 @@ func relaySessionPruneRecords(now time.Time, relayID string) []TelemetryRecord {
 	}
 }
 
-func TestStorePrunesAbandonedAndEndedSessions(t *testing.T) {
+func TestStorePrunesOldReportsAndSessions(t *testing.T) {
 	store := NewStore()
 	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
 	relayDesc := registerRelayForRanking(t, store, now, "sessions.example.com", 8, 20)
 	for _, record := range relaySessionPruneRecords(now, relayDesc.ID) {
 		recordRelayMetric(t, store, record.ReceivedAt, record.Event)
 	}
+	recordRelayMetric(t, store, now, TelemetryEvent{Event: "relay_attempt_failed", RelayID: relayDesc.ID})
+	recordRelayMetric(t, store, now.Add(29*time.Minute), TelemetryEvent{Event: "connection_succeeded", RelayID: relayDesc.ID})
 
 	if _, err := store.Prune(now.Add(31 * time.Minute)); err != nil {
 		t.Fatalf("prune: %v", err)
 	}
 	store.mu.RLock()
 	got := slices.Sorted(maps.Keys(store.sessions))
+	reports := slices.Collect(maps.Keys(store.observations))
 	store.mu.RUnlock()
+	if len(reports) != 1 || reports[0].failed {
+		t.Fatalf("reports after prune = %+v, want only the recent success", reports)
+	}
 	if want := []string{"ended-recent", "live"}; !slices.Equal(got, want) {
 		t.Fatalf("sessions after prune = %v, want %v", got, want)
 	}

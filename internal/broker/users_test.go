@@ -243,6 +243,10 @@ func TestUserAuthRejectsBadSignaturesWithoutBurningBudget(t *testing.T) {
 	if code, _, rec := h.authRequest(wrongKey); code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "invalid signature") {
 		t.Fatalf("wrong-key signature: %d %s", code, rec.Body.String())
 	}
+	// The attempt used the challenge up, even for the right key.
+	if code, _, rec := h.authRequest(good); code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "challenge unknown or expired") {
+		t.Fatalf("second attempt on one challenge: %d %s", code, rec.Body.String())
+	}
 
 	// Tampered signature on a fresh challenge.
 	tampered, _ := brokerapi.SignUserAuth(key, h.challenge())
@@ -549,35 +553,118 @@ func TestAccessTokenCodec(t *testing.T) {
 	}
 }
 
-func TestChallengeTableBoundsAndSingleUse(t *testing.T) {
+func TestChallengeIsConsumedOnceWhileValid(t *testing.T) {
+	start := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	issuer := newChallengeIssuer(time.Minute, 100)
+	consume := func(challenge string, after time.Duration, want bool) {
+		t.Helper()
+		if got := issuer.consume(challenge, start.Add(after)); got != want {
+			t.Fatalf("consume after %s = %v, want %v", after, got, want)
+		}
+	}
+
+	first, expiresAt := issuer.issue(start)
+	if !expiresAt.Equal(start.Add(time.Minute)) || !brokerapi.ValidUserChallenge(first) {
+		t.Fatalf("issued %q expiring %s", first, expiresAt)
+	}
+	unanswered, _ := issuer.issue(start)
+	late, _ := issuer.issue(start.Add(50 * time.Second))
+	consume(first, time.Second, true)
+	consume(first, time.Second, false)
+	consume(late, 55*time.Second, true)
+	consume(unanswered, time.Minute, false)
+
+	// Later redemptions rotate the remembered sets; a challenge that is still
+	// valid stays consumed.
+	for _, after := range []time.Duration{61 * time.Second, 100 * time.Second, 109 * time.Second} {
+		fresh, _ := issuer.issue(start.Add(after))
+		consume(fresh, after, true)
+		consume(late, after, false)
+	}
+}
+
+func TestChallengeRejectsForgeries(t *testing.T) {
 	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
-	table := newChallengeTable(time.Minute, 2)
-	a, _, ok := table.issue(now)
-	if !ok {
-		t.Fatal("issue a")
+	issuer := newChallengeIssuer(time.Minute, 100)
+	challenge, _ := issuer.issue(now)
+	raw, err := base64.RawURLEncoding.DecodeString(challenge)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, _, ok := table.issue(now); !ok {
-		t.Fatal("issue b")
+	for i := range raw {
+		forged := bytes.Clone(raw)
+		forged[i] ^= 1
+		if issuer.consume(base64.RawURLEncoding.EncodeToString(forged), now) {
+			t.Fatalf("consumed a challenge altered at byte %d", i)
+		}
 	}
-	if _, _, ok := table.issue(now); ok {
-		t.Fatal("issued past the bound with live entries")
+	other, _ := newChallengeIssuer(time.Minute, 100).issue(now)
+	for name, value := range map[string]string{
+		"unknown":             "never-issued",
+		"empty":               "",
+		"truncated":           challenge[:len(challenge)-2],
+		"extended":            challenge + "AA",
+		"from another broker": other,
+	} {
+		if issuer.consume(value, now) {
+			t.Errorf("consumed a challenge that is %s", name)
+		}
 	}
-	// Expired entries are swept to make room.
-	if _, _, ok := table.issue(now.Add(time.Minute)); !ok {
-		t.Fatal("issue after expiry sweep")
+
+	// The last character of the text carries two unused bits; a respelled
+	// challenge is still the same challenge.
+	if !issuer.consume(challenge, now) {
+		t.Fatal("the genuine challenge was refused")
 	}
-	if table.consume(a, now.Add(time.Minute)) {
-		t.Fatal("consumed an expired (swept) challenge")
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	last := strings.IndexByte(alphabet, challenge[len(challenge)-1])
+	for bits := 1; bits < 4; bits++ {
+		if respelled := challenge[:len(challenge)-1] + alphabet[last+bits:last+bits+1]; issuer.consume(respelled, now) {
+			t.Fatalf("consumed the challenge again as %q", respelled)
+		}
 	}
-	c, _, _ := table.issue(now)
-	if !table.consume(c, now.Add(30*time.Second)) {
-		t.Fatal("consume c")
+}
+
+// Challenges nobody answers take no memory, and answered ones a bounded
+// amount, without refusing a new one or accepting any twice.
+func TestChallengeMemoryIsBounded(t *testing.T) {
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	const maxRedeemed = 10
+	issuer := newChallengeIssuer(time.Minute, maxRedeemed)
+	for range 100 * maxRedeemed {
+		issuer.issue(now)
 	}
-	if table.consume(c, now) {
-		t.Fatal("consumed c twice")
+	if len(issuer.redeemed) != 0 || len(issuer.previous) != 0 {
+		t.Fatalf("unanswered challenges are remembered: %d, %d", len(issuer.redeemed), len(issuer.previous))
 	}
-	if table.consume("never", now) {
-		t.Fatal("consumed an unknown challenge")
+
+	// Every challenge here is redeemed at once and still unexpired at the end.
+	var consumed []string
+	for i := range 5 * maxRedeemed {
+		challenge, _ := issuer.issue(now)
+		if !issuer.consume(challenge, now) {
+			t.Fatalf("challenge %d was refused", i)
+		}
+		consumed = append(consumed, challenge)
+		for j, used := range consumed {
+			if issuer.consume(used, now) {
+				t.Fatalf("challenge %d was consumed again after challenge %d", j, i)
+			}
+		}
+		if remembered := len(issuer.redeemed) + len(issuer.previous); remembered > 2*maxRedeemed {
+			t.Fatalf("%d challenges remembered, want at most %d", remembered, 2*maxRedeemed)
+		}
+		now = now.Add(time.Second)
+	}
+
+	// One that was issued just before the memory filled up is not lost with it.
+	pending, _ := issuer.issue(now)
+	for range maxRedeemed {
+		challenge, _ := issuer.issue(now)
+		issuer.consume(challenge, now)
+	}
+	if !issuer.consume(pending, now) {
+		t.Fatal("an unused challenge was refused once the memory had filled up")
 	}
 }
 

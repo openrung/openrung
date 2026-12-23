@@ -48,8 +48,10 @@ const (
 	// session so relay-list polling is not one disk write per request. It stays
 	// below the 5-minute operational-stats window so an active client is still
 	// recorded at least once per window.
-	clientSeenDedupWindow     = 4 * time.Minute
-	clientSeenDedupMaxEntries = 10_000
+	clientSeenDedupWindow = 4 * time.Minute
+	// clientSeenDedupMaxEntries bounds each of the two sets of sessions the
+	// broker remembers (~190 B per entry).
+	clientSeenDedupMaxEntries = 50_000
 )
 
 type TelemetryEvent struct {
@@ -662,7 +664,7 @@ func (s *JSONLTelemetrySink) compactLocked() error {
 	return nil
 }
 
-func telemetryHandler(sink TelemetrySink, relayMetrics RelayStore, clientIP *clientIPResolver, ledger *relayIDLedger) http.HandlerFunc {
+func telemetryHandler(sink TelemetrySink, relayMetrics RelayStore, clientIP *clientIPResolver, ledger *relayIDLedger, clientSeen *clientSeenDeduper) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if sink == nil {
 			writeError(w, http.StatusServiceUnavailable, "telemetry is not configured")
@@ -711,7 +713,7 @@ func telemetryHandler(sink TelemetrySink, relayMetrics RelayStore, clientIP *cli
 			return
 		}
 		if relayMetrics != nil {
-			if err := relayMetrics.RecordRelayTelemetry(r.Context(), records, now); err != nil {
+			if err := relayMetrics.RecordRelayTelemetry(r.Context(), rankingRecords(records, clientSeen), now); err != nil {
 				slog.Error("could not store relay metrics", "records", len(records), "error", err)
 				writeError(w, http.StatusServiceUnavailable, "could not store relay metrics")
 				return
@@ -719,6 +721,22 @@ func telemetryHandler(sink TelemetrySink, relayMetrics RelayStore, clientIP *cli
 		}
 		writeJSON(w, http.StatusAccepted, map[string]int{"accepted": len(records)})
 	}
+}
+
+// rankingRecords keeps the records of the session the first one names, under
+// that session's origin. Clients upload one session at a time (see
+// brokerapi.SendTelemetry), so the ranking follows no more than one per upload.
+func rankingRecords(records []TelemetryRecord, clientSeen *clientSeenDeduper) []TelemetryRecord {
+	first := records[0]
+	origin := clientSeen.origin(first)
+	kept := make([]TelemetryRecord, 0, len(records))
+	for _, record := range records {
+		if record.Event.SessionID == first.Event.SessionID {
+			record.SourceIP = origin
+			kept = append(kept, record)
+		}
+	}
+	return kept
 }
 
 // attestTelemetryRelayNodeClasses snapshots each referenced relay's active,
@@ -868,38 +886,75 @@ func validateTelemetryEvent(event TelemetryEvent, now time.Time) error {
 }
 
 // clientSeenDeduper suppresses repeat client_seen records for the same client
-// session inside a short window.
+// session inside a short window. It also remembers the address each session
+// first asked for relays from: see origin.
 type clientSeenDeduper struct {
 	window     time.Duration
 	maxEntries int
-	mu         sync.Mutex
-	seen       map[string]time.Time
+
+	mu sync.Mutex
+	// recent collects the sessions in use. At maxEntries it replaces older, so
+	// a session is forgotten once at least that many others have been in use
+	// since.
+	recent, older map[string]clientSighting
+}
+
+type clientSighting struct {
+	recordedAt time.Time
+	firstIP    string
 }
 
 func newClientSeenDeduper(window time.Duration, maxEntries int) *clientSeenDeduper {
-	return &clientSeenDeduper{window: window, maxEntries: maxEntries, seen: make(map[string]time.Time)}
+	return &clientSeenDeduper{window: window, maxEntries: maxEntries, recent: make(map[string]clientSighting)}
 }
 
-func (d *clientSeenDeduper) shouldRecord(clientID, sessionID string, now time.Time) bool {
+func (d *clientSeenDeduper) shouldRecord(clientID, sessionID, sourceIP string, now time.Time) bool {
 	key := clientID + "\x00" + sessionID
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if last, ok := d.seen[key]; ok && now.Sub(last) < d.window {
+	sighting, known := d.findLocked(key)
+	if !known {
+		sighting.firstIP = sourceIP
+	} else if now.Sub(sighting.recordedAt) < d.window {
 		return false
 	}
-	if len(d.seen) >= d.maxEntries {
-		for seenKey, seenAt := range d.seen {
-			if now.Sub(seenAt) >= d.window {
-				delete(d.seen, seenKey)
-			}
-		}
-	}
-	// When the table is full of live entries the record is written rather than
-	// suppressed: over-recording under pressure beats hiding active clients.
-	if len(d.seen) < d.maxEntries {
-		d.seen[key] = now
-	}
+	sighting.recordedAt = now
+	d.keepLocked(key, sighting)
 	return true
+}
+
+// origin returns the address the record's session first asked for relays from,
+// or the record's own when that is not remembered. A client asks before its
+// tunnel is up; afterwards its requests can arrive from its relay's address.
+func (d *clientSeenDeduper) origin(record TelemetryRecord) string {
+	if d == nil {
+		return record.SourceIP
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if sighting, known := d.findLocked(record.Event.ClientID + "\x00" + record.Event.SessionID); known {
+		return sighting.firstIP
+	}
+	return record.SourceIP
+}
+
+// findLocked also moves the session it finds to the recent ones.
+func (d *clientSeenDeduper) findLocked(key string) (clientSighting, bool) {
+	if sighting, ok := d.recent[key]; ok {
+		return sighting, true
+	}
+	sighting, ok := d.older[key]
+	if ok {
+		d.keepLocked(key, sighting)
+	}
+	return sighting, ok
+}
+
+func (d *clientSeenDeduper) keepLocked(key string, sighting clientSighting) {
+	if len(d.recent) >= d.maxEntries {
+		d.recent, d.older = make(map[string]clientSighting), d.recent
+	}
+	d.recent[key] = sighting
 }
 
 func recordClientSeen(r *http.Request, sink TelemetrySink, clientIP *clientIPResolver, dedup *clientSeenDeduper) {
@@ -917,7 +972,8 @@ func recordClientSeen(r *http.Request, sink TelemetrySink, clientIP *clientIPRes
 		return
 	}
 	now := time.Now().UTC()
-	if dedup != nil && !dedup.shouldRecord(clientID, sessionID, now) {
+	sourceIP := clientIP.clientIP(r)
+	if dedup != nil && !dedup.shouldRecord(clientID, sessionID, sourceIP, now) {
 		return
 	}
 	event := TelemetryEvent{
@@ -934,7 +990,7 @@ func recordClientSeen(r *http.Request, sink TelemetrySink, clientIP *clientIPRes
 	}
 	if err := sink.WriteTelemetry(r.Context(), []TelemetryRecord{{
 		ReceivedAt: now,
-		SourceIP:   clientIP.clientIP(r),
+		SourceIP:   sourceIP,
 		Event:      event,
 	}}); err != nil {
 		slog.Error("could not store client-seen telemetry", "error", err)

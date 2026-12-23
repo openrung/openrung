@@ -10,18 +10,21 @@ The unauthenticated endpoints (`GET /api/v1/relays`, `POST
 /api/v1/access` are rate limited. Requests over the budget receive `429
 Too Many Requests` with a `Retry-After` header (seconds); clients should back
 off and retry only within their bounded operation deadline. Most endpoints use
-the real client IP resolved through trusted proxies. WSS ticket requests also
-use a bounded, hashed `X-OpenRung-Client-ID` component when it is well formed,
-so legitimate clients behind one carrier-grade NAT address do not all consume
-one bucket. That identifier is not authentication, so relay-side admission
-limits remain mandatory.
+the real client IP resolved through trusted proxies; an IPv6 client counts by
+its /64. WSS ticket requests also use a bounded, hashed `X-OpenRung-Client-ID`
+component when it is well formed, so legitimate clients behind one carrier-grade
+NAT address do not all consume one bucket. That identifier is not
+authentication, so relay-side admission limits remain mandatory.
+
+Telemetry, user authentication and relay registration are for apps and relays:
+the broker answers `403` to a request that a browser sends for another website.
 
 Each of these per-client budgets is broker-host configuration, set as
 `<per-second rate>:<burst>` in `OPENRUNG_RATE_LIMIT_RELAY_LIST`,
 `OPENRUNG_RATE_LIMIT_WSS_TICKET`, `OPENRUNG_RATE_LIMIT_USER_AUTH`,
 `OPENRUNG_RATE_LIMIT_ACCESS`, `OPENRUNG_RATE_LIMIT_TELEMETRY` and
-`OPENRUNG_RATE_LIMIT_RELAY_REGISTRATION`
-(registration, heartbeat and lease polling share one budget). Clients must not
+`OPENRUNG_RATE_LIMIT_RELAY_REGISTRATION`. The last also covers a relay's
+heartbeats and lease polls, which count by its full address. Clients must not
 assume any particular budget; they react only to `429` and `Retry-After`.
 
 The credentialed operational endpoint `GET /admin/api/relays/inventory` is rate
@@ -87,7 +90,9 @@ off the server's receipt time, so client clocks cannot extend either), and
 free-form fields are length-capped: attribute/measurement keys at 64
 characters, attribute values and `application_package` at 256. Every string
 field must be valid UTF-8 without NUL characters — values a Postgres store
-could not hold — or the batch is rejected with `400`.
+could not hold — or the batch is rejected with `400`. Send one session's events
+per request: [relay ranking](#ranking-breakdown) uses only those of the first
+accepted event's session.
 
 Events that carry a `relay_id` are checked against the broker's own record of
 minted relay identities. An event referencing a relay ID that is neither
@@ -663,6 +668,18 @@ ranking each relay with, computed on read from the same snapshot the
 | `over_capacity_penalty` | Up to 0.04 once active sessions exceed `max_sessions`. |
 | `selection_weight` | `score`¹² × `ranking_weight`: the weight the sampler draws with. |
 | `head_share` | The relay's share of the total `selection_weight` — its chance of heading a public relay-list response. With reachability probing enabled, relays withheld by a failed probe have `0` and are left out of the total, matching the public list. |
+
+The telemetry inputs count sources, not events. A source is an IPv4 address or
+an IPv6 /48. For each relay it has at most one success and one failure, the
+latest of each in the last 30 minutes, and five active sessions. It can have both
+outcomes: a direct path that failed counts even when the relay's WSS front then
+worked.
+
+A client in full-tunnel mode uploads from its relay's address. A session and
+the outcomes it reports therefore count for the address it first requested the
+relay list from, also after it changed relays. The broker keeps that address in
+memory; the relay-state tables name a source by a hash whose key each broker
+process draws for itself, never by its address.
 
 `head_share` describes the public list only: it ignores the WSS reservation
 and the access answer's per-country candidate sets.
@@ -1573,9 +1590,8 @@ Returns `201 Created` with a single-use challenge valid for one minute:
 }
 ```
 
-Challenges live in broker memory. A broker restart forgets outstanding
-challenges; the client then simply requests another. Under extreme load the
-endpoint answers `503` with `Retry-After` rather than growing without bound.
+A challenge is valid only at the broker process that issued it. A client whose
+challenge a restart invalidated simply requests another.
 
 ### Authenticate
 

@@ -222,7 +222,7 @@ func requestCancelled(r *http.Request, err error) bool {
 // address alone. The user ID is hashed so the limiter retains no identifier.
 func (h *clientAccessHandler) rateKey(clientIP *clientIPResolver) func(*http.Request) string {
 	return func(r *http.Request) string {
-		source := clientIP.clientIP(r)
+		source := sourceBucketKey(clientIP.clientIP(r))
 		userID, ok := h.users.tokens.verify(leaseBearer(r), h.access.now())
 		if !ok {
 			return source

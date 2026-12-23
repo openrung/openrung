@@ -12,6 +12,16 @@ import (
 const (
 	rankingWindow = 30 * time.Minute
 
+	// The ranking counts sources, not events. In rankingWindow a source has one
+	// success and one failure per relay, the latest of each, and at most
+	// rankingMaxSourceSessions live sessions per relay. The two outcomes do not
+	// replace each other, because one connection can report both: the direct
+	// path to a relay failed, then one of its WSS fronts worked. A source is an
+	// IPv4 address or an IPv6 /48, the block an end site may be assigned whole
+	// (RFC 6177).
+	rankingSourceIPv6Bits    = 48
+	rankingMaxSourceSessions = 5
+
 	// Reliability is the strongest ranking signal: spare capacity is useful only
 	// when clients can actually reach the relay. Keeping headroom below the
 	// reliability weight also prevents an idle, repeatedly failing relay from
@@ -97,7 +107,21 @@ type RelayMetricsSnapshot struct {
 	TCPHandshakesResent int
 }
 
+func rankingSource(record TelemetryRecord) string {
+	return sourcePrefixKey(record.SourceIP, rankingSourceIPv6Bits)
+}
+
+// relayReport names what the ranking keeps the latest of: a source's successes
+// at a relay, or its failures there.
+type relayReport struct {
+	source, relayID string
+	failed          bool
+}
+
 type relaySessionState struct {
+	// Source is that of the session's first heartbeat, whichever relay it is on.
+	// What the session reports afterwards counts for it, too.
+	Source            string
 	ClientID          string
 	RelayID           string
 	LastHeartbeatAt   time.Time
@@ -107,9 +131,6 @@ type relaySessionState struct {
 
 type relayMetricObservation struct {
 	ObservedAt      time.Time
-	RelayID         string
-	Success         bool
-	Failure         bool
 	TCPMs           int64
 	InternetProbeMs int64
 }

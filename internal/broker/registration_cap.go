@@ -153,16 +153,22 @@ func (c *newRelayCap) key(source string) (string, bool) {
 
 // sourceBucketKey collapses a client source to its per-source accounting
 // bucket: the IPv4 address, or the /64 for IPv6 (one host trivially holds a
-// whole /64). Unparseable sources bucket by their raw string so they are still
-// bounded rather than waved through. Shared by every per-source budget.
+// whole /64). Shared by every per-source budget.
 func sourceBucketKey(source string) string {
+	return sourcePrefixKey(source, 64)
+}
+
+// sourcePrefixKey names the network a client source belongs to: the IPv4
+// address, or the IPv6 prefix of the given length. Unparseable sources go by
+// their raw string so they are still bounded rather than waved through.
+func sourcePrefixKey(source string, ipv6Bits int) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(source))
 	if err != nil {
 		return source
 	}
 	addr = addr.Unmap()
 	if addr.Is6() {
-		if grouped, err := addr.Prefix(64); err == nil {
+		if grouped, err := addr.Prefix(ipv6Bits); err == nil {
 			return grouped.String()
 		}
 	}
