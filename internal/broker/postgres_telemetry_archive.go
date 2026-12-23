@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -64,6 +66,13 @@ const (
 
 	// telemetrySessionsByBlock finds the sessions stored between two blocks.
 	telemetrySessionsByBlock = `ctid >= $3 AND ctid < $4`
+
+	// A flush that met a session on its way out would not find it in the archive
+	// yet, and would start it afresh. So a move and a flush each begin their
+	// transaction with one of these: flushes run beside each other but never
+	// beside a move, whichever broker on the database they come from.
+	telemetrySessionFlushLock = `SELECT pg_advisory_xact_lock_shared(hashtext('telemetry_sessions_archive'), 0)`
+	telemetrySessionMoveLock  = `SELECT pg_advisory_xact_lock(hashtext('telemetry_sessions_archive'), 0)`
 )
 
 // telemetrySessionArchiveStatementFor moves sessions to the archive, looking
@@ -119,7 +128,9 @@ SELECT ` + columns + strings.Repeat(`, ''`, len(telemetrySessionIPFields)) + `, 
 // worth right after an upgrade from a broker without the archive, so it walks
 // the table in block ranges: each range is one short statement, with a pause
 // after it that leaves the disk to ingestion and the relay store. Every later
-// pass finds what has aged since through last_seen_hour, in one statement.
+// pass finds what has aged since through last_seen_hour, in one statement. If
+// that fails, the next pass walks again: what is due may have become too much
+// for one statement.
 //
 // Nothing moves while the rollup backfill runs, which adds stored events to
 // telemetry_sessions without looking in the archive.
@@ -129,6 +140,7 @@ func (s *PostgresTelemetrySink) archiveSessions(cutoff time.Time) error {
 	}
 	if s.sessionsWalked {
 		_, err := s.archiveSessionsIn(telemetrySessionsByHour, cutoff)
+		s.sessionsWalked = err == nil
 		return err
 	}
 
@@ -160,18 +172,20 @@ func (s *PostgresTelemetrySink) archiveSessions(cutoff time.Time) error {
 	return nil
 }
 
-// archiveSessionsIn runs one move, for the sessions in scope. It holds the
-// flush lock: a flush that met a session on its way out would not find it in the
-// archive yet, and would start it afresh.
+// archiveSessionsIn runs one move, for the sessions in scope.
 func (s *PostgresTelemetrySink) archiveSessionsIn(scope string, cutoff time.Time, scopeArgs ...any) (int64, error) {
-	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
 	ctx, cancel := s.pruneContext(postgresTelemetryQueryTimeout)
 	defer cancel()
 	args := append([]any{cutoff, cutoff.Add(-maxTelemetryFutureSkew)}, scopeArgs...)
-	moved, err := s.pool.Exec(ctx, telemetrySessionArchiveStatementFor(scope), args...)
-	if err != nil {
+	var moved int64
+	statements := &pgx.Batch{}
+	statements.Queue(telemetrySessionMoveLock)
+	statements.Queue(telemetrySessionArchiveStatementFor(scope), args...).Exec(func(result pgconn.CommandTag) error {
+		moved = result.RowsAffected()
+		return nil
+	})
+	if err := s.pool.SendBatch(ctx, statements).Close(); err != nil {
 		return 0, fmt.Errorf("archive telemetry sessions: %w", err)
 	}
-	return moved.RowsAffected(), nil
+	return moved, nil
 }

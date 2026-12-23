@@ -4,6 +4,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -291,6 +292,98 @@ func TestPostgresTelemetryArchiveKeepsTheLaterRow(t *testing.T) {
 	sessions, total, err := sink.TelemetrySessions(now, telemetryRollupRetention, 0, 10, sessionSort{})
 	if err != nil || total != 1 || len(sessions) != 1 || sessions[0].RelayID != "relay-new" || !sessions[0].LastSeenAt.Equal(fresh.ReceivedAt) {
 		t.Fatalf("31d sessions = %+v (total %d), %v, want session-a once, as last reported", sessions, total, err)
+	}
+}
+
+// TestPostgresTelemetryArchiveWalksAgainAfterAFailure covers a later pass that
+// fails: what it left may be too much for one statement by the next one, which
+// therefore walks the table in steps.
+func TestPostgresTelemetryArchiveWalksAgainAfterAFailure(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := sink.pool.Exec(context.Background(), `ALTER TABLE IF EXISTS `+from+` RENAME TO `+to); err != nil {
+			t.Fatalf("rename %s: %v", from, err)
+		}
+	}
+	pruneTelemetry(t, sink, now)
+	writeAndFlushTelemetry(t, sink, []TelemetryRecord{
+		dashboardRecord(now.Add(-10*24*time.Hour), "aged", "connection_succeeded", "client-a", "session-a", "relay-1", nil, nil),
+	})
+	defer rename("archive_away", "telemetry_sessions_archive")
+	rename("telemetry_sessions_archive", "archive_away")
+	if _, err := sink.PruneTelemetry(now); err == nil {
+		t.Fatal("the prune succeeded without an archive")
+	}
+	if sink.sessionsWalked {
+		t.Fatal("the pass after a failed one will not walk the table")
+	}
+	rename("archive_away", "telemetry_sessions_archive")
+	pruneTelemetry(t, sink, now)
+	if archived := archivedSessionIDs(t, sink); !slices.Equal(archived, []string{"session-a"}) || !sink.sessionsWalked {
+		t.Fatalf("after the walk the archive holds %v (walked=%t), want session-a", archived, sink.sessionsWalked)
+	}
+}
+
+// TestPostgresTelemetryArchiveKeepsOtherBrokersOut has one broker flush an event
+// for a session that another is moving to the archive. The session must come
+// back with all it had reported, and not be in both tables.
+func TestPostgresTelemetryArchiveKeepsOtherBrokersOut(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	mover := newTestPostgresTelemetrySink(t, now)
+	flusher := newTestPostgresTelemetrySinkWithoutCleanup(t, now)
+	t.Cleanup(func() { flusher.Close() })
+	ctx := context.Background()
+	aged := dashboardRecord(now.Add(-10*24*time.Hour), "aged", "connection_succeeded", "client-a", "session-a", "relay-1", nil, nil)
+	writeAndFlushTelemetry(t, mover, []TelemetryRecord{aged})
+	// waitForBlocked waits until as many statements wait for a lock.
+	waitForBlocked := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for blocked := 0; blocked != want; time.Sleep(10 * time.Millisecond) {
+			if err := mover.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&blocked); err != nil {
+				t.Fatalf("count the blocked statements: %v", err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d statements wait for a lock, want %d", blocked, want)
+			}
+		}
+	}
+
+	// An uncommitted row of the same ID holds the move up half way, with the
+	// session deleted from telemetry_sessions and not yet in the archive.
+	hold, err := mover.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer hold.Rollback(ctx)
+	columns := strings.Join(telemetrySessionArchiveColumns, ", ")
+	if _, err := hold.Exec(ctx, `INSERT INTO telemetry_sessions_archive (`+columns+`) SELECT `+columns+` FROM telemetry_sessions`); err != nil {
+		t.Fatalf("hold the move up: %v", err)
+	}
+	moved, flushed := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := mover.PruneTelemetry(now)
+		moved <- err
+	}()
+	waitForBlocked(1)
+	if err := flusher.WriteTelemetry(ctx, []TelemetryRecord{
+		dashboardRecord(now, "back", telemetryHeartbeatEvent, "client-a", "session-a", "", nil, nil),
+	}); err != nil {
+		t.Fatalf("write telemetry: %v", err)
+	}
+	go func() { flushed <- flusher.flush() }()
+	waitForBlocked(2)
+	if err := hold.Rollback(ctx); err != nil {
+		t.Fatalf("let the move go on: %v", err)
+	}
+	if err := errors.Join(<-moved, <-flushed); err != nil {
+		t.Fatalf("move and flush: %v", err)
+	}
+	sessions, total, err := mover.TelemetrySessions(now, telemetryRollupRetention, 0, 10, sessionSort{})
+	if err != nil || total != 1 || len(sessions) != 1 || !sessions[0].StartedAt.Equal(aged.Event.OccurredAt) || !sessions[0].LastSeenAt.Equal(now) {
+		t.Fatalf("31d sessions = %+v (total %d), %v, want session-a once, from its first event to its last", sessions, total, err)
 	}
 }
 

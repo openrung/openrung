@@ -519,6 +519,23 @@ func TestPostgresTelemetrySinkPendingCapDropsOldest(t *testing.T) {
 	}
 }
 
+// TestPostgresTelemetrySinkWriteKeepsPendingCap pins that the cap holds while no
+// flush runs, as when one is waiting for a locked table.
+func TestPostgresTelemetrySinkWriteKeepsPendingCap(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	record := validTelemetryRecord(now, "event-0")
+	size := telemetryRecordSize(record)
+	sink := &PostgresTelemetrySink{now: func() time.Time { return now }, pendingLimit: 3 * size}
+	for i := range 5 {
+		if err := sink.WriteTelemetry(context.Background(), []TelemetryRecord{validTelemetryRecord(now, fmt.Sprintf("event-%d", i))}); err != nil {
+			t.Fatalf("write telemetry: %v", err)
+		}
+	}
+	if len(sink.pending) != 3 || sink.pendingBytes != 3*size || sink.pending[0].record.Event.EventID != "event-2" {
+		t.Fatalf("pending = %d records, %d bytes, from %q; want the latest 3 in %d bytes", len(sink.pending), sink.pendingBytes, sink.pending[0].record.Event.EventID, 3*size)
+	}
+}
+
 func TestPostgresTelemetrySinkPruneDropsAgedPartitions(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)

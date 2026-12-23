@@ -486,9 +486,10 @@ the upgrade. It takes two steps, which keep the disk busy, so pick a quiet hour.
 Have about 1.5 times the size of `telemetry_sessions` free on the disk; the
 second step gives the space back.
 
-1. Start the new version. Its first maintenance pass moves the older sessions to
-   the archive in short steps, while the broker keeps working, and logs
-   `archived telemetry sessions` when it has finished.
+1. Start the new version, on every broker that uses the database. Its first
+   maintenance pass moves the older sessions to the archive in short steps, while
+   the broker keeps working, and logs `archived telemetry sessions` when it has
+   finished.
 2. The moved rows leave empty space in the file of `telemetry_sessions`, and the
    7-day window still reads all of it. Once that line is in the log, rewrite the
    table. This is needed only once, because from then on new sessions take the
@@ -530,8 +531,10 @@ DROP TABLE telemetry_sessions_archive;
 COMMIT;
 ```
 
-Do not run this while 0.23.0 or later is running, which needs the table. A later
-upgrade creates it again and repeats the first step.
+Do not run this while 0.23.0 or later is running, which needs the table. Do run
+it before you upgrade again: a session that reported to the earlier version is
+otherwise in both tables, and the 14- and 31-day windows count it twice for up to
+a week. The upgrade creates the archive again and repeats the first step.
 
 ## Relay reachability probe
 

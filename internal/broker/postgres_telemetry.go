@@ -27,7 +27,8 @@ const (
 	postgresTelemetryInsertChunk = 500
 
 	// maxTelemetryPendingBytes bounds records buffered while Postgres is
-	// unreachable; the oldest unwritten records are dropped beyond it.
+	// unreachable or a flush is waiting for it; the oldest unwritten records
+	// are dropped beyond it.
 	maxTelemetryPendingBytes = 16 << 20
 
 	postgresTelemetryFlushTimeout = 15 * time.Second
@@ -363,13 +364,12 @@ type PostgresTelemetrySink struct {
 	sessionHourExited chan struct{}
 
 	// sessionsWalked reports that archiveSessions has gone through all of
-	// telemetry_sessions once in this process. Only PruneTelemetry, which runs
-	// one pass at a time, touches it.
+	// telemetry_sessions, and that no pass has failed since. Only
+	// PruneTelemetry, which runs one pass at a time, touches it.
 	sessionsWalked bool
 
 	// flushMu serialises flushes so a background flush and one ahead of a read
-	// cannot reorder or interleave batches, and keeps them apart from sessions
-	// on their way to the archive.
+	// cannot reorder or interleave batches.
 	flushMu sync.Mutex
 	// flushNow has the flush loop flush ahead of its next tick.
 	flushNow  chan struct{}
@@ -488,9 +488,13 @@ func (s *PostgresTelemetrySink) WriteTelemetry(ctx context.Context, records []Te
 		s.pending = append(s.pending, storedTelemetryRecord{record: record, bytes: size})
 		s.pendingBytes += size
 	}
+	overCap := s.dropOldestPendingOverCapLocked()
 	shouldFlush := len(s.pending) >= postgresTelemetryFlushThreshold
 	evicted := s.pendingAppCounts.evictedEntries - evictedBefore
 	s.mu.Unlock()
+	if overCap > 0 {
+		slog.Warn("dropped buffered telemetry records over pending cap", "dropped", overCap)
+	}
 	if dropped > 0 {
 		slog.Warn("dropped application-connection counts over rollup entry cap", "dropped", dropped)
 	}
@@ -820,6 +824,7 @@ func (s *PostgresTelemetrySink) insertBatch(ctx context.Context, batch []storedT
 		// with them the return of the chunk's archived sessions: a batch is one
 		// transaction.
 		statements := &pgx.Batch{}
+		statements.Queue(telemetrySessionFlushLock)
 		statements.Queue(telemetrySessionReturnStatement, sessionIDs)
 		statements.Queue(telemetryRollupInsertStatement(len(chunk)), args...)
 		if err := s.pool.SendBatch(ctx, statements).Close(); err != nil {
