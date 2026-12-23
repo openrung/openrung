@@ -248,39 +248,44 @@ func TestPostgresTelemetryQuerierMatchesInMemorySessions(t *testing.T) {
 	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
 		t.Fatalf("write telemetry: %v", err)
 	}
-	// The 24h window is served from the rollup, so the reference is the
+	// Both windows are served from the rollup, so the reference is the
 	// rollup's reading of the fixture (see rollupReferenceStore).
 	memory := newTelemetryReaderQuerier(rollupReferenceStore(t, records, now))
 
-	window := 24 * time.Hour
-	if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != telemetryRollupSessionsWhere {
-		t.Fatal("expected the 24h window to be served from a scan of the rollup")
-	}
-	for _, page := range []struct{ offset, limit int }{
-		{0, 3},    // first page
-		{3, 3},    // middle page
-		{0, 100},  // everything
-		{6, 2},    // tail page
-		{100, 10}, // offset beyond the window's sessions
+	for window, wantWhere := range map[time.Duration]string{
+		24 * time.Hour:     telemetryRecentSessionsWhere, // through last_seen_hour
+		telemetryRetention: telemetryRollupSessionsWhere, // by a scan
 	} {
-		wantSessions, wantTotal, err := memory.TelemetrySessions(now, window, page.offset, page.limit, sessionSort{})
-		if err != nil {
-			t.Fatalf("in-memory sessions (offset=%d): %v", page.offset, err)
+		if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != wantWhere {
+			t.Fatalf("window %s is served with %q (ok=%t), want %q", window, where, ok, wantWhere)
 		}
-		gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, page.offset, page.limit, sessionSort{})
-		if err != nil {
-			t.Fatalf("postgres sessions (offset=%d): %v", page.offset, err)
+		for _, page := range []struct{ offset, limit int }{
+			{0, 3},    // first page
+			{3, 3},    // middle page
+			{0, 100},  // everything
+			{6, 2},    // tail page
+			{100, 10}, // offset beyond the window's sessions
+		} {
+			name := fmt.Sprintf("sessions window=%s offset=%d limit=%d", window, page.offset, page.limit)
+			wantSessions, wantTotal, err := memory.TelemetrySessions(now, window, page.offset, page.limit, sessionSort{})
+			if err != nil {
+				t.Fatalf("in-memory %s: %v", name, err)
+			}
+			gotSessions, gotTotal, err := sink.TelemetrySessions(now, window, page.offset, page.limit, sessionSort{})
+			if err != nil {
+				t.Fatalf("postgres %s: %v", name, err)
+			}
+			if wantTotal != gotTotal {
+				t.Fatalf("%s: total in-memory %d, postgres %d", name, wantTotal, gotTotal)
+			}
+			assertSameJSON(t, name, wantSessions, gotSessions)
 		}
-		if wantTotal != gotTotal {
-			t.Fatalf("sessions total mismatch at offset=%d: in-memory %d, postgres %d", page.offset, wantTotal, gotTotal)
-		}
-		assertSameJSON(t, fmt.Sprintf("sessions offset=%d limit=%d", page.offset, page.limit), wantSessions, gotSessions)
 	}
 }
 
 // Every column sort must page identically on both queriers, for a window that
-// scans the rollup (24h) and one that goes through last_seen_hour (1h), in
-// both directions.
+// scans the rollup (7d) and the ones that go through last_seen_hour (1h and
+// 24h), in both directions.
 func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -301,8 +306,9 @@ func TestPostgresTelemetryQuerierMatchesInMemorySortedSessions(t *testing.T) {
 		querier telemetryReaderQuerier
 		window  time.Duration
 	}{
-		time.Hour:      {newTelemetryReaderQuerier(recentWindowReferenceStore(t, records, now, time.Hour)), telemetryRollupRetention},
-		24 * time.Hour: {newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)), 24 * time.Hour},
+		time.Hour:          {newTelemetryReaderQuerier(recentWindowReferenceStore(t, records, now, time.Hour)), telemetryRollupRetention},
+		24 * time.Hour:     {newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)), 24 * time.Hour},
+		telemetryRetention: {newTelemetryReaderQuerier(rollupReferenceStore(t, records, now)), telemetryRetention},
 	}
 	if where, ok := sink.rollupSessionsWhere(now, time.Hour); !ok || where != telemetryRecentSessionsWhere {
 		t.Fatal("expected the 1h window to find its sessions through last_seen_hour")
@@ -726,8 +732,8 @@ func TestPostgresTelemetryRollupRelayClassFollowsReceipt(t *testing.T) {
 
 // TestPostgresTelemetryRollupWindowSelection pins where a window's sessions
 // come from: the stored events until the backfill has completed, then the
-// rollup, which a short window reads through last_seen_hour once that is
-// known to be set as far back as the window reaches.
+// rollup, which a window of up to a day reads through last_seen_hour once that
+// is known to be set as far back as the window reaches.
 func TestPostgresTelemetryRollupWindowSelection(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	windows := []time.Duration{time.Hour, 24 * time.Hour, telemetryRetention, 14 * 24 * time.Hour, telemetryRollupRetention}
@@ -741,26 +747,29 @@ func TestPostgresTelemetryRollupWindowSelection(t *testing.T) {
 	sink.markRollupReady()
 	for _, window := range windows {
 		want := telemetryRollupSessionsWhere
-		if window == time.Hour {
+		if window <= 24*time.Hour {
 			want = telemetryRecentSessionsWhere
 		}
 		if where, ok := sink.rollupSessionsWhere(now, window); !ok || where != want {
 			t.Fatalf("window %s is served with %q (ok=%t), want %q", window, where, ok, want)
 		}
 	}
-	// The 1h window's receipt bound reaches two hours back; an hour column
-	// vouched for over less than that sends the window to the scan.
-	for from, want := range map[time.Duration]string{
-		0:                         telemetryRollupSessionsWhere, // not prepared yet
-		2 * time.Hour:             telemetryRecentSessionsWhere,
-		2*time.Hour - time.Second: telemetryRollupSessionsWhere,
-	} {
-		sink.sessionHourFrom.Store(0)
-		if from != 0 {
-			sink.sessionHourFrom.Store(now.Add(-from).UnixNano())
-		}
-		if where, _ := sink.rollupSessionsWhere(now, time.Hour); where != want {
-			t.Fatalf("hour column set from %s back: 1h window served with %q, want %q", from, where, want)
+	// A window's receipt bound reaches an hour further back than the window;
+	// an hour column vouched for over less than that sends it to the scan.
+	for _, window := range []time.Duration{time.Hour, 24 * time.Hour} {
+		reach := window + time.Hour
+		for from, want := range map[time.Duration]string{
+			0:                   telemetryRollupSessionsWhere, // not prepared yet
+			reach:               telemetryRecentSessionsWhere,
+			reach - time.Second: telemetryRollupSessionsWhere,
+		} {
+			sink.sessionHourFrom.Store(0)
+			if from != 0 {
+				sink.sessionHourFrom.Store(now.Add(-from).UnixNano())
+			}
+			if where, _ := sink.rollupSessionsWhere(now, window); where != want {
+				t.Fatalf("hour column set from %s back: window %s served with %q, want %q", from, window, where, want)
+			}
 		}
 	}
 }
@@ -1268,9 +1277,10 @@ func TestPostgresTelemetryRecentWindowCountsItsOwnConnections(t *testing.T) {
 	}
 }
 
-// TestPostgresTelemetryRecentQueriesUseHourIndex pins that the short-window
-// predicates can be answered from the last_seen_hour index: with sequential
-// scans priced out, every query that carries one plans an index scan on it.
+// TestPostgresTelemetryRecentQueriesUseHourIndex pins that the predicates of
+// the 1h and 24h windows can be answered from the last_seen_hour index: with
+// sequential scans priced out, every query that carries one plans an index
+// scan on it.
 func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -1283,10 +1293,12 @@ func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		"overview":    {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryOverviewBody, sessionArgs},
-		"relay stats": {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryRelayStatsBody, relayArgs},
-		"sessions":    {telemetrySessionPageRollupQueryFor(telemetryRecentSessionsWhere, telemetrySessionDefaultOrder), pageArgs},
-		"status":      {telemetryOperationalStatsQueryFor(true), []any{since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout)}},
+		"1h overview":     {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryOverviewBody, sessionArgs},
+		"1h relay stats":  {telemetryRecentPathCTEs(telemetryRecentSessionsWhere) + telemetryRelayStatsBody, relayArgs},
+		"24h overview":    {telemetryRollupPathCTEs(telemetryRecentSessionsWhere) + telemetryOverviewBody, sessionArgs},
+		"24h relay stats": {telemetryRollupPathCTEs(telemetryRecentSessionsWhere) + telemetryRelayStatsBody, relayArgs},
+		"sessions":        {telemetrySessionPageRollupQueryFor(telemetryRecentSessionsWhere, telemetrySessionDefaultOrder), pageArgs},
+		"status":          {telemetryOperationalStatsQueryFor(true), []any{since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout)}},
 	} {
 		tx, err := sink.pool.Begin(ctx)
 		if err != nil {
@@ -1316,6 +1328,18 @@ func TestPostgresTelemetryRecentQueriesUseHourIndex(t *testing.T) {
 		}
 		if !strings.Contains(plan, telemetrySessionHourIndex) {
 			t.Fatalf("%s does not plan through %s:\n%s", name, telemetrySessionHourIndex, plan)
+		}
+	}
+}
+
+// TestTelemetrySessionPageRollupReadsWindowOnce pins that the page and its
+// total come from one pass over the window: a second one doubles the disk reads
+// once the table has outgrown memory.
+func TestTelemetrySessionPageRollupReadsWindowOnce(t *testing.T) {
+	for _, where := range []string{telemetryRecentSessionsWhere, telemetryRollupSessionsWhere} {
+		query := telemetrySessionPageRollupQueryFor(where, telemetrySessionDefaultOrder)
+		if got := strings.Count(query, where); got != 1 {
+			t.Fatalf("the page query applies the window predicate %d times, want once:\n%s", got, query)
 		}
 	}
 }
