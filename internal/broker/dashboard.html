@@ -152,14 +152,17 @@
     // quiet reloads (auto-refresh) keep the current page and skip the banner.
     async function load({resetPage=false,quiet=false}={}){
       if(loading)return;
-      loading=true;$('refresh').disabled=true;if(!quiet)status('Loading telemetry…');if(resetPage)sessionOffset=0;
+      loading=true;$('refresh').disabled=$('window').disabled=true;if(!quiet)status('Loading telemetry…');if(resetPage)sessionOffset=0;
       const parts=await Promise.allSettled([fetchJSON('/admin/api/dashboard/overview?window='+encodeURIComponent($('window').value)).then(render),loadSessions()]);
       const failed=parts.flatMap((part,i)=>part.status==='rejected'?[`Could not load ${['the overview','sessions'][i]}: ${part.reason.message}`]:[]);
       status(failed.join('. '),failed.length>0);
-      loading=false;$('refresh').disabled=false;
+      loading=false;$('refresh').disabled=$('window').disabled=false;
     }
     async function flipPage(delta){if(loading)return;sessionOffset=Math.max(0,sessionOffset+delta*PAGE_SIZE);try{await loadSessions()}catch(error){status('Could not load sessions: '+error.message,true)}}
-    $('refresh').addEventListener('click',()=>load({resetPage:true}));setupWindow(()=>load({resetPage:true}));
+    $('refresh').addEventListener('click',()=>load({resetPage:true}));
+    // A new window starts from an empty page (setupWindow has put it in the
+    // URL), so nothing from the previous one can stay on screen.
+    setupWindow(()=>location.reload());
     $('prevPage').addEventListener('click',()=>flipPage(-1));$('nextPage').addEventListener('click',()=>flipPage(1));
     // The sessions table is sorted by the broker across every page, one key per
     // column; the relay column sorts by relay ID, so one relay's sessions group.
