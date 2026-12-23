@@ -22,9 +22,11 @@ that backs the app's native bridge contract with the Go service
 (`desktop/vpnservice`).
 
 The window is an ordinary resizable desktop window, shrunk at startup on a
-screen too small for its default size. The app lays itself out by width: its
-phone layout in a narrow window, and a navigation rail with the controls docked
-beside the map in a wide one. Features the desktop service does not
+screen too small for its default size. The app lays itself out by width. A
+narrow window gets the phone layout: the connect panel over the map, and the
+location list on a screen of its own. A wide one gets a navigation rail, with
+the connect panel and the location list docked beside the map. Choosing a
+location connects to it at once. Features the desktop service does not
 implement (per-app split tunneling) are hidden by the app when it runs on the
 desktop, and Settings gains the local proxy endpoint and shell commands in
 their place.

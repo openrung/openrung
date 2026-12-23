@@ -1,7 +1,9 @@
 // What the mobile source and its libraries get for `import ... from
 // 'react-native'`: react-native-web, plus the few React Native exports that
-// react-native-web does not provide but library code still names.
+// react-native-web does not provide but library code still names, and a
+// Pressable that fills in what its own leaves out.
 export * from 'react-native-web';
+export { Pressable } from './pressable';
 
 /**
  * Native TurboModules do not exist in a webview. react-native-svg's web build

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { installNativeModules } from './native/installNativeModules';
 import { Map as MapView } from './shims/maplibre';
+import { Pressable } from './shims/reactNative';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,6 +59,46 @@ describe('Escape as the back gesture', () => {
     unsubscribe();
     expect(onRequestClose).toHaveBeenCalledTimes(1);
     expect(goBack).not.toHaveBeenCalled();
+  });
+});
+
+describe('a pressable row', () => {
+  const onPress = vi.fn();
+  const row = (props: Record<string, unknown>): HTMLElement => {
+    act(() => root.render(createElement(Pressable, { onPress, ...props })));
+    return host.firstElementChild as HTMLElement;
+  };
+
+  beforeEach(() => onPress.mockClear());
+
+  it('tells screen readers the state the mobile source gives it', () => {
+    const checked = row({ accessibilityRole: 'radio', accessibilityState: { checked: true } });
+    expect(checked.getAttribute('aria-checked')).toBe('true');
+    const unchecked = row({ accessibilityRole: 'radio', accessibilityState: { checked: false } });
+    expect(unchecked.getAttribute('aria-checked')).toBe('false');
+    const expanded = row({ accessibilityRole: 'button', accessibilityState: { expanded: true } });
+    expect(expanded.getAttribute('aria-expanded')).toBe('true');
+    const plain = row({ accessibilityRole: 'button' });
+    expect(plain.hasAttribute('aria-checked')).toBe(false);
+  });
+
+  it.each(['radio', 'switch', 'tab'])('is pressed once by Space as a %s', role => {
+    const element = row({ accessibilityRole: role });
+    const space = { key: ' ', bubbles: true, cancelable: true };
+    act(() => {
+      element.dispatchEvent(new KeyboardEvent('keydown', space));
+      element.dispatchEvent(new KeyboardEvent('keydown', { ...space, repeat: true }));
+      element.dispatchEvent(new KeyboardEvent('keyup', space));
+    });
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores Space while disabled', () => {
+    const element = row({ accessibilityRole: 'switch', disabled: true });
+    act(() => {
+      element.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    });
+    expect(onPress).not.toHaveBeenCalled();
   });
 });
 

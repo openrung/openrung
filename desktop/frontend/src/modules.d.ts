@@ -37,6 +37,7 @@ declare module 'react-native-web' {
     children?: ReactNode;
   }>;
   export const Text: ComponentType<{ children?: ReactNode }>;
+  export const Pressable: ComponentType<Record<string, unknown>>;
   export const Modal: ComponentType<{
     visible?: boolean;
     onRequestClose?: () => void;
