@@ -139,8 +139,10 @@
       $('nextPage').disabled=data.offset+rows.length>=data.total;
     }
     // Latest-wins: a header click can start a page request while another is
-    // in flight, and only the newest response is rendered.
+    // in flight, and only the newest response is rendered. Paging is off until
+    // that response arrives, so a failed request cannot make Next skip a page.
     async function loadSessions(){
+      $('prevPage').disabled=$('nextPage').disabled=true;
       const seq=++sessionSeq,data=await fetchJSON('/admin/api/dashboard/sessions?'+new URLSearchParams({window:$('window').value,offset:String(sessionOffset),limit:String(PAGE_SIZE),...sortQuery('sessions')}));
       if(seq!==sessionSeq)return;
       // If the window shrank underneath the current page, snap back to the last one.
