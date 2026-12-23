@@ -13,14 +13,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/protocol/socks"
 )
 
 // End to end against the real xray, with a second xray as a genuine
-// VLESS+Reality+Vision client (an HTTP proxy inbound in front of it): the
+// VLESS+Reality+Vision client (a local proxy inbound in front of it): the
 // relay's egress guard must stop a client from reaching the relay host's own
 // loopback and, above all, the management API, while the same credential
 // still carries ordinary traffic. Runs only where xray is installed.
@@ -64,7 +69,8 @@ func startE2ERelay(t *testing.T, xrayPath string, guard bool, credential Credent
 
 // startE2ERelayOn is startE2ERelay with the public inbound bound to
 // listenHost; clients still dial 127.0.0.1 until the caller changes dialHost.
-func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, credential Credential) *e2eRelay {
+// Each edit changes the rendered config before xray starts with it.
+func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, credential Credential, edits ...func(config map[string]any)) *e2eRelay {
 	t.Helper()
 	dest := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "dest") }))
 	dest.StartTLS()
@@ -89,6 +95,18 @@ func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, cred
 	})
 	if err != nil {
 		t.Fatalf("build relay config: %v", err)
+	}
+	if len(edits) > 0 {
+		var rendered map[string]any
+		if err := json.Unmarshal(config, &rendered); err != nil {
+			t.Fatalf("decode relay config: %v", err)
+		}
+		for _, edit := range edits {
+			edit(rendered)
+		}
+		if config, err = json.Marshal(rendered); err != nil {
+			t.Fatalf("encode relay config: %v", err)
+		}
 	}
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "relay.json")
@@ -120,23 +138,24 @@ func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, cred
 	return relay
 }
 
-// startE2EClient starts a client xray: an HTTP proxy inbound whose only
-// outbound is VLESS+Reality+Vision to the relay with the given credential.
-// It returns the proxy address.
+// startE2EClient starts a client xray: a local proxy inbound (HTTP, and SOCKS
+// with UDP) whose only outbound is VLESS+Reality+Vision to the relay with the
+// given credential. It returns the proxy address.
 func startE2EClient(t *testing.T, xrayPath string, relay *e2eRelay, clientID string) string {
 	t.Helper()
 	proxyPort := freeLoopbackPort(t)
 	config, err := json.Marshal(map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
 		"inbounds": []any{map[string]any{
-			"tag": "http-in", "listen": "127.0.0.1", "port": proxyPort, "protocol": "http",
+			"tag": "proxy-in", "listen": "127.0.0.1", "port": proxyPort, "protocol": "mixed",
+			"settings": map[string]any{"udp": true, "ip": "127.0.0.1"},
 		}},
 		"outbounds": []any{map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{"vnext": []any{map[string]any{
+			"settings": map[string]any{
 				"address": relay.dialHost, "port": relay.listenPort,
-				"users": []any{map[string]any{"id": clientID, "encryption": "none", "flow": "xtls-rprx-vision"}},
-			}}},
+				"id": clientID, "encryption": "none", "flow": "xtls-rprx-vision",
+			},
 			"streamSettings": map[string]any{
 				"network": "tcp", "security": "reality",
 				"realitySettings": map[string]any{
@@ -415,6 +434,87 @@ func waitForRoute(relay *e2eRelay, hostPort, outbound string, n int) bool {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
+}
+
+// The direct outbound holds the address it dials against the guard by itself.
+// To test that layer alone, routing is given another address for the name.
+func TestEgressGuardChecksTheAddressDialed(t *testing.T) {
+	xrayPath := requireXray(t)
+	credential := Credential{ID: "11111111-2222-4333-8444-555555555555", Email: "cred-20260917T140000Z"}
+	echo, err := listenEchoAt(t, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("start echo server: %v", err)
+	}
+	_, port, _ := net.SplitHostPort(echo)
+	target := net.JoinHostPort("localhost", port)
+	routedAsPublic := func(config map[string]any) {
+		config["dns"] = map[string]any{"hosts": map[string]any{"localhost": "192.0.2.1"}}
+	}
+
+	hello := []byte("hello")
+	for _, guard := range []bool{false, true} {
+		relay := startE2ERelayOn(t, xrayPath, "127.0.0.1", guard, credential, routedAsPublic)
+		got := echoThrough(startE2EClient(t, xrayPath, relay, credential.ID), target, hello)
+		if !waitForRoute(relay, target, "direct", 1) {
+			t.Fatalf("guard %v: %s was not routed direct; relay log:\n%s", guard, target, relay.log)
+		}
+		if reached := bytes.Equal(got, hello); reached == guard {
+			t.Errorf("guard %v: a connection to %s reached this host: %v", guard, target, reached)
+		}
+	}
+}
+
+// Every packet of a UDP session names its own destination, by address or by
+// name, and the direct outbound holds each one against the guard.
+func TestEgressGuardChecksEveryUDPPacket(t *testing.T) {
+	xrayPath := requireXray(t)
+	credential := Credential{ID: "11111111-2222-4333-8444-555555555555", Email: "cred-20260917T140000Z"}
+	listener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for packets: %v", err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.LocalAddr().String())
+	local := []string{net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("localhost", port)}
+
+	for _, guard := range []bool{false, true} {
+		relay := startE2ERelay(t, xrayPath, guard, credential)
+		proxy := startE2EClient(t, xrayPath, relay, credential.ID)
+		session, err := socks.NewClient(N.SystemDialer, M.ParseSocksaddr(proxy), socks.Version5, "", "").ListenPacket(context.Background(), M.Socksaddr{})
+		if err != nil {
+			t.Fatalf("open a UDP session through the client: %v", err)
+		}
+		defer session.Close()
+		for _, destination := range append([]string{"192.0.2.1:9"}, local...) {
+			if _, err := session.WriteTo([]byte(destination), M.ParseSocksaddr(destination)); err != nil {
+				t.Fatalf("send to %s: %v", destination, err)
+			}
+		}
+
+		var want []string
+		if !guard {
+			want = local
+		}
+		if got := packetsAt(listener, len(local)); !slices.Equal(got, want) {
+			t.Errorf("guard %v: this host received the packets sent to %q, want %q", guard, got, want)
+		}
+	}
+}
+
+// packetsAt returns the payloads that reach listener: up to n of them, or
+// those that arrive before it has been quiet for three seconds.
+func packetsAt(listener net.PacketConn, n int) []string {
+	var payloads []string
+	buffer := make([]byte, 128)
+	for len(payloads) < n {
+		_ = listener.SetReadDeadline(time.Now().Add(3 * time.Second))
+		size, _, err := listener.ReadFrom(buffer)
+		if err != nil {
+			break
+		}
+		payloads = append(payloads, string(buffer[:size]))
+	}
+	return payloads
 }
 
 // The shipped peer-to-peer block, against the real xray: ordinary traffic to

@@ -1290,6 +1290,9 @@ func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, l
 		return nil, make(chan error), nil
 	}
 
+	if err := relayruntime.CheckXrayVersion(ctx, cfg.XrayPath); err != nil {
+		return nil, nil, err
+	}
 	cmd := relayruntime.NewXrayCommand(ctx, cfg.XrayPath, "run", "-config", configPath)
 	relayruntime.ConfigureBackgroundCommand(cmd)
 	logw := e.events.Log

@@ -10,7 +10,7 @@ services:
       context: ../..
       dockerfile: deploy/relay/Dockerfile
       args:
-        XRAY_VERSION: v26.3.27
+        XRAY_VERSION: v26.7.28
     image: openrung-relay:latest
     container_name: openrung-relay
     restart: unless-stopped

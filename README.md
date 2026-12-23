@@ -198,8 +198,8 @@ development and self-hosting. Volunteers don't need any of it — volunteer
 relays register with the public OpenRung broker automatically.
 
 You need Go 1.25+. Running a relay also requires an
-[Xray-core](https://github.com/XTLS/Xray-core) binary that supports
-`xray x25519` and `xray run -config`. The terminal client and the desktop app
+[Xray-core](https://github.com/XTLS/Xray-core) binary, v26.7.28 or newer (the
+relay does not start an older one). The terminal client and the desktop app
 bundle their own sing-box engine — no separate install; build them with
 `-tags with_utls,with_external_windivert` (as the Makefile, the desktop
 packaging scripts, and the release workflows do: uTLS to dial Reality relays,

@@ -11,7 +11,7 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 \
 #     -f deploy/relay/Dockerfile -t <registry>/openrung-relay .
 
-ARG XRAY_VERSION=v26.3.27
+ARG XRAY_VERSION=v26.7.28
 ARG RELAY_VERSION=source
 ARG VCS_REVISION=unknown
 

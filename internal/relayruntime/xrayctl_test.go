@@ -258,6 +258,9 @@ func requireXray(t *testing.T) string {
 	t.Helper()
 	xrayPath, err := exec.LookPath("xray")
 	if err == nil {
+		if err := CheckXrayVersion(context.Background(), xrayPath); err != nil {
+			t.Fatal(err)
+		}
 		return xrayPath
 	}
 	if os.Getenv("CI") != "" {

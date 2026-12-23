@@ -66,13 +66,15 @@ The CLI produces an Xray server config with:
 - Vision flow: `xtls-rprx-vision`.
 - Freedom outbound, meaning the relay is the direct exit.
 - An egress guard: routing rules send any client connection aimed at the
-  relay host's own loopback, the unspecified addresses, or private,
-  link-local and CGNAT ranges to a blackhole outbound (domain destinations
-  are resolved first so the rule sees the address that would be dialed), and
-  refuse the management port below on every address by number. A public
-  relay's clients have no legitimate business on its host or its network,
-  and the port rule is what keeps xray's management API off the data plane
-  regardless of name resolution.
+  relay host's own loopback, the unspecified addresses, private, link-local
+  and CGNAT ranges, cloud metadata addresses, or multicast and reserved
+  ranges to a blackhole outbound (domain destinations are resolved first so
+  the rule sees the address that would be dialed), and refuse the management
+  port below on every address by number. The freedom outbound checks the same
+  list for the address it dials (it looks names up itself, IPv4 first) and
+  for each UDP packet. A public relay's clients have no legitimate business
+  on its host or its network, and the port rule is what keeps xray's
+  management API off the data plane regardless of name resolution.
 - A peer-to-peer block: BitTorrent, recognised by its sniffed handshake on any
   port, connections to the default BitTorrent peer and tracker ports and
   Xunlei's peer ports, and connections to Xunlei's service domains all go to
