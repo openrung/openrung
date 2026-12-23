@@ -263,6 +263,23 @@ func leaseStoreConformance(t *testing.T, store leaseTestStore) {
 	if err != nil || len(heldG.Leases) != 1 {
 		t.Fatalf("seed lease on G = %+v, %v", heldG, err)
 	}
+	// With refills available, A prevents the entire page from committing.
+	// F would evict E. G is full but the caller already holds a lease there.
+	for _, id := range []string{relayF, relayG} {
+		pending, err := store.IssueLeases(ctx, LeaseIssueRequest{
+			UserID: other.ID, RelayIDs: []string{relayA.ID, id},
+			MaxPerUser: 2, MaxPerRelay: 1, RequireAll: true,
+		}, later.Add(3*time.Second))
+		if err != nil || !equalStrings(pending.FullRelayIDs, []string{relayA.ID}) || len(pending.Leases) != 0 || len(pending.ChangedRelayIDs) != 0 {
+			t.Fatalf("refillable page = %+v, %v", pending, err)
+		}
+	}
+	for _, prior := range []Lease{held.Leases[0], heldG.Leases[0]} {
+		got, err := store.LeaseByID(ctx, prior.ID)
+		if err != nil || got.Revision != prior.Revision || !got.RevokedAt.IsZero() {
+			t.Fatalf("refill changed a live lease: %+v, %v", got, err)
+		}
+	}
 	mixed, err := issue(other.ID, []string{relayA.ID, relayF}, later.Add(3*time.Second), 2, 1)
 	if err != nil || len(mixed.Leases) != 1 || mixed.Leases[0].RelayID != relayF {
 		t.Fatalf("mixed issue = %+v, %v", mixed, err)

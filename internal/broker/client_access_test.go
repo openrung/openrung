@@ -302,8 +302,8 @@ func (h *accessHarness) fillRelay(desc relay.Descriptor, n int) {
 	h.t.Helper()
 	for range n {
 		user := enrollLeaseUser(h.t, h.store, h.now())
-		if _, err := h.access.issueLeases(context.Background(), user.ID, []string{desc.ID}, true); err != nil {
-			h.t.Fatal(err)
+		if leases, err := h.access.issueOne(user.ID, desc.ID); err != nil || len(leases) != 1 {
+			h.t.Fatalf("fill %s: got %d leases, %v", desc.PublicHost, len(leases), err)
 		}
 	}
 }
@@ -331,41 +331,124 @@ func TestAccessReplacesRelaysAtTheirLeaseCap(t *testing.T) {
 	}
 }
 
-func TestAccessRefillStopsAtTheLimitAndKeepsIssuedLeases(t *testing.T) {
+// Keep the ranking fixed across requests so each test controls exactly which
+// relays are selected, reserved and replaced.
+type fixedAccessRanking struct {
+	RelayStore
+	ranked  []relay.Descriptor
+	weights map[string]float64
+}
+
+func (s fixedAccessRanking) ListRanked(time.Time, int) ([]relay.Descriptor, RankingInputs, error) {
+	return s.ranked, RankingInputs{Weights: s.weights}, nil
+}
+
+func newRefillHarness(t *testing.T) (*accessHarness, []relay.Descriptor) {
+	t.Helper()
 	h := newAccessHarness(t)
 	h.access.maxLeasesPerRelay = 5
 	h.access.maxLeasesPerUser = 2
-	var candidates []relay.Descriptor
-	for i, name := range []string{"a", "b", "c", "d", "e"} {
-		candidates = append(candidates, h.addRelay(name, byte('a'+i), "JP", nil))
+	var ranked []relay.Descriptor
+	for i, name := range []string{"a", "b", "c", "d"} {
+		desc := h.addRelay(name, byte('a'+i), "JP", nil)
+		h.autoAck(desc)
+		ranked = append(ranked, desc)
 	}
-	user := enrollLeaseUser(t, h.store, h.now())
-	h.fillRelay(candidates[1], 5)
-	h.fillRelay(candidates[2], 5)
-	asked, leases, err := h.handler.issueRanked(context.Background(), user.ID, candidates[:2], candidates, 2, false)
-	if err != nil {
-		t.Fatal(err)
+	h.handler.store = fixedAccessRanking{RelayStore: h.store, ranked: ranked}
+	return h, ranked
+}
+
+func TestAccessRefillStopsAtTheLimitAndKeepsIssuedLeases(t *testing.T) {
+	h, ranked := newRefillHarness(t)
+	h.fillRelay(ranked[1], 5)
+	h.fillRelay(ranked[2], 5)
+	token, userID := h.token()
+	rec, resp := h.request(token, `{"limit":2}`)
+	// B and its replacement C are full. Only A and D should be issued.
+	if rec.Code != http.StatusOK || len(resp.Relays) != 2 || resp.Relays[0].ID != ranked[0].ID || resp.Relays[1].ID != ranked[3].ID {
+		t.Fatalf("want A,D after two refills, got %d %s", rec.Code, rec.Body.String())
 	}
-	// b is full, then its replacement c; d is the second replacement and e is
-	// never needed.
-	if len(asked) != 4 || asked[2].ID != candidates[2].ID || asked[3].ID != candidates[3].ID {
-		t.Fatalf("asked = %+v", asked)
-	}
-	if len(leases) != 2 || leases[0].RelayID != candidates[0].ID || leases[1].RelayID != candidates[3].ID {
-		t.Fatalf("leases = %+v", leases)
-	}
-	if live := h.liveLeases(user.ID); len(live) != 2 {
-		t.Fatalf("a refill evicted a lease the request had just issued: %+v", live)
+	if live := h.liveLeases(userID); len(live) != 2 {
+		t.Fatalf("live leases = %+v", live)
 	}
 
-	// The refills are bounded: with every relay full, some are never asked.
-	for _, desc := range candidates {
-		h.fillRelay(desc, 5)
+	// With A, B and C full and limit 1, D is beyond the two refills.
+	h.fillRelay(ranked[0], 4)
+	other, _ := h.token()
+	if rec, resp := h.request(other, `{"limit":1}`); rec.Code != http.StatusOK || len(resp.Relays) != 0 {
+		t.Fatalf("refill past the bound: %d %s", rec.Code, rec.Body.String())
 	}
-	other := enrollLeaseUser(t, h.store, h.now())
-	asked, leases, err = h.handler.issueRanked(context.Background(), other.ID, candidates[:1], candidates, 1, false)
-	if err != nil || len(leases) != 0 || len(asked) != 1+maxAccessRefills {
-		t.Fatalf("full fleet: asked %d, leases %+v, %v", len(asked), leases, err)
+}
+
+func TestAccessRefillPreservesLiveCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		others int
+	}{
+		{"room", 0},
+		{"full", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ranked := newRefillHarness(t)
+			token, userID := h.token()
+			// C is oldest at the user cap. When B is full, the request
+			// needs A and C, so only D may be evicted to make room for A.
+			c, d := ranked[2], ranked[3]
+			var credential string
+			for _, desc := range []relay.Descriptor{c, d} {
+				rec, resp := h.request(token, `{"relay_id":"`+desc.ID+`"}`)
+				if rec.Code != http.StatusOK || len(resp.Relays) != 1 {
+					t.Fatalf("seed lease: %d %s", rec.Code, rec.Body.String())
+				}
+				if desc.ID == c.ID {
+					credential = resp.Relays[0].ClientID
+				}
+				h.advance(time.Second)
+			}
+			h.fillRelay(ranked[1], 5)
+			h.fillRelay(c, tc.others)
+			rec, resp := h.request(token, `{"limit":2}`)
+			if rec.Code != http.StatusOK || len(resp.Relays) != 2 || resp.Relays[0].ID != ranked[0].ID || resp.Relays[1].ID != c.ID {
+				t.Fatalf("want A,C after refill, got %d %s", rec.Code, rec.Body.String())
+			}
+			if resp.Relays[1].ClientID != credential {
+				t.Fatal("refill replaced C's live credential")
+			}
+			if live := h.liveLeases(userID); len(live) != 2 || live[0].RelayID == d.ID || live[1].RelayID == d.ID {
+				t.Fatalf("expected only D to be evicted, live leases = %+v", live)
+			}
+		})
+	}
+}
+
+func TestAccessRefillPreservesWSSAndRankOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		full      int
+		drainLast bool
+		want      [2]int
+	}{
+		{"replace reserved C with D", 2, false, [2]int{0, 3}},
+		{"rank B ahead of promoted C", 0, false, [2]int{1, 2}},
+		{"do not promote drained D", 2, true, [2]int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, ranked := newRefillHarness(t)
+			// A and B are plain. C gets the reserved second slot.
+			for i := 2; i <= 3; i++ {
+				ranked[i].NodeClass = relay.NodeClassFoundation
+				ranked[i].WSSFronts = []relay.WSSFrontDescriptor{{ID: "front-a", URL: "wss://a.example.com/api/v1/wss-bridge", ProtocolVersion: relay.WSSProtocolVersion}}
+			}
+			if tc.drainLast {
+				h.handler.store = fixedAccessRanking{RelayStore: h.store, ranked: ranked, weights: map[string]float64{ranked[3].ID: 0}}
+			}
+			h.fillRelay(ranked[tc.full], 5)
+			token, _ := h.token()
+			rec, resp := h.request(token, `{"limit":2}`)
+			if rec.Code != http.StatusOK || len(resp.Relays) != 2 || resp.Relays[0].ID != ranked[tc.want[0]].ID || resp.Relays[1].ID != ranked[tc.want[1]].ID {
+				t.Fatalf("want ranks %v, got %d %s", tc.want, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

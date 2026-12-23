@@ -65,10 +65,26 @@ func (s *Store) IssueLeases(_ context.Context, req LeaseIssueRequest, now time.T
 		return LeaseIssueResult{}, err
 	}
 
+	// Capacity decides which new leases can actually be issued; only those
+	// count towards the user's cap, so a full relay never costs the user an
+	// existing lease for nothing.
+	eligible := make(map[string]bool, len(plan.create))
+	for _, relayID := range plan.create {
+		eligible[relayID] = s.liveLeaseCountForRelayLocked(relayID, now) < req.MaxPerRelay
+	}
+	if req.RequireAll {
+		if full := plan.fullRelays(eligible); len(full) > 0 {
+			return LeaseIssueResult{FullRelayIDs: full}, nil
+		}
+	}
+
 	// Mint everything that can fail before touching state, so an error leaves
 	// the store exactly as it was (the Postgres transaction rolls back).
 	minted := make(map[string]Lease, len(plan.create))
 	for _, relayID := range plan.create {
+		if !eligible[relayID] {
+			continue
+		}
 		id, err := newLeaseID()
 		if err != nil {
 			return LeaseIssueResult{}, err
@@ -80,13 +96,6 @@ func (s *Store) IssueLeases(_ context.Context, req LeaseIssueRequest, now time.T
 		minted[relayID] = Lease{ID: id, UserID: req.UserID, RelayID: relayID, Credential: credential, CreatedAt: now, RenewedAt: now, ExpiresAt: now.Add(req.TTL)}
 	}
 
-	// Capacity decides which new leases can actually be issued; only those
-	// count towards the user's cap, so a full relay never costs the user an
-	// existing lease for nothing.
-	eligible := make(map[string]bool, len(plan.create))
-	for _, relayID := range plan.create {
-		eligible[relayID] = s.liveLeaseCountForRelayLocked(relayID, now) < req.MaxPerRelay
-	}
 	victims := plan.victims(eligible)
 
 	var result LeaseIssueResult
@@ -110,7 +119,7 @@ func (s *Store) IssueLeases(_ context.Context, req LeaseIssueRequest, now time.T
 			result.Leases = append(result.Leases, lease)
 			changed = true
 		}
-		if lease, ok := minted[relayID]; ok && eligible[relayID] {
+		if lease, ok := minted[relayID]; ok {
 			lease.Revision = revision
 			s.leases[lease.ID] = lease
 			result.Leases = append(result.Leases, lease)
@@ -183,6 +192,17 @@ func planLeaseIssue(req LeaseIssueRequest, live []Lease) (leaseIssuePlan, error)
 	}
 	sort.Strings(plan.affected)
 	return plan, nil
+}
+
+// Only creates need room. Renewals always fit, even on a full relay.
+func (p leaseIssuePlan) fullRelays(eligible map[string]bool) []string {
+	var full []string
+	for _, id := range p.create {
+		if !eligible[id] {
+			full = append(full, id)
+		}
+	}
+	return full
 }
 
 // victims picks the leases to evict so that the user's live leases plus the

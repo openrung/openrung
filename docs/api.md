@@ -1380,9 +1380,11 @@ Issuance is bounded: a user holds at most `OPENRUNG_MAX_LEASES_PER_USER`
 outside the current request are revoked to make room — and a relay holds at
 most `OPENRUNG_MAX_LEASES_PER_RELAY` (default 4000). A fifth of that is kept
 for requests that name the relay or its country, so other requests stop at
-four fifths. A relay without room is skipped, and the next-ranked relays for
-the request take its place. Extending a live lease is never refused for want
-of room. Leases live for `OPENRUNG_ACCESS_LEASE_TTL` (default `1h`, between
+four fifths. If a relay has no room, the broker removes it from the ranking
+for this request and selects again, preserving the WSS reservation. It does
+this at most twice. Only the final selection issues, extends or evicts leases.
+Extending a live lease is never refused for want of room.
+Leases live for `OPENRUNG_ACCESS_LEASE_TTL` (default `1h`, between
 `1m` and `24h`); renewal extends the same credential rather than minting a
 new one. Expired and revoked leases stay resolvable through the operational
 API for seven days.
@@ -1827,7 +1829,7 @@ existing lease and returns the same `client_id` with a later
 
 | Status | Meaning |
 | --- | --- |
-| `200` with `"relays": []` | No relay matches the target — including a `relay_id` that has expired from the directory — or every match is at its lease capacity; nothing was issued |
+| `200` with `"relays": []` | No relay matches the target (including an expired `relay_id`) or every relay tried was at its lease capacity. Nothing was issued. |
 | `400` | Malformed body, unknown field, `limit` out of range, both targets, invalid country |
 | `401` | Missing, invalid or expired access token, or an unknown user: authenticate again |
 | `403` | The user is disabled |

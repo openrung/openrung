@@ -150,6 +150,9 @@ type LeaseIssueRequest struct {
 	// one relay's live leases. Zero applies the defaults.
 	MaxPerUser  int
 	MaxPerRelay int
+	// RequireAll leaves the store unchanged if any new lease cannot fit.
+	// The caller can then replace full relays before committing the page.
+	RequireAll bool
 }
 
 func (r LeaseIssueRequest) normalized() LeaseIssueRequest {
@@ -173,6 +176,9 @@ type LeaseIssueResult struct {
 	Leases []Lease
 	// ChangedRelayIDs is sorted and includes eviction victims' relays.
 	ChangedRelayIDs []string
+	// FullRelayIDs is set only when RequireAll prevented issuance. In that
+	// case both Leases and ChangedRelayIDs are empty.
+	FullRelayIDs []string
 }
 
 // LeaseStore is the lease half of AccessStore, split out for documentation;
@@ -184,6 +190,8 @@ type LeaseStore interface {
 	// recently renewed leases outside the request when the user is at
 	// MaxPerUser — a new lease is inserted unless the relay already holds
 	// MaxPerRelay live leases, in which case that relay is skipped.
+	// With RequireAll, a full relay instead returns the full relay IDs
+	// without issuing, extending or evicting any leases.
 	// ErrUserNotFound, ErrUserDisabled and ErrLeaseCapExceeded are the
 	// refusals; nothing changes on any error.
 	IssueLeases(ctx context.Context, req LeaseIssueRequest, now time.Time) (LeaseIssueResult, error)

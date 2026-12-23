@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -297,13 +298,12 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 			return
 		}
 		candidates := accessCandidates(withoutUnreachable(relays, h.withholdUnreachable), relayID, country)
-		page := reserveWSSCandidate(candidates, limit, ranking.Weights)
-		if len(page) == 0 || (relayID != "" && !relay.WellFormedRelayID(relayID)) {
+		if len(candidates) == 0 || (relayID != "" && !relay.WellFormedRelayID(relayID)) {
 			h.writeAccess(w, now, nil, time.Time{})
 			return
 		}
 
-		page, leases, err := h.issueRanked(r.Context(), userID, page, candidates, limit, relayID != "" || country != "")
+		page, leases, err := h.issueRanked(r.Context(), userID, candidates, limit, ranking.Weights, relayID != "" || country != "")
 		switch {
 		case errors.Is(err, ErrUserDisabled):
 			writeError(w, http.StatusForbidden, "user is disabled")
@@ -383,41 +383,32 @@ func (h *clientAccessHandler) handler() http.HandlerFunc {
 	}
 }
 
-// issueRanked issues leases on page and, while relays at their lease cap
-// leave the answer short of limit, on the best-ranked candidates not asked
-// yet, up to maxAccessRefills times. It returns every relay it asked, in the
-// order it asked them, and the leases issued. A refill never evicts a lease
-// this request just issued: the request holds at most limit leases, which is
-// within the user's cap, and the user's older leases are evicted first.
-func (h *clientAccessHandler) issueRanked(ctx context.Context, userID string, page, candidates []relay.Descriptor, limit int, targeted bool) ([]relay.Descriptor, []Lease, error) {
-	asked := make(map[string]bool, len(page))
-	var relays []relay.Descriptor
-	var leases []Lease
-	for refills := 0; len(page) > 0; refills++ {
+// issueRanked removes full relays from the request's private candidate
+// slice and reapplies the WSS reservation in rank order. Only the final
+// page changes leases: an earlier page could otherwise evict a credential
+// the refill needs to extend.
+func (h *clientAccessHandler) issueRanked(ctx context.Context, userID string, candidates []relay.Descriptor, limit int, weights map[string]float64, targeted bool) ([]relay.Descriptor, []Lease, error) {
+	for refills := 0; ; refills++ {
+		page := reserveWSSCandidate(candidates, limit, weights)
 		ids := make([]string, len(page))
 		for i, desc := range page {
 			ids[i] = desc.ID
-			asked[desc.ID] = true
 		}
-		issued, err := h.access.issueLeases(ctx, userID, ids, targeted)
+		// Accept a partial page once there are no more replacements to try.
+		result, err := h.access.issueLeases(ctx, LeaseIssueRequest{
+			UserID: userID, RelayIDs: ids,
+			RequireAll: refills < maxAccessRefills && len(candidates) > limit,
+		}, targeted)
 		if err != nil {
 			return nil, nil, err
 		}
-		relays, leases = append(relays, page...), append(leases, issued...)
-		if refills == maxAccessRefills {
-			break
+		if len(result.FullRelayIDs) == 0 {
+			return page, result.Leases, nil
 		}
-		page = nil
-		for _, desc := range candidates {
-			if len(leases)+len(page) == limit {
-				break
-			}
-			if !asked[desc.ID] {
-				page = append(page, desc)
-			}
-		}
+		candidates = slices.DeleteFunc(candidates, func(desc relay.Descriptor) bool {
+			return slices.Contains(result.FullRelayIDs, desc.ID)
+		})
 	}
-	return relays, leases, nil
 }
 
 // requestOverIPv6 reports whether the request came from an IPv6 address.

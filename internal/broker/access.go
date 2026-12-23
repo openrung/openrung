@@ -94,24 +94,20 @@ func newBrokerInstance() string {
 	return hex.EncodeToString(b[:])
 }
 
-// issueLeases issues or extends the user's leases on relayIDs and wakes every
-// relay whose desired set changed. New leases for an untargeted request stop
-// short of the relay's cap, by the share kept for targeted ones
-// (targetedLeaseReserve).
-func (a *accessService) issueLeases(ctx context.Context, userID string, relayIDs []string, targeted bool) ([]Lease, error) {
-	maxPerRelay := a.maxLeasesPerRelay
+// issueLeases applies the configured caps and wakes every relay whose
+// desired set changed. Untargeted requests leave room for targeted ones.
+func (a *accessService) issueLeases(ctx context.Context, req LeaseIssueRequest, targeted bool) (LeaseIssueResult, error) {
+	req.TTL = a.leaseTTL
+	req.MaxPerUser = a.maxLeasesPerUser
+	req.MaxPerRelay = a.maxLeasesPerRelay
 	if !targeted {
-		maxPerRelay -= maxPerRelay / targetedLeaseReserve
+		req.MaxPerRelay -= req.MaxPerRelay / targetedLeaseReserve
 	}
-	result, err := a.store.IssueLeases(ctx, LeaseIssueRequest{
-		UserID: userID, RelayIDs: relayIDs, TTL: a.leaseTTL,
-		MaxPerUser: a.maxLeasesPerUser, MaxPerRelay: maxPerRelay,
-	}, a.now().UTC())
-	if err != nil {
-		return nil, err
+	result, err := a.store.IssueLeases(ctx, req, a.now().UTC())
+	if err == nil && len(result.ChangedRelayIDs) > 0 {
+		a.notifier.notifyChanged(result.ChangedRelayIDs...)
 	}
-	a.notifier.notifyChanged(result.ChangedRelayIDs...)
-	return result.Leases, nil
+	return result, err
 }
 
 // setUserStatus applies an operator decision and wakes the relays whose
