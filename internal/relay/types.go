@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/openrung/openrung/brokerapi"
 	"github.com/openrung/openrung/wsscore"
@@ -612,8 +611,10 @@ func NormalizeAccessHost(host string) (string, error) {
 // IsPrivate does not cover.
 var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
-// MaxLabelLength bounds the operator-supplied relay label.
-const MaxLabelLength = 63
+// MaxLabelWidth bounds the operator-supplied relay label in display columns, so
+// that no accepted name is wider than another in a terminal: a Chinese
+// character takes two columns, every other allowed character one.
+const MaxLabelWidth = 63
 
 // NormalizeLabel trims and validates an operator-supplied relay label. An empty
 // label is allowed and returns "". Labels are restricted to ASCII letters,
@@ -627,16 +628,19 @@ func NormalizeLabel(label string) (string, error) {
 	if label == "" {
 		return "", nil
 	}
-	if utf8.RuneCountInString(label) > MaxLabelLength {
-		return "", fmt.Errorf("label must be at most %d characters", MaxLabelLength)
-	}
+	width := 0
 	for _, r := range label {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			width++
 		case unicode.Is(unicode.Unified_Ideograph, r):
+			width += 2
 		default:
 			return "", errors.New("label may only contain English letters, digits, Chinese characters, hyphen (-), underscore (_), and period (.)")
 		}
+	}
+	if width > MaxLabelWidth {
+		return "", fmt.Errorf("label must be at most %d characters, with each Chinese character counting as two", MaxLabelWidth)
 	}
 	return label, nil
 }

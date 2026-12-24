@@ -1036,8 +1036,9 @@ test_chinese_label_the_image_refuses_is_not_saved() {
     for refusal in rejected ascii-only; do
         reset_simulation
         rm -f "$CONTAINERS/openrung-relay" "$ENV_FILE"
-        run_volunteer_up_first_run ok OPENRUNG_LABEL=自由中继 "SIM_LABEL_SCENARIO=$refusal"
+        run_volunteer_up_first_run ok OPENRUNG_LABEL=自由中继 "SIM_LABEL_SCENARIO=$refusal" SIM_UFW=active SIM_FIREWALLD=running
         assert_nonzero "$RUN_RC" "$refusal Chinese label, first run"
+        assert_host_untouched "$refusal Chinese label, first run"
         if [ ! -e "$ENV_FILE" ] && grep -q 'does not accept the name' "$OUTPUT"; then
             pass
         else
@@ -1046,8 +1047,9 @@ test_chinese_label_the_image_refuses_is_not_saved() {
 
         reset_simulation
         write_env
-        run_volunteer_up ok OPENRUNG_LABEL=自由中继 "SIM_LABEL_SCENARIO=$refusal"
+        run_volunteer_up ok OPENRUNG_LABEL=自由中继 "SIM_LABEL_SCENARIO=$refusal" SIM_UFW=active SIM_FIREWALLD=running
         assert_nonzero "$RUN_RC" "$refusal Chinese label, unnamed env"
+        assert_host_untouched "$refusal Chinese label, unnamed env"
         assert_prior_is_live "$refusal Chinese label, unnamed env"
         if grep -q '^OPENRUNG_LABEL=' "$ENV_FILE"; then
             fail "$refusal Chinese label, unnamed env: the name was saved"
@@ -1055,6 +1057,59 @@ test_chinese_label_the_image_refuses_is_not_saved() {
             pass
         fi
     done
+}
+
+# A refused name must end the run before the host firewall or its TCP settings
+# change. Run with both firewalls active, or there is nothing to detect.
+assert_host_untouched() { # label
+    if grep -q -e 'ufw allow' -e 'add-port' "$FIREWALL_LOG"; then
+        fail "$1: the host firewall was opened: $(cat "$FIREWALL_LOG")"
+    else
+        pass
+    fi
+    assert_tcp_untouched "$1"
+}
+
+# An image older than the saved name: the update must stop while the working
+# relay still runs, not stop it and roll back.
+test_saved_chinese_label_is_checked_against_the_image() {
+    for refusal in rejected ascii-only; do
+        reset_simulation
+        write_env 'OPENRUNG_LABEL=自由中继'
+        run_volunteer_up ok "SIM_LABEL_SCENARIO=$refusal" SIM_UFW=active SIM_FIREWALLD=running
+        assert_nonzero "$RUN_RC" "$refusal saved Chinese label"
+        assert_prior_is_live "$refusal saved Chinese label"
+        assert_host_untouched "$refusal saved Chinese label"
+        if ! grep -q -e '^stop ' -e '^rename ' -e '^create ' "$DOCKER_LOG" \
+            && grep -qx 'OPENRUNG_LABEL=自由中继' "$ENV_FILE" \
+            && grep -q 'does not accept the name .* saved in' "$OUTPUT"; then
+            pass
+        else
+            fail "$refusal saved Chinese label: the working relay was touched, or the refusal not explained"
+        fi
+    done
+
+    # The last name counts, and spaces around it do not: the relay trims them.
+    reset_simulation
+    write_env 'OPENRUNG_LABEL=amber-alpaca' 'OPENRUNG_LABEL=自由中继 '
+    run_volunteer_up ok
+    if [ "$RUN_RC" -eq 0 ] \
+        && grep -q -- '-print-label -label 自由中继$' "$DOCKER_LOG"; then
+        pass
+    else
+        fail "accepted saved Chinese label: expected an update, got exit $RUN_RC"
+    fi
+    assert_candidate_is_live "accepted saved Chinese label"
+
+    # A saved ASCII name works with every image, so the image is not asked.
+    reset_simulation
+    write_env 'OPENRUNG_LABEL=amber-alpaca'
+    run_volunteer_up ok SIM_LABEL_SCENARIO=rejected
+    if [ "$RUN_RC" -eq 0 ] && ! grep -q -- '-print-label' "$DOCKER_LOG"; then
+        pass
+    else
+        fail "saved ASCII label: expected an update without asking the image, got exit $RUN_RC"
+    fi
 }
 
 test_label_with_whitespace_is_refused_before_mutation() {
@@ -2130,6 +2185,7 @@ test_first_run_falls_back_for_flagless_image
 test_first_run_honors_explicit_label
 test_first_run_honors_chinese_label
 test_chinese_label_the_image_refuses_is_not_saved
+test_saved_chinese_label_is_checked_against_the_image
 test_label_with_whitespace_is_refused_before_mutation
 test_contact_prompt_stores_typed_answer
 test_contact_prompt_enter_confirms_suggestion

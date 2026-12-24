@@ -345,7 +345,7 @@ func TestWSSListenHostAndPublicPortGates(t *testing.T) {
 func TestValidateRejectsUnusableFlagValuesAtStart(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"label charset": func(c *Config) { c.Label = "not a label" },
-		"label length":  func(c *Config) { c.Label = strings.Repeat("a", relay.MaxLabelLength+1) },
+		"label length":  func(c *Config) { c.Label = strings.Repeat("a", relay.MaxLabelWidth+1) },
 		"public port":   func(c *Config) { c.PublicPort = 70000 },
 	} {
 		t.Run(name, func(t *testing.T) {
