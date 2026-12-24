@@ -56,7 +56,9 @@ func operationalStatusRecords(now time.Time) []TelemetryRecord {
 		// One client, two active sessions: one active client, two sessions.
 		same(-time.Minute, "two-sessions", "s-two-a", "session_heartbeat", "hb-3"),
 		same(-30*time.Second, "two-sessions", "s-two-b", "session_heartbeat", "hb-4"),
-		// A heartbeat older than the active timeout: seen, not active.
+		// A heartbeat before the window but within the active timeout: active,
+		// not seen. At the timeout: neither.
+		same(-6*time.Minute, "between-heartbeats", "s-between", "session_heartbeat", "hb-10"),
 		same(-activeSessionTimeout, "gone-quiet", "s-quiet", "session_heartbeat", "hb-5"),
 		// A terminal event anywhere in the window ends the session, whatever
 		// arrives after it.
@@ -83,16 +85,16 @@ func operationalStatusRecords(now time.Time) []TelemetryRecord {
 	}
 }
 
-// operationalStatusWant counts, for operationalStatusRecords: ten clients in
+// operationalStatusWant counts, for operationalStatusRecords: nine clients in
 // the window (later-named included, too-old and too-new not); starts from
 // s-start and s-ahead; failures fail-1 and fail-2; and the active sessions
-// s-heartbeat, s-two-a, s-two-b and s-renamed under three clients.
+// s-heartbeat, s-two-a, s-two-b, s-between and s-renamed under four clients.
 var operationalStatusWant = OperationalTelemetryStats{
-	ClientsSeen:     10,
+	ClientsSeen:     9,
 	SessionsStarted: 2,
 	Failures:        2,
-	ActiveClients:   3,
-	ActiveSessions:  4,
+	ActiveClients:   4,
+	ActiveSessions:  5,
 }
 
 func TestBuildOperationalTelemetryStatsRules(t *testing.T) {
@@ -131,7 +133,7 @@ func TestOperationalTelemetryPrefersTheStoreAggregate(t *testing.T) {
 	if err != nil || got != operationalStatusWant {
 		t.Fatalf("stats from records = %+v, %v, want %+v", got, err, operationalStatusWant)
 	}
-	if want := now.Add(-5 * time.Minute); !reader.since.Equal(want) {
+	if want := now.Add(-activeSessionTimeout); !reader.since.Equal(want) {
 		t.Fatalf("records read since %s, want %s", reader.since, want)
 	}
 

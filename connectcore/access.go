@@ -518,7 +518,7 @@ func (s *Engine) runPublicFallback(ctx context.Context, conn *connection, broker
 		if err != nil {
 			return nil, ladderOrder{}, false, nil
 		}
-		_ = conn.mgr.SetBrokerFront(fetch.BrokerURL, fetch.AzureSNI)
+		s.setTelemetryFronts(conn.mgr, brokerURL, fetch)
 		conn.rememberPublicEndpoints(fetch.Response)
 		public = &fetch
 	}

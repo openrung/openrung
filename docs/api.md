@@ -133,13 +133,14 @@ adds `client_ip`, `country`, `country_code`, `city`, `asn`, `isp`, and
 `organization` to subsequent session events. A failed metadata lookup does not
 prevent a VPN connection.
 
-While connected, Android sends a best-effort `session_heartbeat` immediately
-and then every 50 to 70 seconds. Heartbeats include the active relay, device and
+While connected, a client sends a best-effort `session_heartbeat` 50 to 70
+seconds after it connects or moves to another relay, and then every 150 to 210
+seconds. Heartbeats include the active relay, device and
 network attributes, geo/ISP metadata when available, and session/connection
 durations. They bypass the durable client outbox so a delayed retry cannot make
 an ended session appear active. Each heartbeat request also carries queued
 ordinary telemetry when available. The broker considers a session active for
-150 seconds after its latest received heartbeat unless a terminal event has
+450 seconds after its latest received heartbeat unless a terminal event has
 arrived. The Postgres telemetry store does not keep heartbeats as events: each
 one updates its session's row in the dashboard rollup (latest receipt,
 durations, traffic counters and attributes) and its relay's hourly counts, and
