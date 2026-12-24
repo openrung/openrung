@@ -269,10 +269,15 @@ func TestWidestRelayNameFitsTheTerminal(t *testing.T) {
 		if _, err := relay.NormalizeLabel(name); err != nil {
 			t.Fatalf("NormalizeLabel(%q): %v", name, err)
 		}
-		status := relayStatus{Phase: engine.PhaseRetrying, Label: name, LastError: "public endpoint unreachable"}
-		for _, line := range strings.Split(renderDashboard(status, nil, time.Now(), 80, palette{}), "\n") {
-			if strings.Contains(line, name) && lipgloss.Width(line) > 80 {
-				t.Errorf("line is %d columns wide: %q", lipgloss.Width(line), line)
+		now := time.Now()
+		status := relayStatus{WrittenAt: now, StartedAt: now, Phase: engine.PhaseRetrying, Label: name, LastError: "public endpoint unreachable"}
+		got := renderDashboard(status, nil, now, 80, palette{})
+		if !strings.Contains(got, name+"  ○ port closed") {
+			t.Errorf("dashboard lacks the name %q and its state:\n%s", name, got)
+		}
+		for _, line := range strings.Split(got, "\n") {
+			if width := lipgloss.Width(line); width > 80 {
+				t.Errorf("line is %d columns wide: %q", width, line)
 			}
 		}
 	}

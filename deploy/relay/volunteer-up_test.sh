@@ -1101,15 +1101,35 @@ test_saved_chinese_label_is_checked_against_the_image() {
     fi
     assert_candidate_is_live "accepted saved Chinese label"
 
-    # A saved ASCII name works with every image, so the image is not asked.
+    # A valid saved ASCII name works with every image, so the image is not
+    # asked. Spaces around it do not count here either.
     reset_simulation
-    write_env 'OPENRUNG_LABEL=amber-alpaca'
+    write_env 'OPENRUNG_LABEL= amber-alpaca '
     run_volunteer_up ok SIM_LABEL_SCENARIO=rejected
     if [ "$RUN_RC" -eq 0 ] && ! grep -q -- '-print-label' "$DOCKER_LOG"; then
         pass
     else
         fail "saved ASCII label: expected an update without asking the image, got exit $RUN_RC"
     fi
+}
+
+# A hand-edited name the relay would refuse at startup must not cost the
+# working relay a restart.
+test_invalid_saved_label_is_refused_before_mutation() {
+    for bad_label in 'bad name' '"quoted"' '自由 中继' "$(printf '%064d' 0 | tr '0' 'c')"; do
+        reset_simulation
+        write_env "OPENRUNG_LABEL=$bad_label"
+        run_volunteer_up ok SIM_UFW=active SIM_FIREWALLD=running
+        assert_nonzero "$RUN_RC" "saved label '$bad_label'"
+        assert_prior_is_live "saved label '$bad_label'"
+        assert_host_untouched "saved label '$bad_label'"
+        if ! grep -q -e '^stop ' -e '^rename ' -e '^create ' "$DOCKER_LOG" \
+            && grep -q 'is not a valid relay name' "$OUTPUT"; then
+            pass
+        else
+            fail "saved label '$bad_label': the working relay was touched, or the refusal not explained"
+        fi
+    done
 }
 
 test_label_with_whitespace_is_refused_before_mutation() {
@@ -2186,6 +2206,7 @@ test_first_run_honors_explicit_label
 test_first_run_honors_chinese_label
 test_chinese_label_the_image_refuses_is_not_saved
 test_saved_chinese_label_is_checked_against_the_image
+test_invalid_saved_label_is_refused_before_mutation
 test_label_with_whitespace_is_refused_before_mutation
 test_contact_prompt_stores_typed_answer
 test_contact_prompt_enter_confirms_suggestion

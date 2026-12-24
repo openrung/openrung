@@ -1317,8 +1317,8 @@ main() {
 
     # Settle the name before changing the host or stopping a working relay: a
     # refused name ends the run here. A name already in the env file is checked
-    # too, because this image may be older than the one it was saved for. The
-    # relay trims the name, so spaces around a hand-edited one do not count.
+    # too: it may have been edited by hand, and this image may be older than the
+    # one it was saved for. The relay trims the name, so spaces around a hand-edited one do not count.
     effective_label=""
     if [ -f "$ENV_FILE" ]; then
         effective_label="$(sed -n 's/^OPENRUNG_LABEL=//p' "$ENV_FILE" | tail -1 \
@@ -1327,6 +1327,8 @@ main() {
     if [ -z "$effective_label" ]; then
         choose_label
     else
+        validate_label "$effective_label" \
+            || die "the name '$effective_label' saved in $ENV_FILE is not a valid relay name: $LABEL_RULES. Edit it and re-run"
         image_accepts_label "$effective_label" \
             || die "the relay image does not accept the name '$effective_label' saved in $ENV_FILE: $LABEL_RULES. Relay images from before Chinese names accept only the ASCII ones; use a newer image or edit the name, then re-run"
     fi
