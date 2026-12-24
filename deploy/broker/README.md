@@ -566,7 +566,7 @@ relay itself:
   candidate reservation; any weight above `0` keeps that reservation, since the
   WSS slot is a functional need rather than a share of load.
 
-> **Upgrade to 0.22.0.** The ranking now
+> **Upgrade to 0.24.0.** The ranking now
 > [counts sources, not events](../../docs/api.md#ranking-breakdown), so it needs
 > the clients' real addresses: behind a proxy that is not in
 > `OPENRUNG_TRUSTED_PROXY_CIDRS`, every client counts as the same source. What an
