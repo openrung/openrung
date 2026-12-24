@@ -13,6 +13,8 @@ of its own.
 - **`react-native`** resolves to react-native-web (`src/shims/reactNative.ts`).
 - **Native-only libraries** are replaced by web implementations of the same
   API in `src/shims/`: the MapLibre map (on `maplibre-gl`) and the iOS tab bar.
+- **`Pressable`** is wrapped (`src/shims/pressable.ts`) to pass on
+  `accessibilityState` and accept Space, which react-native-web leaves out.
 - **The native bridge** (`src/native/installNativeModules.ts`) backs the app's
   `OpenRungVpn` / `OpenRungBroker` / `OpenRungDesktop` module contract
   (`docs/CONTRACT.md` in the mobile repository) with the Wails-bound Go
