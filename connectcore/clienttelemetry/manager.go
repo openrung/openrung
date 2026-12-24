@@ -408,7 +408,12 @@ func (m *Manager) Heartbeat(ctx context.Context) error {
 	m.mu.Unlock()
 
 	if err := upload.sendEvents(ctx, append(queued, heartbeat)); err != nil {
-		return err
+		// As in the disk outbox: a refused event must not hold back the
+		// heartbeat. Accepted alone, it leaves the queue to Flush below.
+		if len(queued) == 0 || !refused(err) || upload.sendEvents(ctx, []Event{heartbeat}) != nil {
+			return err
+		}
+		return m.Flush(ctx)
 	}
 	if len(queued) > 0 {
 		m.removeSent(queued)
