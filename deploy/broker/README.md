@@ -486,10 +486,13 @@ the upgrade. It takes two steps, which keep the disk busy, so pick a quiet hour.
 Have about 1.5 times the size of `telemetry_sessions` free on the disk; the
 second step gives the space back.
 
-1. Start the new version, on every broker that uses the database. Its first
-   maintenance pass moves the older sessions to the archive in short steps, while
-   the broker keeps working, and logs `archived telemetry sessions` when it has
-   finished.
+1. Start the new version in place of the earlier one, on every broker that uses
+   the database. Its first maintenance pass moves the older sessions to the
+   archive in short steps, while the broker keeps working, and logs `archived
+   telemetry sessions` when it has finished. An earlier version that runs beside
+   it does not look in the archive, and starts a session again that reports after
+   more than 7 days. The 14- and 31-day windows count that session twice until
+   the next hourly maintenance pass of the new version puts it together.
 2. The moved rows leave empty space in the file of `telemetry_sessions`, and the
    7-day window still reads all of it. Once that line is in the log, rewrite the
    table. This is needed only once, because from then on new sessions take the
@@ -507,34 +510,12 @@ second step gives the space back.
    dashboard query was still reading the table: run it again.
 
 To go back to an earlier version, start that version first. It works without the
-archive, but its 14- and 31-day windows miss the sessions in it until they are
-copied back:
-
-```sql
-BEGIN;
-INSERT INTO telemetry_sessions (
-	session_id, client_id, client_ids, started_at, last_occurred_at, last_seen_at,
-	relay_id, relay_node_class, operating_system, device_manufacturer, device_model, app_version,
-	country, city, organization, asn, isp, failure_stage, failure_reason, failure_detail,
-	observed_client_ip, reported_client_ip, fallback_source_ip,
-	last_heartbeat_at, running_duration_ms, ended_duration_ms, bytes_sent, bytes_received,
-	attempted, succeeded, failed, terminal, first_seen_at, first_occurred_at)
-SELECT session_id, client_id, client_ids, started_at, last_occurred_at, last_seen_at,
-	relay_id, relay_node_class, operating_system, device_manufacturer, device_model, app_version,
-	country, '', '', '', '', failure_stage, failure_reason, failure_detail,
-	'', '', '',
-	last_heartbeat_at, running_duration_ms, ended_duration_ms, bytes_sent, bytes_received,
-	attempted, succeeded, failed, terminal, started_at, started_at
-FROM telemetry_sessions_archive
-ON CONFLICT (session_id) DO NOTHING;
-DROP TABLE telemetry_sessions_archive;
-COMMIT;
-```
-
-Do not run this while 0.23.0 or later is running, which needs the table. Do run
-it before you upgrade again: a session that reported to the earlier version is
-otherwise in both tables, and the 14- and 31-day windows count it twice for up to
-a week. The upgrade creates the archive again and repeats the first step.
+archive, but its 14- and 31-day windows miss the sessions in it. Then run
+[`session-archive-rollback.sql`](session-archive-rollback.sql) in the database,
+which copies them back and drops the archive. A session that has reported to the
+earlier version meanwhile keeps both its old and its new history. Do not run the
+file while 0.23.0 or later is running, which needs the table. You can upgrade
+again with or without having run it.
 
 ## Relay reachability probe
 

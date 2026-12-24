@@ -145,7 +145,7 @@ const telemetrySessionColumns = `session_id, client_id, client_ids, started_at, 
 // satisfying filter supplies expr. The rollup also keeps, per field, the
 // received_at of that supplying event (<column>_at), which is what lets two
 // partial aggregates of one session merge exactly whatever order they arrive
-// in (see telemetryRollupStatement).
+// in (see telemetrySessionMerge).
 type telemetrySessionLatestField struct {
 	column, expr, filter string
 }
@@ -720,10 +720,12 @@ func telemetrySessionOrder(order sessionSort) (clause string, custom bool) {
 // ID and sort columns, and the page's full rows are then read by primary key. A
 // separate count would read the window's sessions a second time, and from disk
 // once the table has outgrown the server's memory. No index follows any sort
-// column, so every order costs the same pass.
+// column, so every order costs the same pass. The join compares last_seen_at
+// too, which tells the two rows of a session apart while it is in both tables
+// (see telemetrySessionReuniteStatementFor).
 func telemetrySessionPageRollupQueryFor(sessions telemetrySessionScope, order string) string {
 	return `WITH page AS (
-	SELECT session_id, COUNT(*) OVER () AS total_count
+	SELECT session_id, last_seen_at, COUNT(*) OVER () AS total_count
 	FROM ` + sessions.from + `
 	` + sessions.where + `
 	ORDER BY ` + order + `
@@ -732,7 +734,7 @@ func telemetrySessionPageRollupQueryFor(sessions telemetrySessionScope, order st
 SELECT ` + telemetrySessionPageColumns + `,
 	total_count
 FROM ` + sessions.from + `
-JOIN page USING (session_id)
+JOIN page USING (session_id, last_seen_at)
 ORDER BY ` + order
 }
 
@@ -846,15 +848,10 @@ WHERE relay_clients.active > 0`
 
 var telemetryRelayStatsEventsQuery = telemetryEventPathCTEs + telemetryRelayStatsBody
 
-// telemetryRollupStatement folds the events CTE built over `eventsFrom` into
-// the two rollup tables in ONE statement: the session rows merge into
-// telemetry_sessions and the hourly counts add into telemetry_event_counts.
-// `prefix` opens the WITH list (a flush passes its batch as the first CTE so
-// the rows it was handed are the source; the backfill passes a bare WITH and a
-// partition range). The data-modifying session CTE runs to completion whether
-// or not the main INSERT reads it.
+// telemetrySessionMerge is the DO UPDATE SET list that merges one partial
+// aggregate of a session (EXCLUDED) into another, its stored row (t).
 //
-// The session merge reproduces the per-field "latest non-empty wins" rule
+// It reproduces the per-field "latest non-empty wins" rule
 // incrementally and exactly, whatever order a session's partial aggregates
 // arrive in: every such field carries the (received_at, occurred_at) of the
 // event that supplied it (telemetrySessionOrderColumns), and the merge keeps
@@ -869,7 +866,7 @@ var telemetryRelayStatsEventsQuery = telemetryEventPathCTEs + telemetryRelayStat
 // is capped so anonymous telemetry naming fresh client IDs under one session
 // cannot grow a row without bound; beyond the cap the headline clients total
 // undercounts that session.
-func telemetryRollupStatement(prefix, eventsFrom string) string {
+var telemetrySessionMerge = func() string {
 	// later reports that the incoming side supplied the field later in event
 	// order than the stored row did (or the stored row never did); the row
 	// comparison is lexicographic, so equal receipt times fall through to
@@ -922,6 +919,17 @@ func telemetryRollupStatement(prefix, eventsFrom string) string {
 		either("failed"),
 		either("terminal"),
 	)
+	return strings.Join(sets, ",\n\t\t")
+}()
+
+// telemetryRollupStatement folds the events CTE built over `eventsFrom` into
+// the two rollup tables in ONE statement: the session rows merge into
+// telemetry_sessions and the hourly counts add into telemetry_event_counts.
+// `prefix` opens the WITH list (a flush passes its batch as the first CTE so
+// the rows it was handed are the source; the backfill passes a bare WITH and a
+// partition range). The data-modifying session CTE runs to completion whether
+// or not the main INSERT reads it.
+func telemetryRollupStatement(prefix, eventsFrom string) string {
 	columns := telemetrySessionColumns + `, last_seen_hour, ` + telemetrySessionOrderColumns
 	laterStamp := `EXCLUDED.v_at IS NOT NULL AND (c.v_at IS NULL OR (EXCLUDED.v_at, EXCLUDED.v_occurred_at) >= (c.v_at, c.v_occurred_at))`
 	return prefix + telemetryEventsCTEFrom(eventsFrom) + `, ` + telemetrySessionRollupRowsCTE + `, ` + telemetryEventCountsCTE + `,
@@ -929,7 +937,7 @@ rolled_sessions AS (
 	INSERT INTO telemetry_sessions AS t (` + columns + `)
 	SELECT ` + columns + ` FROM session_rows
 	ON CONFLICT (session_id) DO UPDATE SET
-		` + strings.Join(sets, ",\n\t\t") + `
+		` + telemetrySessionMerge + `
 	RETURNING 1
 )
 INSERT INTO telemetry_event_counts AS c (hour, kind, k1, k2, n, s1, s2, last_at, v, v_at, v_occurred_at)

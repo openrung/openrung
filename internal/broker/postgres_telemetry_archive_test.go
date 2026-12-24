@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -31,6 +32,45 @@ func parityRecordsAt(at time.Time, suffix string) []TelemetryRecord {
 		records = append(records, record)
 	}
 	return records
+}
+
+// comingBack gives the history that four sessions report at `first`, and what
+// they add when they come back at `back`: session-changed reports everything
+// again with other values, session-handover a bare heartbeat under another client
+// ID, session-grown everything after nothing but a bare heartbeat, and
+// session-late an event that the app had held since before the others, which has
+// neither a heartbeat nor a duration.
+func comingBack(first, back time.Time, suffix string) (history, later []TelemetryRecord) {
+	changed, handover, grown, late := "session-changed"+suffix, "session-handover"+suffix, "session-grown"+suffix, "session-late"+suffix
+	everything := func(at time.Time, session, client, relayID, value, country string, amount int64) (records []TelemetryRecord) {
+		attributes := map[string]string{"country": country}
+		for _, name := range []string{"operating_system", "device_manufacturer", "device_model", "app_version", "city", "failure_stage", "failure_reason", "failure_detail"} {
+			attributes[name] = name + " " + value
+		}
+		for i, event := range []string{"connection_attempted", "connection_succeeded", telemetryHeartbeatEvent, "connection_ended", "connection_failed"} {
+			record := dashboardRecord(at, session+event+value, event, client, session, relayID, attributes,
+				map[string]int64{"session_duration_ms": amount + int64(i), "bytes_sent": 2 * amount, "bytes_received": 3 * amount})
+			record.RelayNodeClass = "class of " + relayID
+			records = append(records, record)
+		}
+		return records
+	}
+	bare := func(at time.Time, session, client, event string) []TelemetryRecord {
+		return []TelemetryRecord{dashboardRecord(at, session+event, event, client, session, "", nil, nil)}
+	}
+	history = slices.Concat(
+		everything(first, changed, "client-changed", "relay-1", "one", "DE", 5000),
+		everything(first, handover, "client-first", "relay-1", "one", "DE", 5000),
+		bare(first, grown, "client-grown", telemetryHeartbeatEvent),
+		everything(first, late, "client-late", "relay-1", "one", "DE", 5000))
+	held := bare(back, late, "client-late", "client_seen")
+	held[0].Event.OccurredAt = first.Add(-24 * time.Hour)
+	later = slices.Concat(
+		everything(back, changed, "client-changed", "relay-2", "two", "FR", 3000),
+		bare(back, handover, "client-second", telemetryHeartbeatEvent),
+		everything(back, grown, "client-grown", "relay-2", "two", "FR", 3000),
+		held)
+	return history, later
 }
 
 // withoutIPFields is what is left of records once their sessions are too old
@@ -61,6 +101,31 @@ func writeAndFlushTelemetry(t *testing.T, sink *PostgresTelemetrySink, records [
 	}
 }
 
+// flushAsEarlierVersion stores records the way a broker from before the archive
+// does, which does not look for their sessions there.
+func flushAsEarlierVersion(t *testing.T, sink *PostgresTelemetrySink, records []TelemetryRecord, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	var counted []TelemetryRecord
+	var args []any
+	stored := 0
+	for _, record := range records {
+		if record.Event.Event == telemetryAppConnectionEvent {
+			counted = append(counted, record) // never part of a session
+			continue
+		}
+		if err := sink.ensurePartition(ctx, record.ReceivedAt); err != nil {
+			t.Fatalf("ensure partition: %v", err)
+		}
+		args = append(args, telemetryInsertArgs(record, now)...)
+		stored++
+	}
+	if _, err := sink.pool.Exec(ctx, telemetryRollupInsertStatement(stored), args...); err != nil {
+		t.Fatalf("store telemetry as an earlier version: %v", err)
+	}
+	writeAndFlushTelemetry(t, sink, counted)
+}
+
 func pruneTelemetry(t *testing.T, sink *PostgresTelemetrySink, now time.Time) {
 	t.Helper()
 	if _, err := sink.PruneTelemetry(now); err != nil {
@@ -83,13 +148,65 @@ func archivedSessionIDs(t *testing.T, sink *PostgresTelemetrySink) []string {
 	return telemetrySessionIDs(t, sink, "telemetry_sessions_archive")
 }
 
+// sessionsInBothTables counts the sessions that an earlier version has started
+// again.
+func sessionsInBothTables(t *testing.T, sink *PostgresTelemetrySink) int {
+	t.Helper()
+	var count int
+	if err := sink.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM telemetry_sessions JOIN telemetry_sessions_archive USING (session_id)`).Scan(&count); err != nil {
+		t.Fatalf("count the sessions in both tables: %v", err)
+	}
+	return count
+}
+
 // TestPostgresTelemetryArchiveMatchesReference holds the 14d and 31d windows to
 // the in-memory reading of the same events while sessions move between the two
 // tables: with every session in the archive, after some of them have come back
 // with new events, and after those have aged once more. A session that comes
-// back must go on from what it had reported before.
+// back must go on from what it had reported before, also when its events reach
+// an earlier version first, which starts it again: the next prune here puts the
+// two rows together.
 func TestPostgresTelemetryArchiveMatchesReference(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	comeBackElsewhere := func(t *testing.T, sink *PostgresTelemetrySink, records []TelemetryRecord) {
+		t.Helper()
+		flushAsEarlierVersion(t, sink, records, now)
+		if sessionsInBothTables(t, sink) == 0 {
+			t.Fatal("no session is in both tables")
+		}
+		// The long windows count such a session twice until the prune, but a
+		// page must not list more rows than it was asked for.
+		for _, limit := range []int{1, 5, 100} {
+			page, total, err := sink.TelemetrySessions(now, 14*24*time.Hour, 0, limit, sessionSort{})
+			if err != nil || len(page) != min(limit, total) {
+				t.Fatalf("a page of up to %d sessions lists %d out of %d, %v", limit, len(page), total, err)
+			}
+		}
+	}
+	for name, comeBack := range map[string]func(*testing.T, *PostgresTelemetrySink, []TelemetryRecord){
+		"sessions come back to this version": writeAndFlushTelemetry,
+		"sessions come back to an earlier version": func(t *testing.T, sink *PostgresTelemetrySink, records []TelemetryRecord) {
+			t.Helper()
+			comeBackElsewhere(t, sink, records)
+			// Versions before last_seen_hour do not fill it.
+			if _, err := sink.pool.Exec(context.Background(), `UPDATE telemetry_sessions SET last_seen_hour = NULL WHERE session_id LIKE '%a%'`); err != nil {
+				t.Fatalf("clear the hour column: %v", err)
+			}
+			pruneTelemetry(t, sink, now)
+		},
+		"sessions came back to an earlier version during a rollback": func(t *testing.T, sink *PostgresTelemetrySink, records []TelemetryRecord) {
+			t.Helper()
+			comeBackElsewhere(t, sink, records)
+			sink.sessionsArchivedAt = time.Time{} // the next pass is the first of a process
+			pruneTelemetry(t, sink, now)
+		},
+	} {
+		t.Run(name, func(t *testing.T) { testTelemetryArchiveMatchesReference(t, now, comeBack) })
+	}
+}
+
+func testTelemetryArchiveMatchesReference(t *testing.T, now time.Time, comeBack func(*testing.T, *PostgresTelemetrySink, []TelemetryRecord)) {
 	const day = 24 * time.Hour
 	sink := newTestPostgresTelemetrySink(t, now)
 	// assertWindow compares everything the dashboard shows for a window that
@@ -133,35 +250,16 @@ func TestPostgresTelemetryArchiveMatchesReference(t *testing.T) {
 		assertSameJSON(t, fmt.Sprintf("%s sessions", window), want, got)
 	}
 
-	// Two sessions will come back with next to nothing, and must keep all they
-	// had reported: session-handover with a heartbeat under another client ID,
-	// staying its first client's, and session-finished with an event that has
-	// neither a heartbeat nor a duration.
-	earlier := []TelemetryRecord{
-		dashboardRecord(now.Add(-10*day), "finished-heartbeat", telemetryHeartbeatEvent, "client-finished", "session-finished", "", nil,
-			map[string]int64{"session_duration_ms": 1000}),
-		dashboardRecord(now.Add(-10*day), "finished-ended", "connection_ended", "client-finished", "session-finished", "", nil,
-			map[string]int64{"session_duration_ms": 2000}),
-	}
-	for _, event := range []string{"connection_attempted", "connection_succeeded", telemetryHeartbeatEvent, "connection_failed"} {
-		record := dashboardRecord(now.Add(-10*day), "handover-"+event, event, "client-first", "session-handover", "relay-1",
-			map[string]string{"operating_system": "Windows 11", "device_manufacturer": "Example", "device_model": "One", "app_version": "1.0.0",
-				"country": "DE", "city": "Berlin", "failure_stage": "tcp_connect", "failure_reason": "refused", "failure_detail": "ECONNREFUSED"},
-			map[string]int64{"session_duration_ms": 1000, "bytes_sent": 100, "bytes_received": 200})
-		record.RelayNodeClass = "foundation"
-		earlier = append(earlier, record)
-	}
-	back := []TelemetryRecord{
-		dashboardRecord(now.Add(-time.Minute), "handover-back", telemetryHeartbeatEvent, "client-second", "session-handover", "", nil, nil),
-		dashboardRecord(now.Add(-time.Minute), "finished-back", "client_seen", "client-finished", "session-finished", "", nil, nil),
-	}
 	// The same fixture twice, 20 and 10 days ago, as different sessions.
 	silent := parityRecordsAt(now.Add(-20*day), "-silent")
-	returning := append(parityRecordsAt(now.Add(-10*day), ""), earlier...)
+	history, back := comingBack(now.Add(-10*day), now.Add(-time.Minute), "")
+	returning := append(parityRecordsAt(now.Add(-10*day), ""), history...)
 	aged := slices.Concat(silent, returning)
 	writeAndFlushTelemetry(t, sink, aged)
 	stored := telemetrySessionIDs(t, sink, "telemetry_sessions")
-	pruneTelemetry(t, sink, now)
+	// Not long before the prune, some broker received the first of the events
+	// below (200 minutes ago), and is yet to store it.
+	pruneTelemetry(t, sink, now.Add(-150*time.Minute))
 	if archived, left := archivedSessionIDs(t, sink), countRollupSessions(t, sink); !slices.Equal(archived, stored) || left != 0 {
 		t.Fatalf("after the prune the archive holds %v and telemetry_sessions %d rows, want all of %v moved", archived, left, stored)
 	}
@@ -171,7 +269,7 @@ func TestPostgresTelemetryArchiveMatchesReference(t *testing.T) {
 
 	// The fixture again, now, for the sessions of 10 days ago.
 	recent := append(parityTelemetryRecords(now), back...)
-	writeAndFlushTelemetry(t, sink, recent)
+	comeBack(t, sink, recent)
 	for _, id := range archivedSessionIDs(t, sink) {
 		if !strings.HasSuffix(id, "-silent") {
 			t.Fatalf("%s has a new event but is still in the archive", id)
@@ -200,10 +298,10 @@ func TestPostgresTelemetryArchiveMatchesReference(t *testing.T) {
 }
 
 // TestPostgresTelemetryArchiveFindsAgedSessions pins which sessions a prune
-// moves, however it looks for them. The first pass of a process walks the table
-// block by block; the ones after it go through last_seen_hour. Neither may rely
-// on that column: earlier versions left it empty, or behind on a session they
-// updated.
+// moves, however it looks for them, and which it deletes whether it can move any
+// or not. The first pass of a process walks the table block by block; the ones
+// after it go through last_seen_hour. Neither may rely on that column: earlier
+// versions left it empty, or behind on a session they updated.
 func TestPostgresTelemetryArchiveFindsAgedSessions(t *testing.T) {
 	blocks := telemetrySessionWalkBlocks
 	telemetrySessionWalkBlocks = 1
@@ -214,15 +312,16 @@ func TestPostgresTelemetryArchiveFindsAgedSessions(t *testing.T) {
 
 	// Interleaved, so that aged and recent sessions share blocks.
 	ages := map[string]time.Duration{
-		"aged":   telemetryRetention + time.Minute,
-		"ageing": telemetryRetention - time.Hour, // aged two hours from now
-		"recent": time.Hour,
+		"expired": telemetryRollupRetention + time.Minute,
+		"aged":    telemetryRetention + time.Minute,
+		"ageing":  telemetryRetention - time.Hour, // aged two hours from now
+		"recent":  time.Hour,
 	}
 	const each = 60
 	var records []TelemetryRecord
 	want := make(map[string][]string)
 	for i := range each {
-		for _, kind := range []string{"aged", "ageing", "recent"} {
+		for _, kind := range []string{"expired", "aged", "ageing", "recent"} {
 			id := fmt.Sprintf("%s-%02d", kind, i)
 			want[kind] = append(want[kind], id)
 			records = append(records, dashboardRecord(now.Add(-ages[kind]), id, "connection_succeeded", "client-"+id, id, "relay-1", nil, nil))
@@ -234,7 +333,7 @@ func TestPostgresTelemetryArchiveFindsAgedSessions(t *testing.T) {
 	late.Event.OccurredAt = now.Add(-8 * 24 * time.Hour)
 	want["recent"] = append(want["recent"], "recent-late")
 	writeAndFlushTelemetry(t, sink, append(records, late))
-	if _, err := sink.pool.Exec(ctx, `UPDATE telemetry_sessions SET last_seen_hour = CASE WHEN session_id LIKE '%1' THEN '2026-06-01T00:00:00Z'::timestamptz END
+	if _, err := sink.pool.Exec(ctx, `UPDATE telemetry_sessions SET last_seen_hour = CASE WHEN session_id LIKE '%1' THEN last_seen_hour - interval '7 days' END
 		WHERE session_id LIKE '%1' OR session_id LIKE '%2'`); err != nil {
 		t.Fatalf("age the hour column: %v", err)
 	}
@@ -255,7 +354,7 @@ func TestPostgresTelemetryArchiveFindsAgedSessions(t *testing.T) {
 		}
 	}
 
-	// While the rollup backfill may still add events to any session, all stay.
+	// While the rollup backfill may still add events to any session, none moves.
 	sink.rollupReady.Store(false)
 	pruneTelemetry(t, sink, now)
 	check("during the backfill", []string{}, slices.Concat(want["aged"], want["ageing"], want["recent"]))
@@ -263,41 +362,42 @@ func TestPostgresTelemetryArchiveFindsAgedSessions(t *testing.T) {
 
 	pruneTelemetry(t, sink, now)
 	check("after the walk", want["aged"], slices.Concat(want["ageing"], want["recent"]))
-	if !sink.sessionsWalked {
+	if !sink.sessionsArchivedAt.Equal(now) {
 		t.Fatal("the first pass did not finish its walk")
 	}
 	pruneTelemetry(t, sink, now.Add(2*time.Hour))
 	check("after a later pass", slices.Concat(want["aged"], want["ageing"]), want["recent"])
 }
 
-// TestPostgresTelemetryArchiveKeepsTheLaterRow covers a session that a broker
-// from before the archive started afresh while it was archived, during a
-// rollback: once the new row ages too, it replaces the old one.
-func TestPostgresTelemetryArchiveKeepsTheLaterRow(t *testing.T) {
+// TestPostgresTelemetryArchiveMendsAMissedSession covers a session in both tables
+// that a later pass had no reason to look for, because the row in
+// telemetry_sessions is older than the pass before: it cannot be archived twice,
+// so the pass fails, and the next one walks the table and finds it.
+func TestPostgresTelemetryArchiveMendsAMissedSession(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
 	event := func(daysAgo int, relayID string) TelemetryRecord {
 		return dashboardRecord(now.Add(-time.Duration(daysAgo)*24*time.Hour), fmt.Sprintf("d%d", daysAgo), "connection_succeeded", "client-a", "session-a", relayID, nil, nil)
 	}
-	writeAndFlushTelemetry(t, sink, []TelemetryRecord{event(20, "relay-old")})
+	first, last := event(20, "relay-old"), event(9, "relay-new")
+	writeAndFlushTelemetry(t, sink, []TelemetryRecord{first})
 	pruneTelemetry(t, sink, now)
-	fresh := event(9, "relay-new")
-	if err := sink.ensurePartition(context.Background(), fresh.ReceivedAt); err != nil {
-		t.Fatalf("ensure partition: %v", err)
-	}
-	if _, err := sink.pool.Exec(context.Background(), telemetryRollupInsertStatement(1), telemetryInsertArgs(fresh, now)...); err != nil {
-		t.Fatalf("start the session afresh: %v", err)
+	flushAsEarlierVersion(t, sink, []TelemetryRecord{last}, now)
+	if _, err := sink.PruneTelemetry(now); err == nil {
+		t.Fatal("the prune archived a session that is in the archive")
 	}
 	pruneTelemetry(t, sink, now)
 	sessions, total, err := sink.TelemetrySessions(now, telemetryRollupRetention, 0, 10, sessionSort{})
-	if err != nil || total != 1 || len(sessions) != 1 || sessions[0].RelayID != "relay-new" || !sessions[0].LastSeenAt.Equal(fresh.ReceivedAt) {
-		t.Fatalf("31d sessions = %+v (total %d), %v, want session-a once, as last reported", sessions, total, err)
+	if err != nil || total != 1 || len(sessions) != 1 || sessions[0].RelayID != "relay-new" ||
+		!sessions[0].StartedAt.Equal(first.Event.OccurredAt) || !sessions[0].LastSeenAt.Equal(last.ReceivedAt) {
+		t.Fatalf("31d sessions = %+v (total %d), %v, want session-a once, from its first event to its last", sessions, total, err)
 	}
 }
 
 // TestPostgresTelemetryArchiveWalksAgainAfterAFailure covers a later pass that
 // fails: what it left may be too much for one statement by the next one, which
-// therefore walks the table in steps.
+// therefore walks the table in steps. Sessions past the rollup's retention do not
+// wait for that.
 func TestPostgresTelemetryArchiveWalksAgainAfterAFailure(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
@@ -310,19 +410,23 @@ func TestPostgresTelemetryArchiveWalksAgainAfterAFailure(t *testing.T) {
 	pruneTelemetry(t, sink, now)
 	writeAndFlushTelemetry(t, sink, []TelemetryRecord{
 		dashboardRecord(now.Add(-10*24*time.Hour), "aged", "connection_succeeded", "client-a", "session-a", "relay-1", nil, nil),
+		dashboardRecord(now.Add(-40*24*time.Hour), "expired", "connection_succeeded", "client-b", "session-b", "relay-1", nil, nil),
 	})
 	defer rename("archive_away", "telemetry_sessions_archive")
 	rename("telemetry_sessions_archive", "archive_away")
 	if _, err := sink.PruneTelemetry(now); err == nil {
 		t.Fatal("the prune succeeded without an archive")
 	}
-	if sink.sessionsWalked {
+	if kept := telemetrySessionIDs(t, sink, "telemetry_sessions"); !slices.Equal(kept, []string{"session-a"}) {
+		t.Fatalf("telemetry_sessions holds %v after the failure, want session-a", kept)
+	}
+	if !sink.sessionsArchivedAt.IsZero() {
 		t.Fatal("the pass after a failed one will not walk the table")
 	}
 	rename("archive_away", "telemetry_sessions_archive")
 	pruneTelemetry(t, sink, now)
-	if archived := archivedSessionIDs(t, sink); !slices.Equal(archived, []string{"session-a"}) || !sink.sessionsWalked {
-		t.Fatalf("after the walk the archive holds %v (walked=%t), want session-a", archived, sink.sessionsWalked)
+	if archived := archivedSessionIDs(t, sink); !slices.Equal(archived, []string{"session-a"}) || !sink.sessionsArchivedAt.Equal(now) {
+		t.Fatalf("after the walk the archive holds %v (pass finished=%t), want session-a", archived, sink.sessionsArchivedAt.Equal(now))
 	}
 }
 
@@ -388,28 +492,81 @@ func TestPostgresTelemetryArchiveKeepsOtherBrokersOut(t *testing.T) {
 }
 
 // TestPostgresTelemetryArchiveLookupsUseKeys pins the plans that must not read
-// a table from end to end: a step of the walk reads its own blocks, and the
-// return of a session and a page of the long windows look sessions up by ID.
+// a table from end to end: a step of the walk reads its own blocks, and sessions
+// are looked up by ID to return or to reunite them, and for a page of the long
+// windows.
 func TestPostgresTelemetryArchiveLookupsUseKeys(t *testing.T) {
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
 	cutoff := now.Add(-telemetryRetention)
-	step := explainWithoutSeqScans(t, sink, telemetrySessionArchiveStatementFor(telemetrySessionsByBlock),
-		cutoff, cutoff.Add(-maxTelemetryFutureSkew), pgtype.TID{Valid: true}, pgtype.TID{BlockNumber: 1, Valid: true})
-	if !strings.Contains(step, "Tid Range Scan on telemetry_sessions") {
-		t.Fatalf("a step of the walk reads more than its blocks:\n%s", step)
-	}
+	from, to := pgtype.TID{Valid: true}, pgtype.TID{BlockNumber: 1, Valid: true}
 	eventArgs, _ := telemetryWindowArgs(now, telemetryRollupRetention)
-	for name, plan := range map[string]string{
-		"the return of a session": explainWithoutSeqScans(t, sink, telemetrySessionReturnStatement, []string{"session-a"}),
-		"a 31d session page": explainWithoutSeqScans(t, sink, telemetrySessionPageRollupQueryFor(telemetryLongSessions, telemetrySessionDefaultOrder),
-			append(append([]any{}, eventArgs...), 25, 0)...),
+	const (
+		blocks     = "Tid Range Scan on telemetry_sessions"
+		key        = "telemetry_sessions_pkey"
+		archiveKey = "telemetry_sessions_archive_pkey"
+	)
+	for name, query := range map[string]struct {
+		sql  string
+		args []any
+		want []string
+	}{
+		"archiving in a step of the walk": {telemetrySessionArchiveStatementFor(telemetrySessionsByBlock(3)),
+			[]any{cutoff, cutoff.Add(-maxTelemetryFutureSkew), from, to}, []string{blocks}},
+		"reuniting in a step of the walk": {telemetrySessionReuniteStatementFor(telemetrySessionsByBlock(1)),
+			[]any{from, to}, []string{blocks, archiveKey}},
+		"reuniting in a later pass": {telemetrySessionReuniteStatementFor(telemetrySessionsStartedSince),
+			[]any{now.Add(-time.Hour)}, []string{telemetrySessionHourIndex, archiveKey}},
+		"the return of a session": {telemetrySessionReturnStatement,
+			[]any{[]string{"session-a"}}, []string{key, archiveKey}},
+		"a 31d session page": {telemetrySessionPageRollupQueryFor(telemetryLongSessions, telemetrySessionDefaultOrder),
+			append(append([]any{}, eventArgs...), 25, 0), []string{key, archiveKey}},
 	} {
-		for _, key := range []string{"telemetry_sessions_pkey", "telemetry_sessions_archive_pkey"} {
-			if !strings.Contains(plan, key) {
-				t.Fatalf("%s does not go through %s:\n%s", name, key, plan)
+		plan := explainWithoutSeqScans(t, sink, query.sql, query.args...)
+		for _, want := range query.want {
+			if !strings.Contains(plan, want) {
+				t.Fatalf("%s does not go through %s:\n%s", name, want, plan)
 			}
 		}
+	}
+}
+
+// TestPostgresTelemetryArchiveLookupsFollowItsGrowth pins that a lookup repeated
+// on one connection while the archive was empty goes through the archive's key
+// once it has filled, as it does during the first pass after an upgrade.
+func TestPostgresTelemetryArchiveLookupsFollowItsGrowth(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
+	sink := newTestPostgresTelemetrySink(t, now)
+	ctx := context.Background()
+	conn, err := sink.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire a connection: %v", err)
+	}
+	defer conn.Release()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%s: %v", strings.SplitN(sql, "\n", 2)[0], err)
+		}
+	}
+	exec(`PREPARE lookup (text[]) AS ` + telemetrySessionReturnStatement)
+	for range 10 { // Postgres considers a plan to keep from the sixth on
+		exec(`EXECUTE lookup ('{session-a}')`)
+	}
+	exec(`INSERT INTO telemetry_sessions_archive
+		SELECT 'archived-' || i, 'client', '{client}', at, at, at, 'relay-1', 'foundation', '', '', '', '', '', '', '', '',
+			at, 1, 1, 1, 1, true, true, false, false
+		FROM generate_series(1, 10000) AS i, (SELECT $1::timestamptz AS at) AS silent`, now.Add(-8*24*time.Hour))
+	rows, err := conn.Query(ctx, `EXPLAIN EXECUTE lookup ('{session-a}')`)
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	if !strings.Contains(strings.Join(plan, "\n"), "telemetry_sessions_archive_pkey") {
+		t.Fatalf("the lookup reads the whole archive:\n%s", strings.Join(plan, "\n"))
 	}
 }
 
@@ -470,21 +627,15 @@ func TestPostgresTelemetryUploadsDoNotWaitForALockedTable(t *testing.T) {
 	}
 }
 
-// TestPostgresTelemetryArchiveRollback runs the statements that the broker's
-// deployment README gives for going back to a version without the archive. That
-// version reads telemetry_sessions alone, and must show what this one did.
+// TestPostgresTelemetryArchiveRollback runs the documented way back to a version
+// without the archive: it must leave telemetry_sessions as that version would
+// have it by now, had it never been away. Some sessions come back before the
+// archive is copied, while they are still in it, and others after.
 func TestPostgresTelemetryArchiveRollback(t *testing.T) {
-	readme, err := os.ReadFile("../../deploy/broker/README.md")
+	rollback, err := os.ReadFile("../../deploy/broker/session-archive-rollback.sql")
 	if err != nil {
-		t.Fatalf("read the deployment README: %v", err)
+		t.Fatalf("read the rollback: %v", err)
 	}
-	const marker = "```sql\nBEGIN;\nINSERT INTO telemetry_sessions ("
-	if strings.Count(string(readme), marker) != 1 {
-		t.Fatalf("the deployment README must give the rollback once, starting with %q", marker)
-	}
-	_, statements, _ := strings.Cut(string(readme), "```sql\nBEGIN;\nINSERT INTO telemetry_sessions (")
-	statements, _, _ = strings.Cut("BEGIN;\nINSERT INTO telemetry_sessions ("+statements, "```")
-
 	now := time.Date(2026, 6, 24, 12, 30, 0, 0, time.UTC)
 	sink := newTestPostgresTelemetrySink(t, now)
 	ctx := context.Background()
@@ -494,27 +645,45 @@ func TestPostgresTelemetryArchiveRollback(t *testing.T) {
 			t.Fatalf("apply telemetry schema: %v", err)
 		}
 	}()
-	writeAndFlushTelemetry(t, sink, slices.Concat(parityRecordsAt(now.Add(-10*24*time.Hour), "-aged"), parityTelemetryRecords(now)))
-	stored := telemetrySessionIDs(t, sink, "telemetry_sessions")
-	pruneTelemetry(t, sink, now)
-	eventArgs, _ := telemetryWindowArgs(now, telemetryRollupRetention)
-	page := func(sessions telemetrySessionScope) []sessionSummary {
+	exec := func(statements string, args ...any) {
 		t.Helper()
-		page, _, err := sink.queryTelemetrySessionPage(ctx, telemetrySessionPageRollupQueryFor(sessions, telemetrySessionDefaultOrder), eventArgs, now, 100, 0)
-		if err != nil {
-			t.Fatalf("31d sessions: %v", err)
+		if _, err := sink.pool.Exec(ctx, statements, args...); err != nil {
+			t.Fatalf("%v:\n%s", err, statements)
 		}
-		return page
 	}
-	want := page(telemetryLongSessions)
+	stored := func() (sessions []map[string]any) {
+		t.Helper()
+		columns := strings.Replace(telemetrySessionColumns, "client_ids", "ARRAY(SELECT unnest(client_ids) ORDER BY 1) AS client_ids", 1)
+		if err := sink.pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(s) ORDER BY session_id)
+			FROM (SELECT `+columns+`, last_seen_hour FROM telemetry_sessions) AS s`).Scan(&sessions); err != nil {
+			t.Fatalf("read telemetry_sessions: %v", err)
+		}
+		return sessions
+	}
 
-	if _, err := sink.pool.Exec(ctx, statements); err != nil {
-		t.Fatalf("run the documented rollback: %v", err)
+	then, later := now.Add(-10*24*time.Hour), now.Add(4*time.Hour)
+	historyBefore, before := comingBack(then, now, "-before")
+	historyAfter, after := comingBack(then, later, "-after")
+	aged := slices.Concat(parityRecordsAt(then, "-silent"), historyBefore, historyAfter)
+	// Received before session-handover-before came back, and stored after it.
+	after = append(after, dashboardRecord(now.Add(-time.Hour), "held", telemetryHeartbeatEvent, "client-third", "session-handover-before", "", nil, nil))
+
+	writeAndFlushTelemetry(t, sink, aged)
+	exec(telemetrySessionBlankIPStatement, now.Add(-telemetryRetention))
+	flushAsEarlierVersion(t, sink, before, now)
+	flushAsEarlierVersion(t, sink, after, later)
+	want := stored()
+	cleanupPostgresTelemetry(t, sink)
+
+	writeAndFlushTelemetry(t, sink, aged)
+	pruneTelemetry(t, sink, now)
+	flushAsEarlierVersion(t, sink, before, now)
+	if sessionsInBothTables(t, sink) == 0 {
+		t.Fatal("no session is in both tables")
 	}
-	if got := telemetrySessionIDs(t, sink, "telemetry_sessions"); !slices.Equal(got, stored) {
-		t.Fatalf("telemetry_sessions holds %v after the rollback, want %v", got, stored)
-	}
-	assertSameJSON(t, "31d sessions of a broker without the archive", want, page(telemetryRollupSessions))
+	exec(string(rollback))
+	flushAsEarlierVersion(t, sink, after, later)
+	assertSameJSON(t, "telemetry_sessions after a rollback", want, stored())
 	var archive *string
 	if err := sink.pool.QueryRow(ctx, `SELECT to_regclass('telemetry_sessions_archive')::text`).Scan(&archive); err != nil || archive != nil {
 		t.Fatalf("the rollback left the archive behind (%v)", err)

@@ -363,10 +363,10 @@ type PostgresTelemetrySink struct {
 	sessionHourFrom   atomic.Int64
 	sessionHourExited chan struct{}
 
-	// sessionsWalked reports that archiveSessions has gone through all of
-	// telemetry_sessions, and that no pass has failed since. Only
+	// sessionsArchivedAt is when the last pass of archiveSessions began, or
+	// zero if this process has not finished one or the last one failed. Only
 	// PruneTelemetry, which runs one pass at a time, touches it.
-	sessionsWalked bool
+	sessionsArchivedAt time.Time
 
 	// flushMu serialises flushes so a background flush and one ahead of a read
 	// cannot reorder or interleave batches.
@@ -401,6 +401,11 @@ func newPostgresTelemetrySink(ctx context.Context, databaseURL string, now func(
 	// is tiny (one admin, a 30s refresh), so the extra memory ceiling is safe
 	// on the small production box.
 	config.ConnConfig.RuntimeParams["work_mem"] = telemetryDashboardWorkMem
+	// Plan each statement for the tables as they are now. The plan that Postgres
+	// may cache for a repeated one stays while its tables grow: made for an empty
+	// telemetry_sessions_archive, it reads the whole table, which the first pass
+	// after an upgrade fills with up to a month of sessions.
+	config.ConnConfig.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("open telemetry database: %w", err)
@@ -1010,11 +1015,15 @@ func (s *PostgresTelemetrySink) PruneTelemetry(now time.Time) ([]string, error) 
 	rollupCutoff := now.UTC().Add(-telemetryRollupRetention)
 	step("prune telemetry event counts", postgresTelemetryQueryTimeout,
 		`DELETE FROM telemetry_event_counts WHERE hour < $1`, rollupCutoff.Truncate(time.Hour))
+	// Sessions reach that age in the archive, except those that have not been
+	// able to move there: none outlives the cutoff in either table.
+	step("prune telemetry sessions", postgresTelemetrySessionPruneTimeout,
+		`DELETE FROM telemetry_sessions WHERE `+telemetrySessionsByHour+` AND last_seen_at < $1`, rollupCutoff)
 	// Sessions past the raw-event retention keep their counts but not their
 	// IP-level fields, so per-client network detail is held no longer than the
 	// events it came from. Moving to the archive leaves those fields behind;
 	// the ones that cannot move yet are blanked where they are.
-	errs = append(errs, s.archiveSessions(cutoff))
+	errs = append(errs, s.archiveSessions(now.UTC()))
 	step("blank aged telemetry session IPs", postgresTelemetrySessionPruneTimeout,
 		telemetrySessionBlankIPStatement, cutoff)
 	step("prune archived telemetry sessions", postgresTelemetrySessionPruneTimeout,
