@@ -342,13 +342,45 @@ func TestRefusedHeartbeatKeepsQueuedEvents(t *testing.T) {
 		if err := r.Heartbeat(t.Context()); httpStatus(err) != 400 {
 			t.Fatalf("heartbeat = %v, want the refusal", err)
 		}
-		r.expectTried(t, "refused heartbeat", dedicatedHost, winnerHost)
+		// Together, then the heartbeat alone.
+		r.expectTried(t, "refused heartbeat", dedicatedHost, winnerHost, dedicatedHost, winnerHost)
 		r.set(dedicatedHost, nil)
 		if err := r.Flush(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if got := r.delivered[dedicatedHost]; !slices.Equal(got, []string{"queued"}) {
 			t.Fatalf("delivered = %v, want only the queued event", got)
+		}
+	})
+}
+
+// A queued event the broker refuses does not hold back the heartbeat, and is
+// dropped at once, so the next heartbeat is an ordinary one.
+func TestHeartbeatPassesARefusedQueuedEvent(t *testing.T) {
+	onBothQueues(t, func(t *testing.T, r *frontRig) {
+		refuseBad := func(_ context.Context, events []Event) (int, error) {
+			if slices.ContainsFunc(events, func(e Event) bool { return e.Event == "bad" }) {
+				return 400, nil
+			}
+			return 202, nil
+		}
+		r.set(dedicatedHost, refuseBad)
+		r.set(winnerHost, refuseBad)
+		r.Record("bad", "", nil, nil)
+		if err := r.Heartbeat(t.Context()); httpStatus(err) != 400 {
+			t.Fatalf("heartbeat = %v, want the queue's refusal", err)
+		}
+		r.expectTried(t, "together, the heartbeat alone, the queue alone",
+			dedicatedHost, winnerHost, dedicatedHost, dedicatedHost, winnerHost)
+		if r.pending() != 0 {
+			t.Fatalf("%d events queued, want the refused one dropped", r.pending())
+		}
+		if err := r.Heartbeat(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r.expectTried(t, "next heartbeat", dedicatedHost)
+		if got := r.delivered[dedicatedHost]; !slices.Equal(got, []string{"session_heartbeat", "session_heartbeat"}) {
+			t.Fatalf("delivered = %v, want two heartbeats", got)
 		}
 	})
 }

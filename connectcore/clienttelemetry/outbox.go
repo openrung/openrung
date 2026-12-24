@@ -294,9 +294,10 @@ func (o *Outbox) flushNextBatch(ctx context.Context, upload uploadFunc) (sent, p
 // homogeneous prefix piggyback only when it matches the heartbeat's own
 // client/session pair — a historical backlog (or a failure uploading it) must
 // never suppress heartbeat cadence, so any other head sends the heartbeat
-// alone. Piggybacked events are removed on success; the heartbeat itself is
-// never persisted (callers rebuild it each cadence). Callers drain what
-// remains with FlushNextBatch uploads afterwards.
+// alone, and so does a refusal of the two together. Piggybacked events are
+// removed once accepted; the heartbeat itself is never persisted (callers
+// rebuild it each cadence). Callers drain what remains with FlushNextBatch
+// uploads afterwards.
 func (o *Outbox) SendHeartbeat(ctx context.Context, brokerURL string, heartbeat Event) (sent, pending int, err error) {
 	return o.sendHeartbeat(ctx, sendTo(brokerURL), heartbeat)
 }
@@ -331,6 +332,13 @@ func (o *Outbox) sendHeartbeat(ctx context.Context, upload uploadFunc, heartbeat
 		pending = o.removeSent(oversized)
 	}
 	if err := o.post(ctx, upload, append(piggybacked[:len(piggybacked):len(piggybacked)], heartbeat)); err != nil {
+		// A refused event must not hold back the heartbeat it rides with. If
+		// the heartbeat is accepted alone, the queue is at fault and the
+		// caller's next flush sorts it out; if not, nothing says it is.
+		if len(piggybacked) > 0 && errors.Is(err, ErrBatchRejected) &&
+			o.post(ctx, upload, []Event{heartbeat}) == nil {
+			return 1, pending, nil
+		}
 		return 0, pending, err
 	}
 	if len(piggybacked) > 0 {
