@@ -104,7 +104,7 @@ function MapView({ style, mapStyle, accessibilityLabel, children }: MapProps) {
       });
     } catch (error) {
       // No WebGL in this webview (some Linux GPU/driver combinations). The
-      // map stays empty; the relay list view does not depend on it.
+      // map stays empty; the location list does not depend on it.
       console.warn('OpenRung: the map is unavailable in this webview', error);
       return;
     }

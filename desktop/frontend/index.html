@@ -43,9 +43,21 @@
       :focus {
         outline: none;
       }
-      :focus-visible {
+      /* Drawn inside the control: grouped rows and lists clip whatever is
+         outside their edges. The dark line sets the ring off on green buttons.
+         A pushed screen takes the focus itself (tabindex -1) and gets no ring. */
+      :focus-visible:not([tabindex='-1']) {
         outline: 2px solid #65f58a;
-        outline-offset: 2px;
+        outline-offset: -2px;
+      }
+      :focus-visible:not([tabindex='-1'])::after {
+        content: '';
+        position: absolute;
+        inset: 2px;
+        z-index: 1;
+        border-radius: inherit;
+        box-shadow: inset 0 0 0 2px #030604;
+        pointer-events: none;
       }
     </style>
   </head>
