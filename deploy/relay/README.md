@@ -582,11 +582,13 @@ and the connection observer and exits cleanly.
 ## Updating Xray-core
 
 The Xray version is pinned via the `XRAY_VERSION` build arg (default in the
-Dockerfile and `docker-compose.yml`). To bump it, change the version in both
-places and rebuild:
+Dockerfile and `docker-compose.yml`). The relay needs v26.7.28 or newer and does
+not start an older one. Releases differ in which Reality clients they admit, so
+check that the released apps still connect. To bump it, change the version in
+both places and rebuild:
 
 ```sh
-docker compose build --build-arg XRAY_VERSION=v26.3.27
+docker compose build --build-arg XRAY_VERSION=v26.7.28
 ```
 
 The build downloads the matching release and verifies it against the release's

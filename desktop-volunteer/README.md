@@ -25,9 +25,9 @@ needs permission to bind TCP 443.
 
 Prereqs: Go 1.25, Node 22, the Wails CLI
 (`go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0`), and an `xray`
-binary on PATH. In dev the app resolves `xray` from PATH (plus common install
-dirs); packaged builds find it next to the executable, or in
-`Contents/Resources` inside the macOS .app — see `toolpath.go`.
+binary (v26.7.28 or newer) on PATH. In dev the app resolves `xray` from PATH
+(plus common install dirs); packaged builds find it next to the executable, or
+in `Contents/Resources` inside the macOS .app — see `toolpath.go`.
 
 ```sh
 wails dev     # live-reload development
@@ -61,7 +61,7 @@ artifact-specific release gates and the exact macOS blocker.
 ## Release
 
 CI (`.github/workflows/desktop-volunteer-release.yml`) builds all three
-platforms with a pinned Xray-core (v26.3.27, same pin as
+platforms with a pinned Xray-core (v26.7.28, same pin as
 `deploy/relay/Dockerfile`), SHA-256-verified against the release `.dgst`
 on every platform. [`VERSION`](VERSION) is the canonical version source for
 the Go relay runtime (`desktop-volunteer/X.Y.Z` as reported to the broker) and

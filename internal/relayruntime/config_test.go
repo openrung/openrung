@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -110,6 +111,32 @@ func TestBuildXrayConfig(t *testing.T) {
 	inbound := inbounds[0].(map[string]any)
 	if inbound["listen"] != "::" {
 		t.Fatalf("expected default listen host ::, got %v", inbound["listen"])
+	}
+	reality := inbound["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
+	if reality["minClientVer"] != "0.0.0" {
+		t.Fatalf("minClientVer = %v, want 0.0.0 so that every client version is admitted", reality["minClientVer"])
+	}
+}
+
+// The relay starts no xray older than the oldest one it is tested with.
+func TestCheckXrayVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake Xray executable requires a POSIX shell")
+	}
+	for version, wantOK := range map[string]bool{
+		"26.7.28": true, "26.12.1": true, "27.1.1": true,
+		"26.7.27": false, "26.3.31": false, "25.12.31": false, "unknown": false,
+	} {
+		fakeXray := filepath.Join(t.TempDir(), "xray")
+		script := fmt.Sprintf(`#!/bin/sh
+[ "$*" = version ] && echo 'Xray %s (Xray, Penetrates Everything.) 0123abc (go1.26.5 linux/amd64)'
+`, version)
+		if err := os.WriteFile(fakeXray, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake Xray: %v", err)
+		}
+		if err := CheckXrayVersion(context.Background(), fakeXray); (err == nil) != wantOK {
+			t.Errorf("version %s: error %v, want accepted: %v", version, err, wantOK)
+		}
 	}
 }
 
@@ -236,10 +263,10 @@ func TestBuildXrayConfigWithManagementAPI(t *testing.T) {
 	}
 }
 
-// assertEgressGuard checks the routing that keeps a client from dialing the
+// assertEgressGuard checks the rules that keep a client from dialing the
 // relay host itself: domains resolved for IP matching, the loopback/private
-// IP rule, and — when the management API is on — the port rule that refuses
-// the API port on every address.
+// IP rule in routing and on the direct outbound, and — when the management API
+// is on — the port rule that refuses the API port on every address.
 func assertEgressGuard(t *testing.T, cfg map[string]any, apiPort int) {
 	t.Helper()
 	routing, ok := cfg["routing"].(map[string]any)
@@ -255,7 +282,7 @@ func assertEgressGuard(t *testing.T, cfg map[string]any, apiPort int) {
 		t.Fatalf("first rule must block the relay inbound's private egress: %v", ipRule)
 	}
 	cidrs := ipRule["ip"].([]any)
-	for _, want := range []string{"127.0.0.0/8", "::1/128", "0.0.0.0/8", "169.254.0.0/16", "10.0.0.0/8", "fc00::/7"} {
+	for _, want := range []string{"127.0.0.0/8", "::1/128", "0.0.0.0/8", "169.254.0.0/16", "168.63.129.16/32", "10.0.0.0/8", "192.0.0.0/24", "224.0.0.0/3", "fec0::/10", "fc00::/7", "ff00::/8"} {
 		found := false
 		for _, got := range cidrs {
 			if got == want {
@@ -270,6 +297,7 @@ func assertEgressGuard(t *testing.T, cfg map[string]any, apiPort int) {
 	if len(outbounds) != 2 || outbounds[1].(map[string]any)["tag"] != xrayBlockOutboundTag || outbounds[1].(map[string]any)["protocol"] != "blackhole" {
 		t.Fatalf("outbounds = %v, want direct + a blackhole tagged %q", outbounds, xrayBlockOutboundTag)
 	}
+	assertDirectRules(t, cfg, map[string]any{"action": "block", "ip": cidrs}, map[string]any{"action": "allow"})
 	assertP2PBlock(t, rules)
 	if apiPort == 0 {
 		for _, rule := range rules {
@@ -282,6 +310,18 @@ func assertEgressGuard(t *testing.T, cfg map[string]any, apiPort int) {
 	portRule := rules[1].(map[string]any)
 	if portRule["inboundTag"].([]any)[0] != XrayInboundTag || portRule["port"] != float64(apiPort) || portRule["outboundTag"] != xrayBlockOutboundTag {
 		t.Fatalf("second rule must refuse the API port %d from the relay inbound: %v", apiPort, portRule)
+	}
+}
+
+// assertDirectRules checks the direct outbound's own destination rules.
+func assertDirectRules(t *testing.T, cfg map[string]any, want ...any) {
+	t.Helper()
+	direct := cfg["outbounds"].([]any)[0].(map[string]any)
+	if direct["tag"] != "direct" || direct["protocol"] != "freedom" {
+		t.Fatalf("first outbound = %v, want the direct one", direct)
+	}
+	if got := direct["settings"].(map[string]any)["finalRules"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("direct outbound rules = %v, want %v", got, want)
 	}
 }
 
@@ -350,5 +390,6 @@ func TestBuildXrayConfigBlocksP2PWithoutTheEgressGuard(t *testing.T) {
 	if len(rules) != 4 {
 		t.Fatalf("unguarded config has %d rules, want the three peer-to-peer rules and the malware rule only: %v", len(rules), rules)
 	}
+	assertDirectRules(t, cfg, map[string]any{"action": "allow"})
 	assertP2PBlock(t, rules)
 }

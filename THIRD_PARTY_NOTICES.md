@@ -117,13 +117,13 @@ recipients of the MPL-2.0 terms and where to obtain the source.
   The OpenRung Volunteer desktop app (`desktop-volunteer/`) bundles the
   `xray` binary **only** — no geo data files — so section 4 does not apply
   to that channel.
-- **Version:** v26.3.27 (pinned in `deploy/relay/Dockerfile`
+- **Version:** v26.7.28 (pinned in `deploy/relay/Dockerfile`
   (`ARG XRAY_VERSION`) and in
   `.github/workflows/desktop-volunteer-release.yml`; SHA-256 verified
   against the release `.dgst` file at build/fetch).
 - **License (code):** Mozilla Public License 2.0 (**MPL-2.0**).
 - **Source for the exact version:**
-  https://github.com/XTLS/Xray-core/releases/tag/v26.3.27
+  https://github.com/XTLS/Xray-core/releases/tag/v26.7.28
 - **License text:** https://github.com/XTLS/Xray-core/blob/main/LICENSE
 - Note: `geoip.dat` and `geosite.dat` are **data files with their own licenses**
   — see section 4. They are *not* covered by MPL-2.0.

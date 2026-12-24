@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -44,12 +45,14 @@ const xrayBlockOutboundTag = "block"
 
 // egressGuardCIDRs are destinations a relay never dials on a client's behalf:
 // its own loopback (where the management API listens), the unspecified
-// addresses (which the kernel treats as loopback), and the private,
-// link-local and CGNAT ranges of whatever network the relay host sits in
-// (cloud metadata services live in link-local space). Clients of a public
-// relay have no legitimate reason to reach any of these through it. xray
-// matches IPv4-mapped IPv6 destinations as their IPv4 address (and rejects a
-// mapped CIDR outright), so the IPv4 entries cover that spelling too.
+// addresses (which the kernel treats as loopback), the private, link-local,
+// site-local and CGNAT ranges of whatever network the relay host sits in
+// (cloud metadata services live in link-local space or at 168.63.129.16), the
+// protocol assignments in 192.0.0.0/24, and multicast, reserved and broadcast
+// addresses. Clients of a public relay have no legitimate reason to reach any
+// of these through it. xray matches IPv4-mapped IPv6 destinations as their
+// IPv4 address (and rejects a mapped CIDR outright), so the IPv4 entries cover
+// that spelling too.
 var egressGuardCIDRs = []string{
 	"127.0.0.0/8",
 	"::1/128",
@@ -60,8 +63,13 @@ var egressGuardCIDRs = []string{
 	"192.168.0.0/16",
 	"100.64.0.0/10",
 	"169.254.0.0/16",
+	"168.63.129.16/32",
+	"192.0.0.0/24",
+	"224.0.0.0/3",
 	"fe80::/10",
+	"fec0::/10",
 	"fc00::/7",
+	"ff00::/8",
 }
 
 // p2pBlockPorts are destination ports a relay refuses whatever the payload:
@@ -91,7 +99,7 @@ type XrayConfigInput struct {
 	// connected, and the relay inbound's traffic totals. XrayAPI.Usage reads
 	// them. Nothing per-client is counted beyond the fact of being connected.
 	UsageStats bool
-	// disableEgressGuard drops the routing rules that stop a client from
+	// disableEgressGuard drops the egress rules that stop a client from
 	// reaching the relay host's own loopback, private and link-local
 	// destinations — and, with APIPort set, the management port on any
 	// address. Test-only: it exists so the end-to-end test can prove both
@@ -175,6 +183,9 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 						"serverNames": []string{input.ServerName},
 						"privateKey":  input.RealityPrivateKey,
 						"shortIds":    []string{input.ShortID},
+						// Admit every client version: xray's own default depends
+						// on the release.
+						"minClientVer": "0.0.0",
 					},
 				},
 				"sniffing": map[string]any{
@@ -187,6 +198,9 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 			map[string]any{
 				"tag":      "direct",
 				"protocol": "freedom",
+				"settings": map[string]any{
+					"finalRules": directRules(!input.disableEgressGuard),
+				},
 			},
 			map[string]any{
 				"tag":      xrayBlockOutboundTag,
@@ -199,7 +213,8 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 	// destinations are resolved so the IP rule sees the address that will be
 	// dialed (IPIfNonMatch), and the management port is refused on every
 	// address by number, which no name resolution can route around: that rule
-	// alone makes the API unreachable from the data plane.
+	// alone makes the API unreachable from the data plane. The direct outbound
+	// holds what it dials and sends to against the same list (directRules).
 	var rules []any
 	if !input.disableEgressGuard {
 		rules = append(rules, map[string]any{
@@ -297,6 +312,18 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 	return json.MarshalIndent(cfg, "", "  ")
 }
 
+// directRules are the direct outbound's own destination rules, first match
+// wins. xray applies them to the address of every connection as it dials and of
+// every UDP packet. The closing rule allows the rest, so that egressGuardCIDRs
+// alone decides what a relay refuses rather than xray's built-in list.
+func directRules(guard bool) []any {
+	var rules []any
+	if guard {
+		rules = append(rules, map[string]any{"action": "block", "ip": egressGuardCIDRs})
+	}
+	return append(rules, map[string]any{"action": "allow"})
+}
+
 func GenerateShortID() (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -313,6 +340,31 @@ func GenerateUUID() (string, error) {
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// minXrayVersion is the oldest xray release BuildXrayConfig's output is tested
+// with. xray ignores settings it does not know, so an older one could apply
+// only part of the config.
+var minXrayVersion = [3]int{26, 7, 28}
+
+// CheckXrayVersion returns an error unless the xray at xrayPath is
+// minXrayVersion or newer.
+func CheckXrayVersion(ctx context.Context, xrayPath string) error {
+	cmd := NewXrayCommand(ctx, xrayPath, "version")
+	ConfigureBackgroundCommand(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("run %s version: %w", xrayPath, err)
+	}
+	var version [3]int
+	if _, err := fmt.Sscanf(string(out), "Xray %d.%d.%d", &version[0], &version[1], &version[2]); err != nil {
+		return fmt.Errorf("could not parse xray version output: %s", strings.TrimSpace(string(out)))
+	}
+	if slices.Compare(version[:], minXrayVersion[:]) < 0 {
+		return fmt.Errorf("xray %d.%d.%d is too old for this relay, which needs %d.%d.%d or newer",
+			version[0], version[1], version[2], minXrayVersion[0], minXrayVersion[1], minXrayVersion[2])
+	}
+	return nil
 }
 
 func GenerateRealityKeyPair(xrayPath string) (RealityKeyPair, error) {
