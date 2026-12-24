@@ -22,6 +22,8 @@ const (
 	// mark the user as running this software. Keep it boring; the Azure-assigned
 	// suffix already makes it unguessable.
 	azureBrokerHost = "cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net"
+	// The telemetry front follows the same naming rule.
+	telemetryFrontHost = "cdn-assets-agcfewf2ggf6a5fn.z02.azurefd.net"
 
 	// DefaultBrokerURL is the Cloudflare broker front. Direct connections to
 	// its standard HTTPS port opportunistically use the embedded ECH config.
@@ -39,6 +41,13 @@ const (
 	// authenticates a shared Azure edge; relay-list signatures authenticate the
 	// broker. See azureFrontDoorVerification for that fallback's tradeoff.
 	AzureBrokerURL = "https://" + azureBrokerHost + "/"
+
+	// TelemetryFrontURL is the front that serves only telemetry uploads. It is
+	// not in DefaultBrokerURLs: it answers no other request, so it can never be
+	// a discovery candidate. Use it with WithAzureSNI, which verifies its
+	// certificate for this exact name, and fall back to the front discovery
+	// chose (connectcore does both).
+	TelemetryFrontURL = "https://" + telemetryFrontHost + "/"
 
 	DefaultRelayLimit       = 5
 	DefaultDiscoveryStagger = 2500 * time.Millisecond

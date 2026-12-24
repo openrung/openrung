@@ -33,6 +33,8 @@ directory reads delegate to the same brokerapi policy.
 All hosts, including desktop and CLI, retarget session telemetry to each
 verified discovery winner. This also drains queued events to the new front
 after recovery; in-flight uploads keep their captured endpoint and TLS mode.
+Since connectcore 0.23.0 the winner is the fallback: uploads try the dedicated
+telemetry front first (see [architecture](architecture.md)).
 Normal-SNI Azure winners retain hostname verification for telemetry, including persistent outbox
 flushes and heartbeats; recovery to no-SNI explicitly clears the old mode. Before any successful discovery, telemetry retains its configured/bootstrap destination.
 

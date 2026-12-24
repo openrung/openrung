@@ -217,6 +217,9 @@ type connection struct {
 	flushBudget time.Duration
 	flushCancel context.CancelFunc
 	flushErr    error
+	// flushFrontCancel ends the dedicated telemetry front's part of that
+	// flush; set and shortened together with flushCancel.
+	flushFrontCancel context.CancelFunc
 }
 
 // candidateResult owns one connect-ladder candidate's live resources and the
@@ -612,6 +615,12 @@ type Engine struct {
 	proxyPort     int
 	proxyPortWarn error
 
+	// telemetryFront is tried before the discovery front for every telemetry
+	// upload (see setTelemetryFronts). It belongs to the engine rather than to
+	// a session so that a failure is remembered across reconnects. Nil, as in
+	// an Engine made without New, means there is none.
+	telemetryFront *clienttelemetry.DedicatedFront
+
 	// Test seams (nil means the production implementation). They mirror the
 	// platform-hook injection pattern above so ladder tests need no network,
 	// no broker, and no sing-box binary (the tunnel itself is faked through
@@ -763,6 +772,8 @@ func New() *Engine {
 		core:         coreState{status: StatusDisconnected},
 		directory:    newDirectoryCache(),
 		PunchEnabled: true,
+
+		telemetryFront: clienttelemetry.NewDedicatedFront(brokerapi.TelemetryFrontURL),
 	}
 }
 
@@ -1216,7 +1227,7 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 	conn.rememberPublicEndpoints(fetch.Response)
 	// All hosts follow the verified winner, including queued events and
 	// recovery fetches. In-flight uploads retain their captured endpoint.
-	_ = conn.mgr.SetBrokerFront(fetch.BrokerURL, fetch.AzureSNI)
+	s.setTelemetryFronts(conn.mgr, brokerURL, fetch)
 	// After a recovery's pinned exchange failed, the winner is asked only if
 	// that could change anything: its broker has not settled the answer (a
 	// different broker than the pinned one always gets its own exchange), and

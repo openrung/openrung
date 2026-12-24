@@ -240,6 +240,20 @@ func (o *Outbox) PendingCount() int {
 // loop until pending reaches 0, keeping their own cancellation between
 // requests.
 func (o *Outbox) FlushNextBatch(ctx context.Context, brokerURL string) (sent, pending int, err error) {
+	return o.flushNextBatch(ctx, sendTo(brokerURL))
+}
+
+// uploadFunc calls post with the broker URL a batch goes to, and may call it
+// again with another one. Its result is the batch's (see uploader.send).
+type uploadFunc func(ctx context.Context, post func(ctx context.Context, brokerURL string) error) error
+
+func sendTo(brokerURL string) uploadFunc {
+	return func(ctx context.Context, post func(context.Context, string) error) error {
+		return post(ctx, brokerURL)
+	}
+}
+
+func (o *Outbox) flushNextBatch(ctx context.Context, upload uploadFunc) (sent, pending int, err error) {
 	o.mu.Lock()
 	if o.closed {
 		o.mu.Unlock()
@@ -262,7 +276,7 @@ func (o *Outbox) FlushNextBatch(ctx context.Context, brokerURL string) (sent, pe
 	if len(batch) == 0 {
 		return 0, pending, nil
 	}
-	if err := o.post(ctx, brokerURL, batch); err != nil {
+	if err := o.post(ctx, upload, batch); err != nil {
 		if errors.Is(err, ErrBatchRejected) {
 			// Permanently refused: discard the batch so the queue behind it
 			// can drain, and still surface the error for the caller's
@@ -280,10 +294,15 @@ func (o *Outbox) FlushNextBatch(ctx context.Context, brokerURL string) (sent, pe
 // homogeneous prefix piggyback only when it matches the heartbeat's own
 // client/session pair — a historical backlog (or a failure uploading it) must
 // never suppress heartbeat cadence, so any other head sends the heartbeat
-// alone. Piggybacked events are removed on success; the heartbeat itself is
-// never persisted (callers rebuild it each cadence). Callers drain what
-// remains with FlushNextBatch uploads afterwards.
+// alone, and so does a refusal of the two together. Piggybacked events are
+// removed once accepted; the heartbeat itself is never persisted (callers
+// rebuild it each cadence). Callers drain what remains with FlushNextBatch
+// uploads afterwards.
 func (o *Outbox) SendHeartbeat(ctx context.Context, brokerURL string, heartbeat Event) (sent, pending int, err error) {
+	return o.sendHeartbeat(ctx, sendTo(brokerURL), heartbeat)
+}
+
+func (o *Outbox) sendHeartbeat(ctx context.Context, upload uploadFunc, heartbeat Event) (sent, pending int, err error) {
 	heartbeat, ok := validateOutboxEvent(heartbeat)
 	if !ok {
 		return 0, o.PendingCount(), ErrInvalidTelemetryEvent
@@ -312,7 +331,14 @@ func (o *Outbox) SendHeartbeat(ctx context.Context, brokerURL string, heartbeat 
 	if len(oversized) > 0 {
 		pending = o.removeSent(oversized)
 	}
-	if err := o.post(ctx, brokerURL, append(piggybacked[:len(piggybacked):len(piggybacked)], heartbeat)); err != nil {
+	if err := o.post(ctx, upload, append(piggybacked[:len(piggybacked):len(piggybacked)], heartbeat)); err != nil {
+		// A refused event must not hold back the heartbeat it rides with. If
+		// the heartbeat is accepted alone, the queue is at fault and the
+		// caller's next flush sorts it out; if not, nothing says it is.
+		if len(piggybacked) > 0 && errors.Is(err, ErrBatchRejected) &&
+			o.post(ctx, upload, []Event{heartbeat}) == nil {
+			return 1, pending, nil
+		}
 		return 0, pending, err
 	}
 	if len(piggybacked) > 0 {
@@ -339,13 +365,15 @@ func (o *Outbox) Close() {
 	o.mu.Unlock()
 }
 
-// post validates the broker URL shape before anything reaches the wire, then
-// hands the batch to the host's send function.
-func (o *Outbox) post(ctx context.Context, brokerURL string, events []Event) error {
-	if _, err := brokerapi.TelemetryURL(brokerURL); err != nil {
-		return err
-	}
-	return o.send(ctx, brokerURL, events)
+// post hands the batch to the host's send function for each broker URL that
+// upload selects, validating the URL shape before anything reaches the wire.
+func (o *Outbox) post(ctx context.Context, upload uploadFunc, events []Event) error {
+	return upload(ctx, func(ctx context.Context, brokerURL string) error {
+		if _, err := brokerapi.TelemetryURL(brokerURL); err != nil {
+			return err
+		}
+		return o.send(ctx, brokerURL, events)
+	})
 }
 
 func (o *Outbox) removeSent(sent []Event) int {

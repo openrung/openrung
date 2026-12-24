@@ -430,12 +430,13 @@ automatically) instead of the JSONL file. It uses
 needs no extra configuration; the broker refuses to start if neither is set.
 In postgres mode the admin dashboard aggregates in SQL, bounded by the selected
 time window, so dashboard cost and broker memory stay flat as event history
-grows. Event partitions are dropped after 7 days. The dashboard rollup
-(`telemetry_sessions`, one row per session, and `telemetry_event_counts`,
-hourly counts) is kept for 31 days so the 14- and 31-day windows have history;
-the hourly prune blanks the client IP fields, city,
-ISP, organization, and ASN on rollup sessions older than 7 days, so IP-level
-data is never kept longer than the raw events. A broker older than 0.9.3 prunes
+grows. Event partitions are dropped after 7 days. The dashboard rollup (one row
+per session, and `telemetry_event_counts`, hourly counts) is kept for 31 days so
+the 14- and 31-day windows have history. The hourly prune moves sessions with no
+event for 7 days from `telemetry_sessions` to `telemetry_sessions_archive`,
+which has no columns for the client IP fields, city, ISP, organization, and ASN,
+so IP-level data is never kept longer than the raw events. A session that
+reports again after that is moved back first. A broker older than 0.9.3 prunes
 the rollup back to 7 days on its next maintenance pass, and the extra rows are
 harmless to it. Brokers 0.9.3 through 0.15.0 create a BRIN index on
 `telemetry_sessions.last_seen_at` at startup; later versions drop it, so
@@ -446,7 +447,8 @@ What each table holds, and for how long:
 | Table | Holds | Kept |
 | --- | --- | --- |
 | `telemetry_events` | One row per event, except heartbeats and `application_connection` | 7 days |
-| `telemetry_sessions` | One row per session: its latest state, including everything heartbeats report | 31 days (IP-level fields 7 days) |
+| `telemetry_sessions` | One row per session: its latest state, including everything heartbeats report | 7 days after the session's last event |
+| `telemetry_sessions_archive` | The same row for older sessions, without the IP-level fields | 31 days after the session's last event |
 | `telemetry_event_counts` | Hourly counts per event kind and relay, heartbeats included | 31 days |
 | `telemetry_app_counts` | Hourly connection counts per application | 7 days |
 
@@ -464,12 +466,13 @@ To find recent sessions without reading the whole table, 0.19.0 adds a
 `last_seen_hour` column to `telemetry_sessions` and an index on it. The first
 start builds the index without blocking writes, and every start fills the
 column in on recently seen sessions that lack it; both run in the background
-and are logged. From 0.21.2 the 24-hour window finds its sessions this way too;
-the longer windows still read the whole table. Rolling back to an earlier
-version is safe: it ignores the column, stores heartbeats as rows again, and
-the next start of 0.19.0 or later repairs the sessions written meanwhile.
-During such a rollback the 1-hour window and the status log undercount running
-sessions until an hour of heartbeat rows has built up again.
+and are logged. From 0.21.2 the 24-hour window finds its sessions this way too.
+The 7-day window reads the whole table, and the 14- and 31-day windows read the
+archive as well. Rolling back to a version without the column is safe: it stores
+heartbeats as rows again, and the next start of 0.19.0 or later repairs the
+sessions written meanwhile. During such a rollback the 1-hour window and the
+status log undercount running sessions until an hour of heartbeat rows has built
+up again.
 
 High-volume `application_connection` events
 are not stored as rows in either store: ingestion folds them into an hourly
@@ -479,6 +482,45 @@ and defaulting to one for legacy or out-of-range integer values. One
 application can contribute at most 100,000 represented flows per batch. The
 aggregate feeds the dashboard's top-applications panel; per-event destination
 and client metadata is discarded.
+
+### Upgrading to the session archive
+
+Before 0.23.0 `telemetry_sessions` held all 31 days, so the 7-day window read a
+month of sessions. The dashboard shows the same figures before, during and after
+the upgrade. It takes two steps, which keep the disk busy, so pick a quiet hour.
+Have about 1.5 times the size of `telemetry_sessions` free on the disk; the
+second step gives the space back.
+
+1. Start the new version in place of the earlier one, on every broker that uses
+   the database. Its first maintenance pass moves the older sessions to the
+   archive in short steps, while the broker keeps working, and logs `archived
+   telemetry sessions` when it has finished. An earlier version that runs beside
+   it does not look in the archive, and starts a session again that reports after
+   more than 7 days. The 14- and 31-day windows count that session twice until
+   the next hourly maintenance pass of the new version puts it together.
+2. The moved rows leave empty space in the file of `telemetry_sessions`, and the
+   7-day window still reads all of it. Once that line is in the log, rewrite the
+   table. This is needed only once, because from then on new sessions take the
+   space of those that move:
+
+   ```sql
+   SET lock_timeout = '3s';
+   VACUUM (FULL, ANALYZE) telemetry_sessions;
+   ```
+
+   The table is locked while this runs. Uploaded telemetry waits in the broker's
+   memory and is stored afterwards, so `could not flush telemetry to postgres`
+   may appear in the log meanwhile, and the dashboard may time out. Relay
+   discovery does not use the table. If the command gives up on the lock, a
+   dashboard query was still reading the table: run it again.
+
+To go back to an earlier version, start that version first. It works without the
+archive, but its 14- and 31-day windows miss the sessions in it. Then run
+[`session-archive-rollback.sql`](session-archive-rollback.sql) in the database,
+which copies them back and drops the archive. A session that has reported to the
+earlier version meanwhile keeps both its old and its new history. Do not run the
+file while 0.23.0 or later is running, which needs the table. You can upgrade
+again with or without having run it.
 
 ## Relay reachability probe
 
@@ -574,7 +616,8 @@ relay itself:
 > sessions than there are until it has. Reports count one by one until they are
 > 30 minutes old. Sessions count as one source's until their next heartbeat;
 > full-tunnel clients then count as their relay's until they start a new session.
-> Rolling back is safe.
+> Rolling back to 0.23.0 is safe. To go further back, see
+> [the session archive](#upgrading-to-the-session-archive).
 
 Weights key on the identity-derived relay ID (the `id` in the inventory), so a
 weight survives the relay's lease expiring, `docker restart`, and

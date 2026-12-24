@@ -68,6 +68,9 @@ connection authenticated only as a shared Azure edge.
 `Fetch.AzureSNI` records the winning mode. Use
 `WithAzureSNI(ctx, result.AzureSNI)` for subsequent requests to that winner;
 connectcore carries it through telemetry and reconnects automatically.
+`TelemetryFrontURL` is a second Azure endpoint that serves only telemetry
+uploads. It is not a discovery candidate. Send to it with
+`WithAzureSNI(ctx, true)`, and fall back to the discovery winner.
 URL-only requests and manually constructed `Candidates` retain the legacy
 Azure no-SNI behavior unless explicitly enabled. `BrokerCandidates` enables
 both phases and preserves custom overrides as standalone first attempts.

@@ -14,8 +14,12 @@ import (
 const (
 	maxQueuedEvents = 500
 	uploadBatchSize = 200
-	heartbeatMin    = 50 * time.Second
-	heartbeatMax    = 70 * time.Second
+	// A heartbeat is due every heartbeatMin to heartbeatMax, but the first one
+	// on a relay already after firstHeartbeatMin to firstHeartbeatMax.
+	heartbeatMin      = 150 * time.Second
+	heartbeatMax      = 210 * time.Second
+	firstHeartbeatMin = 50 * time.Second
+	firstHeartbeatMax = 70 * time.Second
 )
 
 // Session holds the identity and timing for one connect run, mirroring the
@@ -50,6 +54,14 @@ type Manager struct {
 	geo            map[string]string
 	traffic        TrafficCounters
 	now            func() time.Time
+	// dedicated is tried before poster's front for every upload; nil means
+	// there is none. dedicatedWorked records that it delivered a batch in this
+	// session, which the session's last upload requires (see FlushFinal).
+	dedicated       *DedicatedFront
+	dedicatedWorked bool
+	// relayChanged tells the heartbeat loop when the session moved to another
+	// relay; capacity one, the earliest move not yet taken is kept.
+	relayChanged chan time.Time
 }
 
 // TrafficCounters reports the session's cumulative tunneled traffic in bytes:
@@ -98,9 +110,10 @@ func NewWithClientID(
 			AppVersion: appVersion,
 			Platform:   platform,
 		},
-		appVersion: appVersion,
-		clientID:   clientID,
-		now:        time.Now,
+		appVersion:   appVersion,
+		clientID:     clientID,
+		now:          time.Now,
+		relayChanged: make(chan time.Time, 1),
 	}, nil
 }
 
@@ -150,6 +163,7 @@ func (m *Manager) BeginSession() (*Session, error) {
 		StartedAt: m.now(),
 	}
 	m.session = session
+	m.dedicatedWorked = false
 	m.statsMu.Lock()
 	m.sent, m.received = 0, 0
 	m.statsMu.Unlock()
@@ -215,7 +229,8 @@ func (m *Manager) SetTrafficCounters(counters TrafficCounters) {
 
 // MarkConnected records the current relay and, on the first promotion only,
 // the session's connect time. Mid-session relay failover must not reset the
-// connected-duration clock.
+// connected-duration clock; it brings the next heartbeat forward instead, so
+// the broker soon counts the session on its new relay.
 func (m *Manager) MarkConnected(relayID string) {
 	if m == nil {
 		return
@@ -225,9 +240,15 @@ func (m *Manager) MarkConnected(relayID string) {
 	if m.session == nil {
 		return
 	}
+	changed := m.session.RelayID != relayID
 	m.session.RelayID = relayID
 	if m.session.ConnectedAt.IsZero() {
 		m.session.ConnectedAt = m.now()
+	} else if changed {
+		select {
+		case m.relayChanged <- time.Now():
+		default:
+		}
 	}
 }
 
@@ -359,8 +380,7 @@ func (m *Manager) Heartbeat(ctx context.Context) error {
 	host := m.attributes()
 	m.mu.Lock()
 	heartbeat, ok := m.buildHeartbeatLocked(host)
-	poster := m.poster
-	ctx = brokerapi.WithAzureSNI(ctx, poster.AzureSNI)
+	upload := m.uploaderLocked(ctx)
 	if !ok {
 		m.mu.Unlock()
 		return nil
@@ -379,7 +399,7 @@ func (m *Manager) Heartbeat(ctx context.Context) error {
 		// only when it matches the heartbeat's own identity, so a historical
 		// backlog never delays the cadence. The remainder drains through
 		// Flush afterwards.
-		if _, _, err := store.SendHeartbeat(ctx, poster.BaseURL, heartbeat); err != nil {
+		if _, _, err := store.sendHeartbeat(ctx, upload.send, heartbeat); err != nil {
 			return err
 		}
 		return m.Flush(ctx)
@@ -387,8 +407,13 @@ func (m *Manager) Heartbeat(ctx context.Context) error {
 	queued := m.snapshotLocked(uploadBatchSize - 1)
 	m.mu.Unlock()
 
-	if err := poster.Send(ctx, append(queued, heartbeat)); err != nil {
-		return err
+	if err := upload.sendEvents(ctx, append(queued, heartbeat)); err != nil {
+		// As in the disk outbox: a refused event must not hold back the
+		// heartbeat. Accepted alone, it leaves the queue to Flush below.
+		if len(queued) == 0 || !refused(err) || upload.sendEvents(ctx, []Event{heartbeat}) != nil {
+			return err
+		}
+		return m.Flush(ctx)
 	}
 	if len(queued) > 0 {
 		m.removeSent(queued)
@@ -403,9 +428,31 @@ func (m *Manager) Flush(ctx context.Context) error {
 		return nil
 	}
 	m.mu.Lock()
+	upload := m.uploaderLocked(ctx)
+	m.mu.Unlock()
+	return m.drain(ctx, upload)
+}
+
+// FlushFinal is Flush for a session's last upload, whose time is short. The
+// dedicated front takes part only when it already delivered a batch in this
+// session, and only until dedicatedCtx, which must derive from ctx, ends: the
+// rest of ctx's time is left to the front discovery chose.
+func (m *Manager) FlushFinal(ctx, dedicatedCtx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	upload := m.uploaderLocked(dedicatedCtx)
+	if !m.dedicatedWorked {
+		upload.dedicated = nil
+	}
+	m.mu.Unlock()
+	return m.drain(ctx, upload)
+}
+
+func (m *Manager) drain(ctx context.Context, upload uploader) error {
+	m.mu.Lock()
 	store := m.store
-	poster := m.poster
-	ctx = brokerapi.WithAzureSNI(ctx, poster.AzureSNI)
 	m.mu.Unlock()
 	if store != nil {
 	storeDrain:
@@ -413,7 +460,7 @@ func (m *Manager) Flush(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			_, pending, err := store.FlushNextBatch(ctx, poster.BaseURL)
+			_, pending, err := store.flushNextBatch(ctx, upload.send)
 			switch {
 			case errors.Is(err, ErrOutboxUnavailable):
 				// The store is not ours this operation (locked out, unreadable);
@@ -436,21 +483,27 @@ func (m *Manager) Flush(ctx context.Context) error {
 		if len(batch) == 0 {
 			return nil
 		}
-		if err := poster.Send(ctx, batch); err != nil {
+		if err := upload.sendEvents(ctx, batch); err != nil {
+			// Match the disk outbox: a permanent refusal from the discovery
+			// front discards just this batch and still reaches the caller.
+			if refused(err) {
+				m.removeSent(batch)
+			}
 			return err
 		}
 		m.removeSent(batch)
 	}
 }
 
-// RunHeartbeatLoop sends heartbeats on the randomized Android cadence until ctx
-// is cancelled. Mirrors OpenRungVpnService.startHeartbeatLoop.
+// RunHeartbeatLoop sends heartbeats on the randomized cadence until ctx is
+// cancelled.
 func (m *Manager) RunHeartbeatLoop(ctx context.Context) {
 	m.RunHeartbeatLoopGated(ctx, 0, nil)
 }
 
 // RunHeartbeatLoopGated is RunHeartbeatLoop with the loop's two host knobs:
-// interval overrides the randomized cadence (zero or negative keeps it), and
+// interval replaces the randomized cadence, including its early heartbeat on
+// a new relay, by a fixed one (zero or negative keeps the cadence), and
 // gate — when non-nil — runs after each interval elapses, before the
 // heartbeat is sent. The connectcore engine passes its pause gate so a
 // suspended host uploads nothing and a heartbeat held by the pause is sent on
@@ -460,22 +513,39 @@ func (m *Manager) RunHeartbeatLoopGated(ctx context.Context, interval time.Durat
 	if m == nil {
 		return
 	}
+	relayChanged := m.relayChanged
+	next := nextHeartbeatDelay
+	delay := firstHeartbeatDelay()
+	if interval > 0 {
+		relayChanged = nil
+		next = func() time.Duration { return interval }
+		delay = interval
+	}
 	for {
-		delay := interval
-		if delay <= 0 {
-			delay = nextHeartbeatDelay()
-		}
+		due := time.Now().Add(delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case changed := <-relayChanged:
+			timer.Stop()
+			// Counted from the move itself, which an upload in flight may have
+			// kept from being taken here until now.
+			delay = min(time.Until(due), time.Until(changed.Add(firstHeartbeatDelay())))
+			continue
 		case <-timer.C:
 		}
 		if gate != nil && !gate(ctx) {
 			return
 		}
+		// This heartbeat already reports the relay of a move made before it.
+		select {
+		case <-relayChanged:
+		default:
+		}
 		_ = m.Heartbeat(ctx)
+		delay = next()
 	}
 }
 
@@ -598,5 +668,13 @@ func durationMs(from, to time.Time) int64 {
 }
 
 func nextHeartbeatDelay() time.Duration {
-	return heartbeatMin + time.Duration(rand.Int63n(int64(heartbeatMax-heartbeatMin)+1))
+	return randomDelay(heartbeatMin, heartbeatMax)
+}
+
+func firstHeartbeatDelay() time.Duration {
+	return randomDelay(firstHeartbeatMin, firstHeartbeatMax)
+}
+
+func randomDelay(shortest, longest time.Duration) time.Duration {
+	return shortest + time.Duration(rand.Int63n(int64(longest-shortest)+1))
 }
