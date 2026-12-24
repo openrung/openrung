@@ -59,9 +59,9 @@ type Manager struct {
 	// session, which the session's last upload requires (see FlushFinal).
 	dedicated       *DedicatedFront
 	dedicatedWorked bool
-	// relayChanged tells the heartbeat loop that the session moved to another
-	// relay; capacity one, coalesced.
-	relayChanged chan struct{}
+	// relayChanged tells the heartbeat loop when the session moved to another
+	// relay; capacity one, the earliest move not yet taken is kept.
+	relayChanged chan time.Time
 }
 
 // TrafficCounters reports the session's cumulative tunneled traffic in bytes:
@@ -113,7 +113,7 @@ func NewWithClientID(
 		appVersion:   appVersion,
 		clientID:     clientID,
 		now:          time.Now,
-		relayChanged: make(chan struct{}, 1),
+		relayChanged: make(chan time.Time, 1),
 	}, nil
 }
 
@@ -246,7 +246,7 @@ func (m *Manager) MarkConnected(relayID string) {
 		m.session.ConnectedAt = m.now()
 	} else if changed {
 		select {
-		case m.relayChanged <- struct{}{}:
+		case m.relayChanged <- time.Now():
 		default:
 		}
 	}
@@ -518,14 +518,21 @@ func (m *Manager) RunHeartbeatLoopGated(ctx context.Context, interval time.Durat
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-relayChanged:
+		case changed := <-relayChanged:
 			timer.Stop()
-			delay = min(time.Until(due), firstHeartbeatDelay())
+			// Counted from the move itself, which an upload in flight may have
+			// kept from being taken here until now.
+			delay = min(time.Until(due), time.Until(changed.Add(firstHeartbeatDelay())))
 			continue
 		case <-timer.C:
 		}
 		if gate != nil && !gate(ctx) {
 			return
+		}
+		// This heartbeat already reports the relay of a move made before it.
+		select {
+		case <-relayChanged:
+		default:
 		}
 		_ = m.Heartbeat(ctx)
 		delay = next()

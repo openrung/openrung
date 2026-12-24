@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -438,6 +439,48 @@ func TestFinalFlushArrivesWhenTheDedicatedFrontHangs(t *testing.T) {
 	}
 }
 
+// A front that fails by itself is remembered however long the winner then takes.
+func TestFinalFlushRemembersAFailureWhenTheWinnerIsSlow(t *testing.T) {
+	onBothQueues(t, func(t *testing.T, r *frontRig) {
+		if err := r.Heartbeat(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r.set(dedicatedHost, unreachable)
+		r.set(winnerHost, func(context.Context, []Event) (int, error) {
+			time.Sleep(3 * time.Second) // past the dedicated front's 2 seconds
+			return 202, nil
+		})
+		flushFinal(t, r, 5*time.Second)
+		r.tried()
+		if err := r.Heartbeat(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r.expectTried(t, "next upload", winnerHost)
+	})
+}
+
+// A dial may report its timeout at the deadline before the context does. That
+// is still the end of the share, not a failure of the front.
+func TestFinalFlushTimeoutAtTheDeadlineIsNotAFailure(t *testing.T) {
+	onBothQueues(t, func(t *testing.T, r *frontRig) {
+		if err := r.Heartbeat(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r.set(dedicatedHost, func(ctx context.Context, _ []Event) (int, error) {
+			deadline, _ := ctx.Deadline()
+			time.Sleep(time.Until(deadline))
+			return 0, os.ErrDeadlineExceeded
+		})
+		flushFinal(t, r, 5*time.Second)
+		r.set(dedicatedHost, nil)
+		r.tried()
+		if err := r.Heartbeat(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r.expectTried(t, "next upload", dedicatedHost)
+	})
+}
+
 // The share is for the whole last upload: once it is used up, the remaining
 // batches go straight to the winner.
 func TestFinalFlushSharesTheTimeBetweenAllBatches(t *testing.T) {
@@ -559,6 +602,66 @@ func TestHeartbeatComesEarlyOnANewRelay(t *testing.T) {
 			between(t, "the one after it", sent[2].Sub(sent[1]), 150*time.Second, 210*time.Second)
 		})
 	}
+}
+
+// A move made while an upload is in flight counts from the move, not from the
+// end of the upload.
+func TestHeartbeatOnANewRelayCountsFromTheMove(t *testing.T) {
+	for _, upload := range []time.Duration{16 * time.Second, 90 * time.Second} {
+		t.Run(upload.String(), func(t *testing.T) {
+			for range 20 {
+				synctest.Test(t, func(t *testing.T) {
+					r := newFrontRig(t, false, nil)
+					var sent []time.Time
+					r.set(winnerHost, func(context.Context, []Event) (int, error) {
+						sent = append(sent, time.Now())
+						if len(sent) == 1 {
+							r.MarkConnected("other")
+							time.Sleep(upload)
+						}
+						return 202, nil
+					})
+					ctx, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
+					defer cancel()
+					r.RunHeartbeatLoop(ctx)
+					if len(sent) < 3 {
+						t.Fatalf("%d heartbeats, want 3", len(sent))
+					}
+					// At once when the upload took longer than the early delay.
+					between(t, "heartbeat on the new relay", sent[1].Sub(sent[0]), max(50*time.Second, upload), max(70*time.Second, upload))
+					between(t, "the one after it", sent[2].Sub(sent[1]), 150*time.Second, 210*time.Second)
+				})
+			}
+		})
+	}
+}
+
+// A heartbeat held by a pause reports the relay the session moved to meanwhile,
+// so the move does not bring the next one forward.
+func TestHeartbeatHeldByAPauseCoversTheMove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newFrontRig(t, false, nil)
+		var sent []time.Time
+		r.set(winnerHost, func(context.Context, []Event) (int, error) {
+			sent = append(sent, time.Now())
+			return 202, nil
+		})
+		held := false
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		r.RunHeartbeatLoopGated(ctx, 0, func(context.Context) bool {
+			if !held {
+				held = true
+				r.MarkConnected("other")
+				time.Sleep(2 * time.Minute)
+			}
+			return true
+		})
+		if len(sent) < 2 {
+			t.Fatalf("%d heartbeats, want at least 2", len(sent))
+		}
+		between(t, "next heartbeat", sent[1].Sub(sent[0]), 150*time.Second, 210*time.Second)
+	})
 }
 
 func TestFixedHeartbeatIntervalIgnoresRelayChanges(t *testing.T) {

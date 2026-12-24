@@ -97,6 +97,8 @@ func (u uploader) send(ctx context.Context, post func(ctx context.Context, broke
 	attempt, cancel := context.WithTimeout(brokerapi.WithAzureSNI(u.dedicatedCtx, true), dedicatedFrontTimeout)
 	err := post(attempt, u.dedicated.url)
 	cancel()
+	// Read now: the time may also run out while the fallback is under way.
+	cutShort := timeUp(u.dedicatedCtx)
 	switch {
 	case err == nil:
 		u.manager.markDedicatedWorked(u.dedicated)
@@ -110,9 +112,9 @@ func (u uploader) send(ctx context.Context, post func(ctx context.Context, broke
 
 	fallbackErr := fallback()
 	switch {
-	case u.dedicatedCtx.Err() != nil:
-		// The attempt was cut short by its share of the last upload's time,
-		// which is not a failure of the front.
+	case cutShort:
+		// The attempt ended with its share of the last upload's time, which is
+		// not a failure of the front.
 	case !answered(fallbackErr):
 		// Neither front got through to the broker, which says nothing about
 		// this one.
@@ -139,6 +141,13 @@ func (m *Manager) markDedicatedWorked(front *DedicatedFront) {
 		m.dedicatedWorked = true
 	}
 	m.mu.Unlock()
+}
+
+// timeUp reports whether ctx is over. A network timeout set to ctx's deadline
+// can end an attempt just before ctx itself reports it, so the clock counts too.
+func timeUp(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() != nil || ok && !time.Now().Before(deadline)
 }
 
 // answered reports whether an upload that ended with err got the broker's
