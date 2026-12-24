@@ -19,6 +19,8 @@ import (
 //     when its latest event is) and the event-grain edge is hour-granular,
 //     exactly like top_applications. It serves the 24h and longer windows,
 //     and finds the 24h one's sessions through last_seen_hour, not a scan.
+//     The windows longer than telemetryRetention also read the archive that
+//     older sessions move to (see telemetryAllSessions).
 //   - The recent path (1h) takes its sessions from telemetry_sessions too,
 //     since only that table knows the heartbeats, finding them through
 //     last_seen_hour instead of a scan. Everything that counts connection
@@ -143,7 +145,7 @@ const telemetrySessionColumns = `session_id, client_id, client_ids, started_at, 
 // satisfying filter supplies expr. The rollup also keeps, per field, the
 // received_at of that supplying event (<column>_at), which is what lets two
 // partial aggregates of one session merge exactly whatever order they arrive
-// in (see telemetryRollupStatement).
+// in (see telemetrySessionMerge).
 type telemetrySessionLatestField struct {
 	column, expr, filter string
 }
@@ -186,16 +188,17 @@ var telemetrySessionOrderColumns = func() string {
 }()
 
 // telemetrySessionIPFields are the IP-level latest fields of
-// telemetry_sessions; PruneTelemetry blanks them on sessions older than the
-// raw-event retention (telemetrySessionBlankIPStatement). organization and asn
-// go with isp, which the ISP label falls back to (telemetrySessionISPLabel).
+// telemetry_sessions; no session older than the raw-event retention keeps them
+// (see PruneTelemetry). organization and asn go with isp, which the ISP label
+// falls back to (telemetrySessionISPLabel).
 var telemetrySessionIPFields = []string{"observed_client_ip", "reported_client_ip", "fallback_source_ip", "city", "isp", "organization", "asn"}
 
 // telemetrySessionBlankIPStatement clears every IP-level field, and the
-// ordering pair that supplied it, on sessions whose latest event was received
-// before $1. A blank value carries NULL ordering columns exactly as one that
-// was never reported, so a later event for the session still merges in. Rows
-// already blank are skipped, so each prune rewrites only the newly aged.
+// ordering pair that supplied it, on the sessions of telemetry_sessions whose
+// latest event was received before $1. A blank value carries NULL ordering
+// columns exactly as one that was never reported, so a later event for the
+// session still merges in. Rows already blank are skipped, so each prune
+// rewrites only the newly aged.
 var telemetrySessionBlankIPStatement = func() string {
 	var set, nonEmpty []string
 	for _, column := range telemetrySessionIPFields {
@@ -203,7 +206,7 @@ var telemetrySessionBlankIPStatement = func() string {
 		nonEmpty = append(nonEmpty, column+" <> ''")
 	}
 	return `UPDATE telemetry_sessions SET ` + strings.Join(set, ", ") +
-		` WHERE last_seen_at < $1 AND (` + strings.Join(nonEmpty, " OR ") + `)`
+		` WHERE ` + telemetrySessionsByHour + ` AND last_seen_at < $1 AND (` + strings.Join(nonEmpty, " OR ") + `)`
 }()
 
 // telemetrySessionRowsCTEWith builds the per-session accumulation over the
@@ -371,21 +374,32 @@ const telemetryRollupSessionsWhere = `WHERE last_seen_at > $1 AND last_occurred_
 const telemetryRecentSessionsWhere = `WHERE last_seen_hour > $1::timestamptz - interval '1 hour'
 		AND last_seen_at > $1 AND last_occurred_at >= $2 AND started_at <= $3`
 
+// telemetrySessionScope is what a window's sessions are read from, an item of a
+// FROM clause, and the membership predicate they are read under.
+type telemetrySessionScope struct{ from, where string }
+
+var (
+	telemetryRecentSessions = telemetrySessionScope{`telemetry_sessions`, telemetryRecentSessionsWhere}
+	telemetryRollupSessions = telemetrySessionScope{`telemetry_sessions`, telemetryRollupSessionsWhere}
+	// telemetryLongSessions serves the windows that reach back into the archive.
+	telemetryLongSessions = telemetrySessionScope{telemetryAllSessions, telemetryRollupSessionsWhere}
+)
+
 // telemetryRollupAggregateColumns are the session columns the overview and
 // relay-stats bodies read.
 const telemetryRollupAggregateColumns = `client_id, client_ids, relay_id, operating_system,
 	country, city, organization, asn, isp, last_heartbeat_at, attempted, succeeded, failed, terminal`
 
 // telemetryRollupPathCTEs is the rollup path's preamble, reading the same two
-// shapes from the tables ingestion maintains, the sessions under the given
-// membership predicate. The event-grain window edge is hour-granular: the
-// truncated start hour is included whole, as for top_applications.
-func telemetryRollupPathCTEs(sessionsWhere string) string {
+// shapes from the tables ingestion maintains, the sessions within the given
+// scope. The event-grain window edge is hour-granular: the truncated start hour
+// is included whole, as for top_applications.
+func telemetryRollupPathCTEs(sessions telemetrySessionScope) string {
 	return `WITH
 session_rows AS (
 	SELECT ` + telemetryRollupAggregateColumns + `
-	FROM telemetry_sessions
-	` + sessionsWhere + `
+	FROM ` + sessions.from + `
+	` + sessions.where + `
 ),
 event_counts AS (
 	SELECT hour, kind, k1, k2, n, s1, s2, last_at, v, v_at, v_occurred_at
@@ -397,10 +411,9 @@ event_counts AS (
 // telemetryRecentPathCTEs is the recent path's preamble, for a window short
 // enough that the rollup's hour-granular edge and whole-life session flags
 // would misstate it. The window's sessions, and with them the clients,
-// places and activity, come from telemetry_sessions under the given
-// membership predicate, because a running session may have sent nothing but
-// heartbeats in the window. What it counts of connections comes from the
-// window's stored events alone:
+// places and activity, come from telemetry_sessions within the given scope,
+// because a running session may have sent nothing but heartbeats in the window.
+// What it counts of connections comes from the window's stored events alone:
 //
 //   - a session attempted, succeeded or failed when an event in the window
 //     says so, not when it ever did, so nine sessions connected hours ago
@@ -414,7 +427,7 @@ event_counts AS (
 // The session flags are lookups, each answered from one hash of the events,
 // and not a join: Postgres expects next to no sessions to be this recent, so
 // it would join by searching all of the window's events for every one of them.
-func telemetryRecentPathCTEs(sessionsWhere string) string {
+func telemetryRecentPathCTEs(sessions telemetrySessionScope) string {
 	return `WITH ` + telemetryEventsCTE + `,
 session_rows AS (
 	SELECT client_id, client_ids, relay_id, operating_system,
@@ -423,8 +436,8 @@ session_rows AS (
 		session_id IN (SELECT session_id FROM events WHERE event = 'connection_succeeded') AS succeeded,
 		session_id IN (SELECT session_id FROM events WHERE event = 'connection_failed') AS failed,
 		terminal
-	FROM telemetry_sessions
-	` + sessionsWhere + `
+	FROM ` + sessions.from + `
+	` + sessions.where + `
 ),
 stored_counts AS (` + telemetryEventCountsSelect + `
 ),
@@ -701,25 +714,27 @@ func telemetrySessionOrder(order sessionSort) (clause string, custom bool) {
 	return expr + direction + " NULLS LAST, " + telemetrySessionDefaultOrder, true
 }
 
-// telemetrySessionPageRollupQueryFor is the same page straight off
-// telemetry_sessions under a membership predicate and in the given order. The
-// `page` CTE ranks and counts the window's sessions in one pass, holding only
-// each one's ID and sort columns, and the page's full rows are then read by
-// primary key. A separate count would read the window's sessions a second
-// time, and from disk once the table has outgrown the server's memory. No
-// index follows any sort column, so every order costs the same pass.
-func telemetrySessionPageRollupQueryFor(where, order string) string {
+// telemetrySessionPageRollupQueryFor is the same page straight off the rolled
+// up sessions within the given scope and in the given order. The `page` CTE
+// ranks and counts the window's sessions in one pass, holding only each one's
+// ID and sort columns, and the page's full rows are then read by primary key. A
+// separate count would read the window's sessions a second time, and from disk
+// once the table has outgrown the server's memory. No index follows any sort
+// column, so every order costs the same pass. The join compares last_seen_at
+// too, which tells the two rows of a session apart while it is in both tables
+// (see telemetrySessionReuniteStatementFor).
+func telemetrySessionPageRollupQueryFor(sessions telemetrySessionScope, order string) string {
 	return `WITH page AS (
-	SELECT session_id, COUNT(*) OVER () AS total_count
-	FROM telemetry_sessions
-	` + where + `
+	SELECT session_id, last_seen_at, COUNT(*) OVER () AS total_count
+	FROM ` + sessions.from + `
+	` + sessions.where + `
 	ORDER BY ` + order + `
 	LIMIT $4 OFFSET $5
 )
 SELECT ` + telemetrySessionPageColumns + `,
 	total_count
-FROM telemetry_sessions
-JOIN page USING (session_id)
+FROM ` + sessions.from + `
+JOIN page USING (session_id, last_seen_at)
 ORDER BY ` + order
 }
 
@@ -748,8 +763,8 @@ WHERE received_at > $1 AND occurred_at >= $2 AND occurred_at <= $3
 
 // telemetrySessionCountRollupQueryFor is the same empty-page fallback for the
 // rollup path.
-func telemetrySessionCountRollupQueryFor(where string) string {
-	return `SELECT COUNT(*) FROM telemetry_sessions ` + where
+func telemetrySessionCountRollupQueryFor(sessions telemetrySessionScope) string {
+	return `SELECT COUNT(*) FROM ` + sessions.from + ` ` + sessions.where
 }
 
 // telemetryRelayStatsBody aggregates the window per relay for the relays
@@ -833,15 +848,10 @@ WHERE relay_clients.active > 0`
 
 var telemetryRelayStatsEventsQuery = telemetryEventPathCTEs + telemetryRelayStatsBody
 
-// telemetryRollupStatement folds the events CTE built over `eventsFrom` into
-// the two rollup tables in ONE statement: the session rows merge into
-// telemetry_sessions and the hourly counts add into telemetry_event_counts.
-// `prefix` opens the WITH list (a flush passes its batch as the first CTE so
-// the rows it was handed are the source; the backfill passes a bare WITH and a
-// partition range). The data-modifying session CTE runs to completion whether
-// or not the main INSERT reads it.
+// telemetrySessionMerge is the DO UPDATE SET list that merges one partial
+// aggregate of a session (EXCLUDED) into another, its stored row (t).
 //
-// The session merge reproduces the per-field "latest non-empty wins" rule
+// It reproduces the per-field "latest non-empty wins" rule
 // incrementally and exactly, whatever order a session's partial aggregates
 // arrive in: every such field carries the (received_at, occurred_at) of the
 // event that supplied it (telemetrySessionOrderColumns), and the merge keeps
@@ -856,7 +866,7 @@ var telemetryRelayStatsEventsQuery = telemetryEventPathCTEs + telemetryRelayStat
 // is capped so anonymous telemetry naming fresh client IDs under one session
 // cannot grow a row without bound; beyond the cap the headline clients total
 // undercounts that session.
-func telemetryRollupStatement(prefix, eventsFrom string) string {
+var telemetrySessionMerge = func() string {
 	// later reports that the incoming side supplied the field later in event
 	// order than the stored row did (or the stored row never did); the row
 	// comparison is lexicographic, so equal receipt times fall through to
@@ -909,6 +919,17 @@ func telemetryRollupStatement(prefix, eventsFrom string) string {
 		either("failed"),
 		either("terminal"),
 	)
+	return strings.Join(sets, ",\n\t\t")
+}()
+
+// telemetryRollupStatement folds the events CTE built over `eventsFrom` into
+// the two rollup tables in ONE statement: the session rows merge into
+// telemetry_sessions and the hourly counts add into telemetry_event_counts.
+// `prefix` opens the WITH list (a flush passes its batch as the first CTE so
+// the rows it was handed are the source; the backfill passes a bare WITH and a
+// partition range). The data-modifying session CTE runs to completion whether
+// or not the main INSERT reads it.
+func telemetryRollupStatement(prefix, eventsFrom string) string {
 	columns := telemetrySessionColumns + `, last_seen_hour, ` + telemetrySessionOrderColumns
 	laterStamp := `EXCLUDED.v_at IS NOT NULL AND (c.v_at IS NULL OR (EXCLUDED.v_at, EXCLUDED.v_occurred_at) >= (c.v_at, c.v_occurred_at))`
 	return prefix + telemetryEventsCTEFrom(eventsFrom) + `, ` + telemetrySessionRollupRowsCTE + `, ` + telemetryEventCountsCTE + `,
@@ -916,7 +937,7 @@ rolled_sessions AS (
 	INSERT INTO telemetry_sessions AS t (` + columns + `)
 	SELECT ` + columns + ` FROM session_rows
 	ON CONFLICT (session_id) DO UPDATE SET
-		` + strings.Join(sets, ",\n\t\t") + `
+		` + telemetrySessionMerge + `
 	RETURNING 1
 )
 INSERT INTO telemetry_event_counts AS c (hour, kind, k1, k2, n, s1, s2, last_at, v, v_at, v_occurred_at)
@@ -961,6 +982,14 @@ func telemetryWindowArgs(now time.Time, window time.Duration) (eventArgs, sessio
 	return sessionArgs[:3], sessionArgs
 }
 
+// telemetryQueryTimeout is how long one dashboard query over a window may take.
+func telemetryQueryTimeout(window time.Duration) time.Duration {
+	if window > telemetryRetention {
+		return postgresTelemetryLongQueryTimeout
+	}
+	return postgresTelemetryQueryTimeout
+}
+
 // TelemetryOverview implements TelemetryQuerier by aggregating the window in
 // Postgres with one statement. Only per-group counts travel back to Go, so
 // response size tracks the diversity of the window, not its event count. The
@@ -970,7 +999,7 @@ func (s *PostgresTelemetrySink) TelemetryOverview(now time.Time, window time.Dur
 	if err := s.flush(); err != nil {
 		slog.Error("could not flush telemetry before read", "error", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), postgresTelemetryQueryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), telemetryQueryTimeout(window))
 	defer cancel()
 	_, sessionArgs := telemetryWindowArgs(now, window)
 
@@ -1018,7 +1047,7 @@ func (s *PostgresTelemetrySink) TelemetryOverview(now time.Time, window time.Dur
 
 // TelemetrySessions implements TelemetryQuerier with LIMIT/OFFSET pagination.
 // In the default order the page query ranks sessions with a payload-free scan
-// (or, on the rollup path, straight off telemetry_sessions), aggregates only
+// (or, on the rollup path, straight off the rolled up sessions), aggregates only
 // the requested page,
 // and carries the window's total session count inline, so the common case
 // runs a single statement; only an empty page falls back to a standalone
@@ -1027,7 +1056,7 @@ func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Dur
 	if err := s.flush(); err != nil {
 		slog.Error("could not flush telemetry before read", "error", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), postgresTelemetryQueryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), telemetryQueryTimeout(window))
 	defer cancel()
 	eventArgs, _ := telemetryWindowArgs(now, window)
 
@@ -1036,8 +1065,8 @@ func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Dur
 	if custom {
 		pageQuery = telemetrySessionPageSortedEventsQueryFor(orderBy)
 	}
-	if where, ok := s.rollupSessionsWhere(now, window); ok {
-		pageQuery, countQuery = telemetrySessionPageRollupQueryFor(where, orderBy), telemetrySessionCountRollupQueryFor(where)
+	if sessions, ok := s.rollupSessions(now, window); ok {
+		pageQuery, countQuery = telemetrySessionPageRollupQueryFor(sessions, orderBy), telemetrySessionCountRollupQueryFor(sessions)
 	}
 	page, total, err := s.queryTelemetrySessionPage(ctx, pageQuery, eventArgs, now, limit, offset)
 	if err != nil {
@@ -1063,7 +1092,7 @@ func (s *PostgresTelemetrySink) TelemetryRelayStats(now time.Time, window time.D
 	if err := s.flush(); err != nil {
 		slog.Error("could not flush telemetry before read", "error", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), postgresTelemetryQueryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), telemetryQueryTimeout(window))
 	defer cancel()
 	_, sessionArgs := telemetryWindowArgs(now, window)
 	if registeredIDs == nil {

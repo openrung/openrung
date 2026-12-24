@@ -396,8 +396,8 @@ func TestPostgresTelemetrySinkRepairsSessionHours(t *testing.T) {
 		t.Fatalf("7d sessions = %d of %d, %v", len(sessions), total, err)
 	}
 	// The 24h window goes through the repaired column from the start.
-	if where, ok := reopened.rollupSessionsWhere(now, 24*time.Hour); !ok || where != telemetryRecentSessionsWhere {
-		t.Fatalf("24h window is served with %q (ok=%t) after a start", where, ok)
+	if sessions, ok := reopened.rollupSessions(now, 24*time.Hour); !ok || sessions != telemetryRecentSessions {
+		t.Fatalf("24h window is served from %+v (ok=%t) after a start", sessions, ok)
 	}
 	if sessions, total, err = reopened.TelemetrySessions(now, 24*time.Hour, 0, 10, sessionSort{}); err != nil || total != 2 ||
 		sessions[0].SessionID != "session-live" || sessions[1].SessionID != "session-day" {
@@ -518,6 +518,23 @@ func TestPostgresTelemetrySinkPendingCapDropsOldest(t *testing.T) {
 	}
 	if sink.pending[0].record.Event.EventID != "event-1" {
 		t.Fatalf("expected oldest record dropped first, got %q", sink.pending[0].record.Event.EventID)
+	}
+}
+
+// TestPostgresTelemetrySinkWriteKeepsPendingCap pins that the cap holds while no
+// flush runs, as when one is waiting for a locked table.
+func TestPostgresTelemetrySinkWriteKeepsPendingCap(t *testing.T) {
+	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
+	record := validTelemetryRecord(now, "event-0")
+	size := telemetryRecordSize(record)
+	sink := &PostgresTelemetrySink{now: func() time.Time { return now }, pendingLimit: 3 * size}
+	for i := range 5 {
+		if err := sink.WriteTelemetry(context.Background(), []TelemetryRecord{validTelemetryRecord(now, fmt.Sprintf("event-%d", i))}); err != nil {
+			t.Fatalf("write telemetry: %v", err)
+		}
+	}
+	if len(sink.pending) != 3 || sink.pendingBytes != 3*size || sink.pending[0].record.Event.EventID != "event-2" {
+		t.Fatalf("pending = %d records, %d bytes, from %q; want the latest 3 in %d bytes", len(sink.pending), sink.pendingBytes, sink.pending[0].record.Event.EventID, 3*size)
 	}
 }
 
@@ -774,7 +791,7 @@ func cleanupPostgresTelemetry(t *testing.T, sink *PostgresTelemetrySink) {
 	if _, err := sink.pool.Exec(context.Background(), `TRUNCATE telemetry_events`); err != nil {
 		t.Fatalf("cleanup telemetry events: %v", err)
 	}
-	if _, err := sink.pool.Exec(context.Background(), `TRUNCATE telemetry_app_counts, telemetry_sessions, telemetry_event_counts`); err != nil {
+	if _, err := sink.pool.Exec(context.Background(), `TRUNCATE telemetry_app_counts, telemetry_sessions, telemetry_sessions_archive, telemetry_event_counts`); err != nil {
 		t.Fatalf("cleanup telemetry rollups: %v", err)
 	}
 	sink.mu.Lock()
