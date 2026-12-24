@@ -568,8 +568,8 @@ func (s *PostgresTelemetrySink) TelemetryRecords(since time.Time) []TelemetryRec
 
 // telemetryOperationalStatsQueryFor computes the status counters in Postgres:
 // $1 is the partition-pruning receipt bound, $2 and $3 the window, $4 the
-// heartbeat threshold for an active session. Only envelope columns are read;
-// the payload never leaves the table.
+// heartbeat threshold for an active session, which may lie before the window.
+// Only envelope columns are read; the payload never leaves the table.
 //
 // Starts, failures and the clients that sent any stored event come from the
 // window's events, as BuildOperationalTelemetryStats counts them: a failure is
@@ -589,9 +589,9 @@ func (s *PostgresTelemetrySink) TelemetryRecords(since time.Time) []TelemetryRec
 // hour before the latest heartbeat a row has seen; without it the table is
 // scanned (see sessionHourCovers).
 func telemetryOperationalStatsQueryFor(byHour bool) string {
-	recent := `last_heartbeat_at > $2`
+	recent := `last_heartbeat_at > LEAST($2::timestamptz, $4::timestamptz)`
 	if byHour {
-		recent = `last_seen_hour > $2::timestamptz - interval '1 hour' AND ` + recent
+		recent = `last_seen_hour > LEAST($2::timestamptz, $4::timestamptz) - interval '1 hour' AND ` + recent
 	}
 	return `
 WITH events AS (
@@ -609,6 +609,7 @@ WITH events AS (
 	SELECT client_id FROM events
 	UNION
 	SELECT c FROM recent CROSS JOIN LATERAL unnest(recent.client_ids) AS c
+	WHERE recent.last_heartbeat_at > $2
 )
 SELECT
 	(SELECT COUNT(*) FROM clients WHERE client_id <> ''),
@@ -631,7 +632,7 @@ func (s *PostgresTelemetrySink) OperationalTelemetryStats(now time.Time, window 
 	var stats OperationalTelemetryStats
 	// The extra hour on the receipt bound mirrors maxTelemetryFutureSkew, as
 	// in TelemetryRecords.
-	err := s.pool.QueryRow(ctx, telemetryOperationalStatsQueryFor(s.sessionHourCovers(since)),
+	err := s.pool.QueryRow(ctx, telemetryOperationalStatsQueryFor(s.sessionHourCovers(operationalSince(now, window))),
 		since.Add(-maxTelemetryFutureSkew), since, now, now.Add(-activeSessionTimeout),
 	).Scan(&stats.ClientsSeen, &stats.SessionsStarted, &stats.Failures, &stats.ActiveClients, &stats.ActiveSessions)
 	if err != nil {

@@ -243,13 +243,15 @@ func TestPostgresTelemetrySinkOperationalStatsReadSessionState(t *testing.T) {
 		heartbeat(-time.Minute, -time.Minute, "resumed", "s-resumed"),
 		// Queued on the device and delivered late: seen and active by receipt.
 		heartbeat(-time.Minute, -20*time.Minute, "delayed", "s-delayed"),
-		// The latest heartbeat arrived before the window: not seen.
-		heartbeat(-6*time.Minute, -6*time.Minute, "quiet", "s-quiet"),
+		// The latest heartbeat arrived before the window: not seen, and active
+		// only within the active timeout.
+		heartbeat(-6*time.Minute, -6*time.Minute, "between", "s-between"),
+		heartbeat(-8*time.Minute, -8*time.Minute, "quiet", "s-quiet"),
 	}
 	if err := sink.WriteTelemetry(context.Background(), records); err != nil {
 		t.Fatalf("write telemetry: %v", err)
 	}
-	want := OperationalTelemetryStats{ClientsSeen: 2, ActiveClients: 1, ActiveSessions: 1}
+	want := OperationalTelemetryStats{ClientsSeen: 2, ActiveClients: 2, ActiveSessions: 2}
 	if got, err := sink.OperationalTelemetryStats(now, window); err != nil || got != want {
 		t.Fatalf("stats = %+v, %v, want %+v", got, err, want)
 	}
