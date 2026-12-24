@@ -417,8 +417,8 @@ func listenEchoAt(t *testing.T, addr string) (string, error) {
 	return listener.Addr().String(), nil
 }
 
-// waitForRoute waits for the relay's access log to record hostPort routed to
-// outbound at least n times. xray writes ">>" for the default outbound and
+// waitForRoute waits for the relay's access log to record hostPort, TCP or UDP,
+// routed to outbound at least n times. xray writes ">>" for the default outbound and
 // "->" for one a routing rule chose.
 func waitForRoute(relay *e2eRelay, hostPort, outbound string, n int) bool {
 	deadline := time.Now().Add(3 * time.Second)
@@ -426,7 +426,7 @@ func waitForRoute(relay *e2eRelay, hostPort, outbound string, n int) bool {
 		log := relay.log.String()
 		count := 0
 		for _, arrow := range []string{">>", "->"} {
-			count += strings.Count(log, fmt.Sprintf("tcp:%s [%s %s %s]", hostPort, XrayInboundTag, arrow, outbound))
+			count += strings.Count(log, fmt.Sprintf(":%s [%s %s %s]", hostPort, XrayInboundTag, arrow, outbound))
 		}
 		if count >= n {
 			return true
@@ -485,10 +485,20 @@ func TestEgressGuardChecksEveryUDPPacket(t *testing.T) {
 			t.Fatalf("open a UDP session through the client: %v", err)
 		}
 		defer session.Close()
-		for _, destination := range append([]string{"192.0.2.1:9"}, local...) {
+		send := func(destination string) {
 			if _, err := session.WriteTo([]byte(destination), M.ParseSocksaddr(destination)); err != nil {
 				t.Fatalf("send to %s: %v", destination, err)
 			}
+		}
+		// The session has to be open on the direct outbound first: only then
+		// does a packet that does not arrive show that outbound's own check.
+		const first = "192.0.2.1:9"
+		send(first)
+		if !waitForRoute(relay, first, "direct", 1) {
+			t.Fatalf("guard %v: the UDP session was not routed direct; relay log:\n%s", guard, relay.log)
+		}
+		for _, destination := range local {
+			send(destination)
 		}
 
 		var want []string
