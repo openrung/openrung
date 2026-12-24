@@ -297,8 +297,7 @@ func TestDedicatedFrontRefusalWithoutTimeForTheWinnerDeletesNothing(t *testing.T
 // A batch both fronts refuse is deleted, alone: the queue behind it drains,
 // and the dedicated front stays in use.
 func TestBatchRefusedByBothFrontsIsDeletedAlone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r := newFrontRig(t, true, newTestFront())
+	onBothQueues(t, func(t *testing.T, r *frontRig) {
 		refuseBad := func(_ context.Context, events []Event) (int, error) {
 			if events[0].Event == "bad" {
 				return 400, nil
@@ -307,12 +306,18 @@ func TestBatchRefusedByBothFrontsIsDeletedAlone(t *testing.T) {
 		}
 		r.set(dedicatedHost, refuseBad)
 		r.set(winnerHost, refuseBad)
-		r.Record("bad", "", nil, nil)
-		r.begin(t) // another session, so another batch
+		// Fill the first batch so the good event starts a new one on either queue.
+		for range uploadBatchSize {
+			r.Record("bad", "", nil, nil)
+		}
 		r.Record("good", "", nil, nil)
 
-		if err := r.Flush(t.Context()); !errors.Is(err, ErrBatchRejected) {
+		err := r.Flush(t.Context())
+		if httpStatus(err) != 400 {
 			t.Fatalf("flush = %v, want the refusal", err)
+		}
+		if r.store != nil && !errors.Is(err, ErrBatchRejected) {
+			t.Fatalf("outbox lost ErrBatchRejected: %v", err)
 		}
 		r.expectTried(t, "refused batch", dedicatedHost, winnerHost)
 		if r.pending() != 1 {
@@ -324,6 +329,26 @@ func TestBatchRefusedByBothFrontsIsDeletedAlone(t *testing.T) {
 		r.expectTried(t, "batch behind it", dedicatedHost)
 		if !slices.Equal(r.delivered[dedicatedHost], []string{"good"}) || r.pending() != 0 {
 			t.Fatalf("delivered = %v with %d left", r.delivered[dedicatedHost], r.pending())
+		}
+	})
+}
+
+// A rejected heartbeat may itself be at fault. Retry its queued events alone.
+func TestRefusedHeartbeatKeepsQueuedEvents(t *testing.T) {
+	onBothQueues(t, func(t *testing.T, r *frontRig) {
+		r.set(dedicatedHost, status(400))
+		r.set(winnerHost, status(400))
+		r.Record("queued", "", nil, nil)
+		if err := r.Heartbeat(t.Context()); httpStatus(err) != 400 {
+			t.Fatalf("heartbeat = %v, want the refusal", err)
+		}
+		r.expectTried(t, "refused heartbeat", dedicatedHost, winnerHost)
+		r.set(dedicatedHost, nil)
+		if err := r.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.delivered[dedicatedHost]; !slices.Equal(got, []string{"queued"}) {
+			t.Fatalf("delivered = %v, want only the queued event", got)
 		}
 	})
 }

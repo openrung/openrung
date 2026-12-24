@@ -479,6 +479,11 @@ func (m *Manager) drain(ctx context.Context, upload uploader) error {
 			return nil
 		}
 		if err := upload.sendEvents(ctx, batch); err != nil {
+			// Match the disk outbox: a permanent refusal from the discovery
+			// front discards just this batch and still reaches the caller.
+			if refused(err) {
+				m.removeSent(batch)
+			}
 			return err
 		}
 		m.removeSent(batch)
