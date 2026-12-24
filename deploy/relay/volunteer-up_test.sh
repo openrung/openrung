@@ -378,6 +378,19 @@ esac
 SCRIPT
             exit 0
         fi
+        # A name to check (-print-label -label NAME): accepted names are
+        # printed back. An image from before Chinese names knows both flags
+        # but prints a random name.
+        if [ "$#" -eq 7 ] \
+            && [ "$1 $2 $3 $5 $6" = '--rm --entrypoint /usr/local/bin/relay -print-label -label' ]; then
+            case "$label_scenario" in
+                ok) printf '%s\n' "$7" ;;
+                rejected) exit 2 ;;
+                ascii-only) printf 'amber-alpaca\n' ;;
+                *) echo "unknown label scenario: $label_scenario" >&2; exit 2 ;;
+            esac
+            exit 0
+        fi
         if [ "$#" -ne 5 ] \
             || [ "$1" != --rm ] \
             || [ "$2" != --entrypoint ] \
@@ -1003,6 +1016,59 @@ test_first_run_honors_explicit_label() {
     else
         fail "explicit label: the final line does not thank the volunteer by relay name"
     fi
+}
+
+test_first_run_honors_chinese_label() {
+    reset_simulation
+    rm -f "$CONTAINERS/openrung-relay" "$ENV_FILE"
+    run_volunteer_up_first_run ok OPENRUNG_LABEL=自由中继-1
+    if [ "$RUN_RC" -eq 0 ] \
+        && grep -qxF 'OPENRUNG_LABEL=自由中继-1' "$ENV_FILE" \
+        && tail -n 1 "$OUTPUT" | grep -qF "thank you for running '自由中继-1'"; then
+        pass
+    else
+        fail "Chinese label: OPENRUNG_LABEL was not written verbatim (exit $RUN_RC)"
+    fi
+    assert_candidate_is_live "Chinese label"
+}
+
+test_chinese_label_the_image_refuses_is_not_saved() {
+    for refusal in rejected ascii-only; do
+        reset_simulation
+        rm -f "$CONTAINERS/openrung-relay" "$ENV_FILE"
+        run_volunteer_up_first_run ok OPENRUNG_LABEL=自由中继 "SIM_LABEL_SCENARIO=$refusal"
+        assert_nonzero "$RUN_RC" "$refusal Chinese label, first run"
+        if [ ! -e "$ENV_FILE" ] && grep -q 'does not accept the name' "$OUTPUT"; then
+            pass
+        else
+            fail "$refusal Chinese label, first run: the name was saved or not explained"
+        fi
+
+        reset_simulation
+        write_env
+        run_volunteer_up ok OPENRUNG_LABEL=自由中继 "SIM_LABEL_SCENARIO=$refusal"
+        assert_nonzero "$RUN_RC" "$refusal Chinese label, unnamed env"
+        assert_prior_is_live "$refusal Chinese label, unnamed env"
+        if grep -q '^OPENRUNG_LABEL=' "$ENV_FILE"; then
+            fail "$refusal Chinese label, unnamed env: the name was saved"
+        else
+            pass
+        fi
+    done
+}
+
+test_label_with_whitespace_is_refused_before_mutation() {
+    newline_label=$(printf '自由\nOPENRUNG_FOUNDATION_TOKEN=x')
+    trailing_newline_label='自由
+'
+    for bad_label in "$newline_label" "$trailing_newline_label" '自由 中继' '自由$(id)'; do
+        reset_simulation
+        write_env
+        run_volunteer_up ok "OPENRUNG_LABEL=$bad_label"
+        assert_nonzero "$RUN_RC" "label '$bad_label'"
+        assert_no_mutating_docker_calls "label '$bad_label'"
+        assert_prior_is_live "label '$bad_label'"
+    done
 }
 
 contact_in_env() {
@@ -2062,6 +2128,9 @@ test_overlong_label_is_refused_before_mutation
 test_first_run_generates_label_and_promotes
 test_first_run_falls_back_for_flagless_image
 test_first_run_honors_explicit_label
+test_first_run_honors_chinese_label
+test_chinese_label_the_image_refuses_is_not_saved
+test_label_with_whitespace_is_refused_before_mutation
 test_contact_prompt_stores_typed_answer
 test_contact_prompt_enter_confirms_suggestion
 test_contact_prompt_typed_answer_replaces_suggestion

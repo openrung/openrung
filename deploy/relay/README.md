@@ -214,8 +214,9 @@ the public IPv4 address, mints a stable `OPENRUNG_IDENTITY_SEED` once, and
 verifies the relay registers before declaring success. The first run also
 names the relay with a generated adjective-noun name in the fleet style (the
 name is public in the relay directory); to choose your own, pass
-`OPENRUNG_LABEL` in the one-line command as shown below (letters, digits,
-`.`, `_`, `-`; at most 63 characters — the relay's own label rules). The
+`OPENRUNG_LABEL` in the one-line command as shown below (English letters,
+digits, Chinese characters, `.`, `_`, `-`; at most 63 characters — the relay's
+own label rules). The
 only question is on the first run with a terminal attached: an optional contact
 email (`OPENRUNG_OPERATOR_CONTACT`), read from the terminal device because
 standard input is the script under `curl | sh`. Enter skips it, or accepts a

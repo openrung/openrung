@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/openrung/openrung/brokerapi"
@@ -615,9 +616,12 @@ var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 const MaxLabelLength = 63
 
 // NormalizeLabel trims and validates an operator-supplied relay label. An empty
-// label is allowed and returns "". Labels are restricted to a safe slug charset
-// (letters, digits, hyphen, underscore, period) so they are safe to render in
-// the admin dashboard and reusable as host/instance names.
+// label is allowed and returns "". Labels are restricted to ASCII letters,
+// digits, hyphen, underscore, period and Chinese characters: nothing that
+// markup, a shell or a terminal acts on, and no letters of other scripts that
+// look like ASCII ones, which would let one relay copy another's name. For the
+// same reason Chinese characters means the unified ideographs only, without the
+// compatibility forms and radicals that look identical to them.
 func NormalizeLabel(label string) (string, error) {
 	label = strings.TrimSpace(label)
 	if label == "" {
@@ -629,8 +633,9 @@ func NormalizeLabel(label string) (string, error) {
 	for _, r := range label {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		case unicode.Is(unicode.Unified_Ideograph, r):
 		default:
-			return "", errors.New("label may only contain letters, digits, hyphen (-), underscore (_), and period (.)")
+			return "", errors.New("label may only contain English letters, digits, Chinese characters, hyphen (-), underscore (_), and period (.)")
 		}
 	}
 	return label, nil

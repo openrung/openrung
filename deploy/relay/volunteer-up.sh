@@ -27,10 +27,10 @@
 #                         (skips auto-detection; required on the first run when
 #                         detection is unavailable)
 #   OPENRUNG_LABEL        relay name shown in the public relay directory
-#                         (letters, digits, '.', '_', '-'; at most 63
-#                         characters — the relay's own label rules); when
-#                         unset, the first run generates a random
-#                         adjective-noun name in the fleet style. A re-run
+#                         (English letters, digits, Chinese characters,
+#                         '.', '_', '-'; at most 63 characters — the relay's
+#                         own label rules); when unset, the first run generates
+#                         a random adjective-noun name in the fleet style. A re-run
 #                         against an env file that has no name pins one the
 #                         same way, so relays set up before naming existed
 #                         stop changing their dashboard name on every restart.
@@ -228,7 +228,7 @@ random_label() {
     # name and exits: no network, no config, no privileged port.
     rl_label="$(docker run --rm --entrypoint /usr/local/bin/relay "$IMAGE" -print-label 2>/dev/null)" || rl_label=""
     rl_label="$(printf '%s' "$rl_label" | tr -d '\r\n')"
-    if validate_label "$rl_label"; then
+    if [ -n "$rl_label" ] && validate_label "$rl_label"; then
         printf '%s' "$rl_label"
         return 0
     fi
@@ -239,15 +239,37 @@ random_label() {
     printf 'relay-%s' "$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 }
 
-# Mirrors the relay binary's own label rules (relay.NormalizeLabel,
-# internal/relay/types.go): slug charset, at most 63 characters. The label is
-# ASCII-only after the charset check, so ${#...} counts characters exactly.
-# Enforcing the limit here matters because the relay exits at startup on an
-# invalid label: a bad value persisted into relay.env would crash-loop every
-# later run until someone edits the file by hand.
+# Mirrors the ASCII part of the relay binary's own label rules
+# (relay.NormalizeLabel, internal/relay/types.go): slug charset, at most 63
+# characters. An ASCII-only label is decided here, where ${#...} counts
+# characters exactly. In any other label only the ASCII bytes are checked (so no
+# whitespace or control character passes); choose_label asks the relay image
+# about the rest. Enforcing the rules matters because the relay exits at startup
+# on an invalid label: a bad value persisted into relay.env would crash-loop
+# every later run until someone edits the file by hand.
 validate_label() { # label
-    case "$1" in '' | *[!A-Za-z0-9._-]*) return 1 ;; esac
+    # The trailing x keeps the command substitution from dropping a newline.
+    vl_ascii="$(printf '%sx' "$1" | LC_ALL=C tr -d '\200-\377')"
+    case "$vl_ascii" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+    [ "$vl_ascii" = "${1}x" ] || return 0
     [ "${#1}" -le 63 ]
+}
+
+# Sets LABEL to the operator's OPENRUNG_LABEL, or to a generated name. A name
+# with non-ASCII characters is taken only when the relay image, already pulled,
+# prints it back: an image that does not know such names prints a random one
+# instead, and running it with this name would crash-loop.
+choose_label() {
+    LABEL="${OPENRUNG_LABEL:-}"
+    if [ -z "$LABEL" ]; then
+        LABEL="$(random_label)"
+        [ -n "$LABEL" ] || die "could not generate a relay name"
+        return 0
+    fi
+    [ "$(printf '%s' "$LABEL" | LC_ALL=C tr -d '\200-\377')" != "$LABEL" ] || return 0
+    cl_accepted="$(docker run --rm --entrypoint /usr/local/bin/relay "$IMAGE" -print-label -label "$LABEL" 2>/dev/null)" || cl_accepted=""
+    [ "$cl_accepted" = "$LABEL" ] \
+        || die "the relay image does not accept the name '$LABEL': $LABEL_RULES. Relay images from before Chinese names accept only the ASCII ones"
 }
 
 # Mirrors the broker's rule (relay.NormalizeOperatorContact,
@@ -1177,6 +1199,7 @@ main() {
     DASHBOARD="${OPENRUNG_DASHBOARD:-1}"
     case "$DASHBOARD" in 0 | 1) ;; *) die "OPENRUNG_DASHBOARD must be 0 or 1" ;; esac
     SYSTEMD_UNIT_DIR=/etc/systemd/system
+    LABEL_RULES="use only English letters, digits, Chinese characters, '.', '_', '-', and at most 63 characters"
     CONTAINER=openrung-relay
     OLD_CONTAINER=openrung-relay-old
     NEW_CONTAINER=openrung-relay-new
@@ -1196,7 +1219,7 @@ main() {
     case "$IMAGE" in *[!A-Za-z0-9:/@._-]* | '') die "OPENRUNG_IMAGE contains unexpected characters" ;; esac
     if [ -n "${OPENRUNG_LABEL:-}" ]; then
         validate_label "$OPENRUNG_LABEL" \
-            || die "OPENRUNG_LABEL may use only letters, digits, '.', '_', '-', and at most 63 characters (the relay refuses longer labels at startup)"
+            || die "OPENRUNG_LABEL is not a valid relay name: $LABEL_RULES"
     fi
     if [ -n "${OPENRUNG_OPERATOR_CONTACT:-}" ]; then
         validate_contact "$OPENRUNG_OPERATOR_CONTACT" \
@@ -1286,7 +1309,7 @@ main() {
     open_host_firewall
     tune_tcp
 
-    # Pull before naming: random_label asks this image for the name, and the
+    # Pull before naming: choose_label asks this image for the name, and the
     # env file written below must record whatever it returns.
     run_step "pulling $IMAGE" docker pull "$IMAGE" \
         || die "could not pull $IMAGE"
@@ -1301,11 +1324,7 @@ main() {
         # semantics and never rewrites the identity lines above it.
         effective_label="$(sed -n 's/^OPENRUNG_LABEL=//p' "$ENV_FILE" | tail -1)" || effective_label=""
         if [ -z "$effective_label" ]; then
-            LABEL="${OPENRUNG_LABEL:-}"
-            if [ -z "$LABEL" ]; then
-                LABEL="$(random_label)"
-                [ -n "$LABEL" ] || die "could not generate a relay name"
-            fi
+            choose_label
             append_env "OPENRUNG_LABEL=$LABEL"
             log "pinned relay name '${LABEL}' into $ENV_FILE (this relay was unnamed; its dashboard name changed on every restart)"
         elif [ -n "${OPENRUNG_LABEL:-}" ]; then
@@ -1339,11 +1358,7 @@ main() {
             case "$PUBLIC_HOST" in *[!A-Za-z0-9.:-]* | '') die "OPENRUNG_PUBLIC_HOST contains unexpected characters" ;; esac
         fi
 
-        LABEL="${OPENRUNG_LABEL:-}"
-        if [ -z "$LABEL" ]; then
-            LABEL="$(random_label)"
-            [ -n "$LABEL" ] || die "could not generate a relay name"
-        fi
+        choose_label
 
         umask 077
         install -d -m 700 "${ENV_FILE%/*}"
