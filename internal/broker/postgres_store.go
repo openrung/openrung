@@ -942,8 +942,8 @@ func (s *PostgresStore) Prune(now time.Time) ([]relay.Descriptor, error) {
 // RecordRelayTelemetry buffers the ranking-relevant events of one upload;
 // the flush loop writes the buffer every relayTelemetryFlushInterval as one
 // pipelined batch. An upload therefore never waits on Postgres, and a write
-// that fails is retried by the next flush instead of failing the upload. A
-// connected client sends a heartbeat a minute, so writing each one in its own
+// that fails is retried by the next flush instead of failing the upload. Every
+// connected client keeps sending heartbeats, so writing each one in its own
 // transaction made the commit rate track the number of connected clients.
 //
 // The statements carry their own event times and merge by them, so the order

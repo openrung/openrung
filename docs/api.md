@@ -139,7 +139,7 @@ network attributes, geo/ISP metadata when available, and session/connection
 durations. They bypass the durable client outbox so a delayed retry cannot make
 an ended session appear active. Each heartbeat request also carries queued
 ordinary telemetry when available. The broker considers a session active for
-150 seconds after its latest received heartbeat unless a terminal event has
+450 seconds after its latest received heartbeat unless a terminal event has
 arrived. The Postgres telemetry store does not keep heartbeats as events: each
 one updates its session's row in the dashboard rollup (latest receipt,
 durations, traffic counters and attributes) and its relay's hourly counts, and
