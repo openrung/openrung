@@ -10,7 +10,7 @@ import (
 // brokerFrontsVectorsVersion pins the version of
 // contract/vectors/broker_fronts.json this suite expects; see the note on
 // classificationVectorsVersion in the clienttelemetry package.
-const brokerFrontsVectorsVersion = 3
+const brokerFrontsVectorsVersion = 4
 
 type brokerFrontVectors struct {
 	DefaultOrder []string `json:"default_order"`

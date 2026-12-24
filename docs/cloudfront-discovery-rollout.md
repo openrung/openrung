@@ -2,7 +2,7 @@
 
 The shared discovery attempt order is:
 
-1. CloudFront (`https://d2r7mdpyevvs1m.cloudfront.net/`) without SNI, retaining
+1. CloudFront (`https://d3f4s4oto38tve.cloudfront.net/`) without SNI, retaining
    exact distribution hostname verification.
 2. Azure (`https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/`) with normal SNI
    and exact endpoint hostname verification.

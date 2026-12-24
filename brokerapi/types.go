@@ -13,7 +13,7 @@ import (
 
 const (
 	cloudflareBrokerHost = "broker.openrung.org"
-	cloudFrontBrokerHost = "d2r7mdpyevvs1m.cloudfront.net"
+	cloudFrontBrokerHost = "d3f4s4oto38tve.cloudfront.net"
 	// The endpoint prefix is deliberately generic. Suppressing SNI keeps this
 	// name out of the ClientHello, but the client still resolves it over
 	// ordinary cleartext DNS, so the name is the one part of this front a
