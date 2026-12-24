@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"openrung/internal/relay"
 	"openrung/internal/relayruntime/engine"
 )
@@ -257,6 +259,27 @@ func TestRenderDashboard(t *testing.T) {
 	// A terminal too narrow for the mark drops it rather than wrapping it.
 	if narrow := renderDashboard(online_, nil, now, 40, palette{}); strings.Contains(narrow, "___") {
 		t.Errorf("narrow dashboard kept the mark:\n%s", narrow)
+	}
+}
+
+// The name's width limit is what keeps its line, with the longest state behind
+// it, inside an 80-column terminal, whichever characters the name uses.
+func TestWidestRelayNameFitsTheTerminal(t *testing.T) {
+	for _, name := range []string{strings.Repeat("a", relay.MaxLabelWidth), strings.Repeat("中", relay.MaxLabelWidth/2) + "a"} {
+		if _, err := relay.NormalizeLabel(name); err != nil {
+			t.Fatalf("NormalizeLabel(%q): %v", name, err)
+		}
+		now := time.Now()
+		status := relayStatus{WrittenAt: now, StartedAt: now, Phase: engine.PhaseRetrying, Label: name, LastError: "public endpoint unreachable"}
+		got := renderDashboard(status, nil, now, 80, palette{})
+		if !strings.Contains(got, name+"  ○ port closed") {
+			t.Errorf("dashboard lacks the name %q and its state:\n%s", name, got)
+		}
+		for _, line := range strings.Split(got, "\n") {
+			if width := lipgloss.Width(line); width > 80 {
+				t.Errorf("line is %d columns wide: %q", width, line)
+			}
+		}
 	}
 }
 

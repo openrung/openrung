@@ -11,7 +11,11 @@ func TestNormalizeLabelValid(t *testing.T) {
 		{"  spaced-out  ", "spaced-out"},
 		{"", ""},
 		{"Relay_01.tokyo", "Relay_01.tokyo"},
-		{strings.Repeat("a", MaxLabelLength), strings.Repeat("a", MaxLabelLength)},
+		{strings.Repeat("a", MaxLabelWidth), strings.Repeat("a", MaxLabelWidth)},
+		{" 自由中继-01 ", "自由中继-01"},
+		{"開放網路", "開放網路"},
+		{"𠮷", "𠮷"},
+		{strings.Repeat("中", 31) + "a", strings.Repeat("中", 31) + "a"},
 	}
 	for _, c := range cases {
 		got, err := NormalizeLabel(c.in)
@@ -32,7 +36,22 @@ func TestNormalizeLabelRejectsUnsafe(t *testing.T) {
 		"emoji😀",
 		`quote"`,
 		"semi;colon",
-		strings.Repeat("a", MaxLabelLength+1),
+		strings.Repeat("a", MaxLabelWidth+1),
+		strings.Repeat("中", 32),
+		strings.Repeat("中", 31) + "ab",
+		"自由 中继",
+		"自由　中继",
+		"自由\n中继",
+		"自由\u200b中继",
+		"自由\u202e中继",
+		"自由。",
+		"<自由>",
+		"\xe4\xb8",
+		// Look-alikes: Cyrillic a, fullwidth A, compatibility 金, radical 人.
+		"h\u0430ppy-hippo",
+		"\uff21",
+		"\uf90a",
+		"\u2f08",
 	}
 	for _, in := range cases {
 		if _, err := NormalizeLabel(in); err == nil {

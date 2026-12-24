@@ -882,3 +882,17 @@ func TestAccessHostFlagMapsOntoEngineConfig(t *testing.T) {
 		t.Fatalf("OPENRUNG_ACCESS_HOST not passed through: %q, %v", cfg.AccessHost, err)
 	}
 }
+
+// volunteer-up.sh relies on both halves: a name printed back is one this binary
+// starts with, and a refused one is never printed.
+func TestLabelToPrint(t *testing.T) {
+	if got, err := labelToPrint("自由中继-1"); err != nil || got != "自由中继-1" {
+		t.Errorf("labelToPrint of a valid name = %q, %v", got, err)
+	}
+	if got, err := labelToPrint("自由 中继"); err == nil || got != "" {
+		t.Errorf("labelToPrint of an invalid name = %q, %v; want an error", got, err)
+	}
+	if got, err := labelToPrint(""); err != nil || got == "" {
+		t.Errorf("labelToPrint without a name = %q, %v; want a generated one", got, err)
+	}
+}

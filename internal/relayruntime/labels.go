@@ -14,10 +14,11 @@ import (
 // startup, and the provisioning helpers must name a cloud VM before any relay
 // exists. Sharing this file is what keeps those two paths from drifting apart.
 //
-// Keep both lists lowercase and within the safe label charset (see
-// relay.NormalizeLabel). The lists are intentionally large so the
-// adjective-noun namespace is wide and accidental collisions between
-// independently named relays stay unlikely.
+// Keep both lists lowercase ASCII, within the slug part of the label charset
+// (see relay.NormalizeLabel): the provisioning helpers also use these names for
+// hosts. The lists are intentionally large so the adjective-noun namespace is
+// wide and accidental collisions between independently named relays stay
+// unlikely.
 
 //go:embed label_adjectives.txt
 var labelAdjectivesRaw string

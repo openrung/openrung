@@ -296,10 +296,16 @@ func TestRegisterDefaultsTransportDirect(t *testing.T) {
 }
 
 func TestRegisterStoresAndReturnsLabel(t *testing.T) {
+	for _, label := range []string{"happy-hippo", "自由中继-01"} {
+		t.Run(label, func(t *testing.T) { testRegisterStoresAndReturnsLabel(t, label) })
+	}
+}
+
+func testRegisterStoresAndReturnsLabel(t *testing.T, label string) {
 	server := NewServer(NewStore(), Config{SigningSeed: testSigningSeed()})
 
 	req := validRegisterRequest()
-	req.Label = "happy-hippo"
+	req.Label = label
 	body, _ := json.Marshal(req)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/v1/relays/register", bytes.NewReader(body)))
@@ -310,13 +316,13 @@ func TestRegisterStoresAndReturnsLabel(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &desc); err != nil {
 		t.Fatalf("decode descriptor: %v", err)
 	}
-	if desc.Label != "happy-hippo" {
-		t.Fatalf("expected label happy-hippo, got %q", desc.Label)
+	if desc.Label != label {
+		t.Fatalf("expected label %s, got %q", label, desc.Label)
 	}
 
 	listRecorder := httptest.NewRecorder()
 	server.ServeHTTP(listRecorder, httptest.NewRequest(http.MethodGet, "/api/v1/relays", nil))
-	if !strings.Contains(listRecorder.Body.String(), `"label":"happy-hippo"`) {
+	if !strings.Contains(listRecorder.Body.String(), `"label":"`+label+`"`) {
 		t.Fatalf("expected label in list response: %s", listRecorder.Body.String())
 	}
 }

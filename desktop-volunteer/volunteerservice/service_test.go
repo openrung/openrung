@@ -145,6 +145,17 @@ func TestSaveSettingsValidatesAndNormalizes(t *testing.T) {
 	}
 }
 
+func TestSaveSettingsKeepsChineseLabel(t *testing.T) {
+	s := newTestService(t)
+	out, err := s.SaveSettings(Settings{Label: "自由中继", MaxSessions: 8, MaxMbps: 20, ListenPort: 8443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Label != "自由中继" {
+		t.Fatalf("label = %q", out.Label)
+	}
+}
+
 func TestSaveSettingsEmptyLabelGeneratesOne(t *testing.T) {
 	s := newTestService(t)
 	out, err := s.SaveSettings(Settings{Label: "", MaxSessions: 8, MaxMbps: 20, ListenPort: 8443})

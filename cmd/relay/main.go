@@ -52,7 +52,12 @@ func main() {
 		return
 	}
 	if flags.printLabel {
-		fmt.Println(relayruntime.GenerateLabel())
+		label, err := labelToPrint(flags.label)
+		if err != nil {
+			slog.Error("invalid relay label", "error", err)
+			os.Exit(2)
+		}
+		fmt.Println(label)
 		return
 	}
 	if flags.dashboard {
@@ -175,7 +180,7 @@ type cliFlags struct {
 
 func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.BoolVar(&f.showVersion, "version", false, "print relay version and exit")
-	fs.BoolVar(&f.printLabel, "print-label", false, "print one random adjective-noun label and exit; provisioning scripts use this to name a relay from the binary's own vocabulary instead of keeping a copy of the word lists")
+	fs.BoolVar(&f.printLabel, "print-label", false, "print the relay label and exit: the one given with -label, or an error if this binary does not accept it, otherwise a random adjective-noun; provisioning scripts use this to name a relay from the binary's own vocabulary and label rules instead of keeping copies of them")
 	fs.StringVar(&f.broker, "broker", "http://localhost:8080", "broker base URL")
 	fs.StringVar(&f.registrationToken, "registration-token", os.Getenv("OPENRUNG_VOLUNTEER_TOKEN"), "volunteer-class relay registration token")
 	fs.StringVar(&f.label, "label", os.Getenv("OPENRUNG_LABEL"), "human-readable relay label shown in the broker; a random adjective-noun is generated when empty")
@@ -434,4 +439,14 @@ func reportedRelayVersion() string {
 
 func versionInfo() string {
 	return fmt.Sprintf("%s revision=%s", reportedRelayVersion(), buildinfo.Revision())
+}
+
+// labelToPrint is the name -print-label reports: the operator's own, checked by
+// the rule the relay applies at startup, or a generated one.
+func labelToPrint(label string) (string, error) {
+	label, err := relay.NormalizeLabel(label)
+	if err != nil || label != "" {
+		return label, err
+	}
+	return relayruntime.GenerateLabel(), nil
 }
