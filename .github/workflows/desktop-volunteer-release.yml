@@ -13,7 +13,7 @@ on:
     inputs:
       xray_version:
         description: Xray-core version to bundle (no leading v — the upstream release tag adds one)
-        default: "26.3.27"
+        default: "26.7.28"
   push:
     tags: ["desktop-volunteer-v[0-9]*"]
 
@@ -21,7 +21,7 @@ env:
   # Xray-core release to bundle. Bump as needed; must exist as a GitHub
   # release with companion .dgst checksum files. Keep in sync with
   # deploy/relay/Dockerfile (ARG XRAY_VERSION).
-  XRAY_VERSION: ${{ github.event.inputs.xray_version || '26.3.27' }}
+  XRAY_VERSION: ${{ github.event.inputs.xray_version || '26.7.28' }}
 
 jobs:
   version:
