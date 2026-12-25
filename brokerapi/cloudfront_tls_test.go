@@ -187,7 +187,7 @@ func TestCloudFrontDistributionAddress(t *testing.T) {
 	}{
 		{address: testCloudFrontHost + ":443", host: testCloudFrontHost, ok: true},
 		{address: testOtherCloudFrontHost + ":443", host: testOtherCloudFrontHost, ok: true},
-		{address: "D2R7MDPYEVVS1M.CLOUDFRONT.NET:443", host: testCloudFrontHost, ok: true},
+		{address: "D3F4S4OTO38TVE.CLOUDFRONT.NET:443", host: testCloudFrontHost, ok: true},
 		{address: testCloudFrontHost + ".:443", host: testCloudFrontHost, ok: true},
 		{address: testCloudFrontHost + ":8443"},
 		{address: "cloudfront.net:443"},
@@ -252,7 +252,7 @@ func TestBrokerCloudFrontDialRejectsInvalidCertificates(t *testing.T) {
 		currentTime      time.Time
 	}{
 		{name: "wrong hostname", certificateNames: []string{"*.example.net", "cloudfront.net"}},
-		{name: "wrong label depth", certificateNames: []string{"*.d2r7mdpyevvs1m.cloudfront.net"}},
+		{name: "wrong label depth", certificateNames: []string{"*.d3f4s4oto38tve.cloudfront.net"}},
 		{name: "untrusted root", certificateNames: []string{testCloudFrontWildcard}, discardTrustRoot: true},
 		{
 			name:             "expired",

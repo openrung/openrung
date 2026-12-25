@@ -21,9 +21,13 @@ import (
 // app verifies the signature and applies its freshness and rollback rules.
 // Only these exact URLs are fetched: the bridge is not a general HTTP client.
 const (
-	manifestCloudFrontURL = "https://d2r7mdpyevvs1m.cloudfront.net/api/v1/app-manifest"
-	manifestBrokerURL     = "https://broker.openrung.org/api/v1/app-manifest"
-	manifestGitHubURL     = "https://github.com/openrung/openrung-mobile-app/releases/latest/download/update-manifest.json"
+	manifestCloudFrontURL = "https://d3f4s4oto38tve.cloudfront.net/api/v1/app-manifest"
+	// The previous CloudFront address, which the UI asks for until the
+	// mobile-app submodule moves to a version that names the new one.
+	manifestPreviousCloudFrontURL = "https://d2r7mdpyevvs1m.cloudfront.net/api/v1/app-manifest"
+
+	manifestBrokerURL = "https://broker.openrung.org/api/v1/app-manifest"
+	manifestGitHubURL = "https://github.com/openrung/openrung-mobile-app/releases/latest/download/update-manifest.json"
 
 	manifestTimeout      = 10 * time.Second
 	manifestMaxBodyBytes = 1 << 20
@@ -42,8 +46,9 @@ type NativeManifestCandidate struct {
 // that follows a few HTTPS hops. A variable so tests can point the URLs at a
 // local server.
 var manifestClients = map[string]*http.Client{
-	manifestCloudFrontURL: brokerapi.NewHTTPClient(manifestTimeout),
-	manifestBrokerURL:     brokerapi.NewHTTPClient(manifestTimeout),
+	manifestCloudFrontURL:         brokerapi.NewHTTPClient(manifestTimeout),
+	manifestPreviousCloudFrontURL: brokerapi.NewHTTPClient(manifestTimeout),
+	manifestBrokerURL:             brokerapi.NewHTTPClient(manifestTimeout),
 	manifestGitHubURL: {
 		Timeout: manifestTimeout,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
