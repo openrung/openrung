@@ -1,33 +1,27 @@
 # Security And Abuse Notes
 
-## Current Risk
+## Volunteer Exposure
 
 Direct-exit relays are simple, but they put relay operators in the
 destination-visible path. Destination services, abuse desks, and network
 operators may see the relay's public IP as the source. For a volunteer-run
 relay, that is typically the volunteer's own residential or server IP.
 
-Before any public rollout, add controls for:
+## Broker Controls
 
-- Per-relay bandwidth and session limits.
-- Destination blocklists for obvious abuse categories.
-- Emergency relay disablement.
-- Volunteer opt-in terms and warnings.
-- Broker-side registration authentication.
-- Health and reachability verification.
-- Client and relay version enforcement.
+The [API](api.md) and the [broker deployment guide](../deploy/broker/README.md)
+document these:
 
-## Broker Hardening
-
-The broker should eventually use:
-
-- Persistent storage.
-- Signed relay descriptors.
-- Per-client ephemeral VLESS credentials instead of one shared client ID per relay process.
-- Relay registration authentication and operator reputation.
-- Rate limiting.
-- Audit logs for control-plane events.
-- Separate public client API and private relay-registration API.
+- A relay can prove a lasting identity with an Ed25519 key. By default, one
+  source address can register only a limited number of new relay identities a
+  day.
+- By default, the broker dials a direct relay's advertised address before it
+  lists the relay, and again while the relay stays registered.
+- Relay lists are signed, and clients verify the signature.
+- The endpoints that apps and relays use are rate limited.
+- An enrolled client can get its own short-lived credential for a relay.
+  Disabling a client revokes its credentials.
+- Relay state can be kept in PostgreSQL.
 
 The broker should avoid storing:
 
@@ -35,20 +29,24 @@ The broker should avoid storing:
 - Client traffic metadata.
 - Full client IP logs unless operationally required.
 
-## Relay Hardening
+The [privacy policy](https://openrung.org/privacy/) says which connection
+records OpenRung keeps today, and for how long.
 
-The relay CLI (`cmd/relay`) should eventually support:
+## Relay Controls
 
-- OS-level firewall policy generation.
-- Bandwidth ceilings.
-- Session ceilings.
-- Automatic updates.
-- Clear exit mode display.
-- Dedicated exit-server forwarding mode.
+[Architecture](architecture.md) and the
+[relay deployment guide](../deploy/relay/README.md) describe what the relay
+image does:
+
+- It refuses connections to loopback and private addresses, and refuses
+  BitTorrent and Xunlei traffic that it recognizes.
+- In direct mode, it changes its shared credential every hour.
+- It ships a limit on how many new destination addresses a server can contact
+  per second.
 
 ## Dedicated Exit Mode
 
-Dedicated exit mode should become the preferred public mode:
+Dedicated exit mode is planned, and should become the preferred public mode:
 
 ```text
 Censored client -> volunteer-run entry relay -> dedicated exit server -> public website/app

@@ -390,15 +390,13 @@ docs/                Architecture, API, client, and operations docs.
 | [Component versioning](docs/versioning.md) | Independent release identities and compatibility contracts |
 | [Desktop clients](docs/desktop-client.md) | GUI proxy mode, Linux shell setup, and the terminal client's proxy and TUN modes |
 | [WSS fallback](docs/wss-fallback.md) | Per-relay protocol, trust boundaries, failure policy, and rollout |
-| [Security and abuse](docs/security-abuse.md) | Threat model, volunteer risk, and abuse handling |
+| [Security and abuse](docs/security-abuse.md) | What running a relay exposes you to, and the controls in the broker and the relay image |
 | [Relay hub deployment](deploy/relayhub/README.md) | Running a hub: TLS, ports, and cost |
 
 ## Roadmap
 
 - **Dedicated exit servers** — let volunteer operators choose to act as entry
   relays instead of direct exits.
-- **Abuse and rate controls** — exit policies, rate limits, and abuse
-  reporting ahead of a broad public rollout.
 - **NAT hole-punch coverage** — direct client↔relay paths for volunteer-run
   relays behind CGNAT are implemented in the desktop, Android, and iOS clients
   using `github.com/openrung/openrung/punchcore`; broader production rollout

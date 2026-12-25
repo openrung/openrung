@@ -86,9 +86,8 @@ volunteer's IP address — destination sites and abuse desks see the volunteer
 as the source. The app exists to make that an informed, revocable choice:
 volunteering only happens after an explicit start, status is visible while
 the relay runs, and stopping or quitting tears it down. Read
-[`../docs/security-abuse.md`](../docs/security-abuse.md) for the current
-risk posture and the planned volunteer-protection controls before running a
-relay.
+[`../docs/security-abuse.md`](../docs/security-abuse.md) for what running a
+relay exposes you to before you start one.
 
 ## Network reality (today)
 
