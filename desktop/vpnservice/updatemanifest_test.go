@@ -37,7 +37,7 @@ func manifestResponse(request *http.Request, status int, body string) *http.Resp
 
 func TestFetchManifestCandidateReturnsTheBody(t *testing.T) {
 	const envelope = `{"schema":1,"payload_b64":"e30="}`
-	for _, candidateURL := range []string{manifestCloudFrontURL, manifestPreviousCloudFrontURL, manifestBrokerURL, manifestGitHubURL} {
+	for _, candidateURL := range []string{manifestCloudFrontURL, manifestBrokerURL, manifestGitHubURL} {
 		var requested *http.Request
 		stubManifestCandidate(t, candidateURL, func(request *http.Request) (*http.Response, error) {
 			requested = request
