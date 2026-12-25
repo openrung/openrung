@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "contract": "openrung-broker-fronts-v1",
   "suites": [
     "go",
@@ -11,7 +11,7 @@
   "scope_note": "'default_order' is the relay-directory control plane only. openrung-mobile-app's UPDATE_MANIFEST_URLS is a different channel with its own candidate list and its own check (npm run transport:check); do not conflate the two lists.",
   "phase_note": "default_order lists unique endpoint URLs. With Candidates.AzureSNIFirst, phase 1 tries CloudFront without SNI, then Azure with normal SNI and full hostname verification, then the Cloudflare custom domain. Phase 2 retries Azure without SNI only after every phase-1 attempt fails. The same Azure URL occurs in both phases with distinct TLS modes and connection pools. URL-only EndpointUnboundBrokerFront describes the legacy SNI-less mode; it does not classify an explicitly normal-SNI attempt.",
   "default_order": [
-    "https://d2r7mdpyevvs1m.cloudfront.net/",
+    "https://d3f4s4oto38tve.cloudfront.net/",
     "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
     "https://broker.openrung.org/"
   ],
@@ -21,7 +21,7 @@
       "name": "endpoint_bound",
       "azure_sni": true,
       "urls": [
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ]
@@ -41,7 +41,7 @@
       "endpoint_unbound": false
     },
     {
-      "url": "https://d2r7mdpyevvs1m.cloudfront.net/",
+      "url": "https://d3f4s4oto38tve.cloudfront.net/",
       "endpoint_unbound": false,
       "note": "Dialed without SNI, but the CloudFront distribution still serves this deployment's own certificate, so the connection authenticates the endpoint."
     },
@@ -90,7 +90,7 @@
       "id": "primary_is_azure",
       "primary": "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
       "expect_urls": [
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],
@@ -99,9 +99,9 @@
     },
     {
       "id": "primary_is_cloudfront",
-      "primary": "https://d2r7mdpyevvs1m.cloudfront.net/",
+      "primary": "https://d3f4s4oto38tve.cloudfront.net/",
       "expect_urls": [
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],
@@ -112,7 +112,7 @@
       "id": "no_primary",
       "primary": "",
       "expect_urls": [
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],
@@ -123,7 +123,7 @@
       "id": "primary_is_a_default",
       "primary": "https://broker.openrung.org/",
       "expect_urls": [
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],
@@ -134,7 +134,7 @@
       "id": "primary_is_a_default_with_whitespace",
       "primary": "  https://broker.openrung.org/  ",
       "expect_urls": [
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],
@@ -146,7 +146,7 @@
       "primary": "https://broker.example.org/",
       "expect_urls": [
         "https://broker.example.org/",
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],
@@ -159,7 +159,7 @@
       "note": "Comparison is on the exact string, not a normalized URL, so a default written without its trailing slash is treated as a genuine override and is attempted alone first. Pinned because it changes the discovery order, not just the list.",
       "expect_urls": [
         "https://broker.openrung.org",
-        "https://d2r7mdpyevvs1m.cloudfront.net/",
+        "https://d3f4s4oto38tve.cloudfront.net/",
         "https://cdn-edge-cxdnhsg2aadmaubj.z02.azurefd.net/",
         "https://broker.openrung.org/"
       ],

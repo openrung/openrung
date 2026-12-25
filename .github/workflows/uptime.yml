@@ -7,12 +7,12 @@ name: uptime
 # UNCENSORED vantage). A green run proves the endpoints are *available*;
 # it does NOT prove they are reachable from censored networks.
 #
-# Front 403s are expected from this vantage: the Cloudflare edge serves
-# 403 to datacenter IPs on this zone (verified on the first real-runner
-# run, 2026-07-10) — the same behavior that forces volunteer-run relays to register
-# against the origin. A front 403 therefore says nothing about real-client
-# availability and is downgraded to a warning; every other front failure
-# (5xx, timeout, staleness) still fails the job. If a WAF exception for
+# A 403 from the Cloudflare front is expected from this vantage: the
+# Cloudflare edge serves 403 to datacenter IPs on this zone — the same
+# behavior that forces volunteer-run relays to register against the origin.
+# It therefore says nothing about real-client availability and is downgraded
+# to a warning. Every other failure (5xx, timeout, staleness, and a 403 from
+# any other front) fails the job. If a WAF exception for
 # GET /healthz + GET /api/v1/relays is ever added (not possible if the
 # block comes from free-plan Bot Fight Mode, which supports no
 # exceptions), the 403 branch simply goes dead.
@@ -48,11 +48,12 @@ jobs:
           # CDN fronts: each gets a /healthz check plus a relay-list freshness
           # check (catches the stale-on-error worker being engaged and any
           # CDN-cache staleness regression like the 2026-07-06 incident).
+          CLOUDFLARE_FRONT="https://broker.openrung.org"
           FRONTS=(
-            "https://broker.openrung.org"
-            # Independent second front (AWS CloudFront, dist E2PLKW8FO3JZSA). Unlike
-            # Cloudflare it does not block datacenter IPs, so the runner gets a real
-            # 200 here — a genuine health signal rather than the vantage-warned 403.
+            "$CLOUDFLARE_FRONT"
+            # Independent second front (AWS CloudFront).
+            "https://d3f4s4oto38tve.cloudfront.net"
+            # The previous CloudFront address. Released apps have it built in.
             "https://d2r7mdpyevvs1m.cloudfront.net"
           )
 
@@ -69,19 +70,19 @@ jobs:
 
           fail=0
 
-          # See the header comment: CDN-edge 403s against this datacenter
-          # vantage are expected and are not a front outage signal.
+          # See the header comment: only the Cloudflare front's 403s are
+          # expected here. A 403 from any other endpoint is a failure.
           vantage_warn() {
             echo "WARN  $1 -> HTTP 403 (datacenter vantage blocked by the CDN edge; not an outage signal)"
             echo "::warning::$1 returned 403 from the GitHub-runner vantage (expected: the edge blocks datacenter IPs)"
           }
 
           probe_health() {
-            local base=$1 kind=${2:-front} code
+            local base=$1 code
             code=$(curl "${CURL_OPTS[@]}" -o /dev/null -w '%{http_code}' "$base/healthz") || code=000
             if [[ "$code" == "200" ]]; then
               echo "ok    $base/healthz -> 200"
-            elif [[ "$kind" == "front" && "$code" == "403" ]]; then
+            elif [[ "$base" == "$CLOUDFLARE_FRONT" && "$code" == "403" ]]; then
               vantage_warn "$base/healthz"
             else
               echo "FAIL  $base/healthz -> HTTP $code (expected 200)"
@@ -94,7 +95,7 @@ jobs:
             hdrs=$(mktemp)
             body=$(mktemp)
             code=$(curl "${CURL_OPTS[@]}" -D "$hdrs" -o "$body" -w '%{http_code}' "$base/api/v1/relays?limit=1") || code=000
-            if [[ "$code" == "403" ]]; then
+            if [[ "$base" == "$CLOUDFLARE_FRONT" && "$code" == "403" ]]; then
               vantage_warn "$base/api/v1/relays"
               return
             fi
@@ -129,12 +130,12 @@ jobs:
           }
 
           for base in "${FRONTS[@]}"; do
-            probe_health "$base" front
+            probe_health "$base"
             probe_relays_fresh "$base"
           done
 
           for base in "${ORIGINS[@]}"; do
-            probe_health "$base" origin
+            probe_health "$base"
           done
 
           if (( fail )); then
