@@ -678,17 +678,11 @@ The broker should treat relay registrations as untrusted input:
 
 Direct-mode relays rotate their VLESS credential hourly (see the Relay CLI
 section), so a copied directory entry stops admitting within two hours of the
-last broker-confirmed rotation. The
-credential is still shared by every client of a relay; per-client credentials
-that could be revoked individually remain future work, to be built if abuse
-persists across rotations.
+last broker-confirmed rotation. That credential is shared by every client that
+takes the relay from the public list. A client enrolled with the broker can get
+its own short-lived credential for a relay instead, which the broker can revoke
+(see [client access](api.md#client-access)).
 
 ## Open Design Decisions
 
-- Public reachability probing: the broker should eventually verify the
-  advertised endpoint from outside the relay operator's network, especially for
-  IPv6 hosts where residential firewalls may block inbound connections even
-  without CGNAT.
 - Relay selection: global score is implemented; later add country/ASN-specific scoring and reputation.
-- Abuse controls: add per-relay limits, destination policy, reporting, and blocklists before public rollout.
-- Mobile engine: choose whether to embed a maintained Xray-compatible engine or call into a separate core.
