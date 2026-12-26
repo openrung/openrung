@@ -311,9 +311,9 @@ These rules cover the WSS path up to Xray. Xray's own access log is a separate
 relay setting, off by default, and does not stop a relay from advertising WSS
 (see [connection logs](../deploy/relay/README.md#connection-logs)). Where an
 operator turns it on, as the Foundation does on the relays it runs, connections
-that arrive through a WSS front are logged too: the time, a loopback address in
-place of the client IP, the destination, and the credential label. The viewer
-address, the ticket and the front are not in it.
+that arrive through a WSS front are logged like any other, with a loopback
+address in place of the client IP. The viewer address, the ticket and the front
+are not in it.
 
 ### Classifying a failed handshake
 

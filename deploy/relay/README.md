@@ -199,12 +199,16 @@ By default the relay writes no line per client connection. Two separate
 settings turn such lines on. Both print to the relay's own output
 (`docker logs openrung-relay`), and the relay sends neither to the broker.
 
-- `OPENRUNG_XRAY_ACCESS_LOG=true` (`-xray-access-log`) keeps Xray's access log:
-  one line for each connection a client opens through the relay, with the time,
-  the client IP, the destination (address or name, and port) and the label of
-  the credential used, and a line with the time and the client IP for each
-  connection Xray rejects. It changes nothing else about how the relay runs.
-  The Foundation turns it on for the relays it runs.
+- `OPENRUNG_XRAY_ACCESS_LOG=true` (`-xray-access-log`) keeps Xray's access log.
+  It changes nothing else about how the relay runs. The Foundation turns it on
+  for the relays it runs. The log is confidential; it has one line for each
+  - connection a client opens through the relay: the time, the client IP, the
+    destination (address or name, and port) and the label of the credential
+    used. A static credential (`OPENRUNG_CREDENTIAL_ROTATION=off`, or tunnel
+    mode) has no label.
+  - connection Xray rejects: the time, the client IP and the reason. When the
+    relay does not know the credential, the reason includes the full credential
+    ID (a UUID) that the client sent.
 - `OPENRUNG_CONNECTION_LOG=true` (`-connection-log`) turns on the connection
   observer: one line when a client connects to the relay and one when it
   disconnects, with the client IP, the duration and the byte counts, but no

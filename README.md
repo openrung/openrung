@@ -280,7 +280,8 @@ Useful to know:
   separate IPv6 and IPv4 listeners.
 - Xray's own access log is off by default too. Pass `-xray-access-log` (or set
   `OPENRUNG_XRAY_ACCESS_LOG=true`) to print one line per connection with the
-  time, client IP, destination, and credential label. See
+  time, client IP, destination, and credential label; for a client it does not
+  recognize it prints the full credential ID that the client sent. See
   [connection logs](deploy/relay/README.md#connection-logs).
 - The broker currently advertises one `public_host` per relay. For both
   IPv4 and IPv6 discovery, advertise a DNS name with A and AAAA records, or

@@ -198,8 +198,8 @@ type Config struct {
 	ConnectionLogOutput io.Writer
 	// XrayAccessLog has xray write its own access log to Events.Log: one line
 	// per connection with the time, the client's address, the destination and
-	// the credential label. It is independent of the observer above and off by
-	// default.
+	// the credential label, or the full ID of a credential it does not know.
+	// It is independent of the observer above and off by default.
 	XrayAccessLog bool
 	// Identity seeds the relay identity; missing parts are generated.
 	Identity Identity

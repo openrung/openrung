@@ -207,7 +207,7 @@ func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.DurationVar(&f.heartbeatInterval, "heartbeat-interval", 30*time.Second, "broker heartbeat interval")
 	fs.StringVar(&f.configOut, "config-out", "", "write generated Xray config to this path")
 	fs.BoolVar(&f.connectionLog, "connection-log", false, "print colored client connect and disconnect events (with client IPs); puts a counting TCP proxy in front of xray, which otherwise binds the public port directly")
-	fs.BoolVar(&f.xrayAccessLog, "xray-access-log", boolEnv("OPENRUNG_XRAY_ACCESS_LOG"), "keep xray's own access log in the relay's output: one line per connection with the time, the client IP, the destination and the credential label. Separate from -connection-log. OPENRUNG_XRAY_ACCESS_LOG=true turns it on")
+	fs.BoolVar(&f.xrayAccessLog, "xray-access-log", boolEnv("OPENRUNG_XRAY_ACCESS_LOG"), "keep xray's own access log in the relay's output: one line per connection with the time, the client IP, the destination and the credential label, or the full ID of a credential the relay does not know. Separate from -connection-log. OPENRUNG_XRAY_ACCESS_LOG=true turns it on")
 	fs.BoolVar(&f.printConfigOnly, "print-config-only", false, "print generated Xray config and exit")
 	fs.BoolVar(&f.skipXrayRun, "skip-xray-run", false, "register and heartbeat without launching xray")
 	fs.StringVar(&f.mode, "mode", os.Getenv("OPENRUNG_MODE"), "connection mode: auto (probe reachability and pick direct/tunnel), direct, or tunnel; defaults to auto when -hub is set, else direct")

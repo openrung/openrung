@@ -101,7 +101,8 @@ type XrayConfigInput struct {
 	UsageStats bool
 	// AccessLog keeps xray's access log: one line per connection on its
 	// standard output, with the time, the client's address, the destination
-	// and the credential label. False turns it off.
+	// and the credential label, or the full ID of a credential it does not
+	// know. False turns it off.
 	AccessLog bool
 	// disableEgressGuard drops the egress rules that stop a client from
 	// reaching the relay host's own loopback, private and link-local

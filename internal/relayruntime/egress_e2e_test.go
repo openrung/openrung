@@ -461,7 +461,8 @@ func TestAccessLogIsOffByDefault(t *testing.T) {
 			t.Errorf("access log %v: connection line written = %v; relay log:\n%s", enabled, logged, relay.log)
 		}
 		log := relay.log.String()
-		for _, part := range []string{" accepted ", " rejected ", target, credential.Email, "from 127.0.0.1:"} {
+		// The rejection names the full credential ID the client sent.
+		for _, part := range []string{" accepted ", " rejected ", target, credential.Email, unknownID, "from 127.0.0.1:"} {
 			if strings.Contains(log, part) != enabled {
 				t.Errorf("access log %v: %q in the relay log = %v; relay log:\n%s", enabled, part, !enabled, log)
 			}
