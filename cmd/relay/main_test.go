@@ -43,6 +43,7 @@ var relayEnvironmentVariables = []string{
 	"OPENRUNG_ACCESS_LEASES",
 	"OPENRUNG_USAGE_STATS",
 	"OPENRUNG_ACCESS_HOST",
+	"OPENRUNG_XRAY_ACCESS_LOG",
 }
 
 // parseFlags runs the real registration and parsing path, so what these tests
@@ -99,6 +100,7 @@ func TestFlagSurfaceAndDefaultsAreStable(t *testing.T) {
 		"heartbeat-interval":   "30s",
 		"config-out":           "",
 		"connection-log":       "false",
+		"xray-access-log":      "false",
 		"print-config-only":    "false",
 		"skip-xray-run":        "false",
 		"mode":                 "",
@@ -847,6 +849,46 @@ func TestConnectionLogFlagMapsOntoObserving(t *testing.T) {
 	}
 	if !cfg.ObserveConnections || cfg.ConnectionLogOutput != os.Stdout {
 		t.Fatalf("-connection-log: observe=%v, log is stdout=%v; want both", cfg.ObserveConnections, cfg.ConnectionLogOutput == os.Stdout)
+	}
+}
+
+// Xray's access log is off unless OPENRUNG_XRAY_ACCESS_LOG (no entrypoint
+// mapping) or the flag turns it on, whatever the node class, and the
+// connection log neither implies it nor is implied by it.
+func TestXrayAccessLogFlagMapsOntoEngineConfig(t *testing.T) {
+	for _, test := range []struct {
+		env  string
+		args []string
+		want bool
+	}{
+		{want: false},
+		{args: []string{"-connection-log"}, want: false},
+		{args: []string{"-foundation-token", "fnd-secret"}, want: false},
+		{args: []string{"-xray-access-log"}, want: true},
+		{env: "true", want: true},
+		{env: "false", want: false},
+		{env: "true", args: []string{"-xray-access-log=false"}, want: false},
+	} {
+		for _, name := range relayEnvironmentVariables {
+			t.Setenv(name, "")
+		}
+		t.Setenv("OPENRUNG_XRAY_ACCESS_LOG", test.env)
+		flags := &cliFlags{}
+		fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+		flags.register(fs, "")
+		if err := fs.Parse(append([]string{"-mode", "direct"}, test.args...)); err != nil {
+			t.Fatalf("parse %v: %v", test.args, err)
+		}
+		cfg, err := flags.engineConfig()
+		if err != nil {
+			t.Fatalf("engineConfig: %v", err)
+		}
+		if cfg.XrayAccessLog != test.want {
+			t.Errorf("env %q, args %v: access log = %v, want %v", test.env, test.args, cfg.XrayAccessLog, test.want)
+		}
+		if observed := slices.Contains(test.args, "-connection-log"); cfg.ObserveConnections != observed {
+			t.Errorf("env %q, args %v: observe connections = %v, want %v", test.env, test.args, cfg.ObserveConnections, observed)
+		}
 	}
 }
 

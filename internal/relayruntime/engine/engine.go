@@ -196,6 +196,11 @@ type Config struct {
 	// writes (one line per Write call), so the writer itself does not need to
 	// be goroutine-safe.
 	ConnectionLogOutput io.Writer
+	// XrayAccessLog has xray write its own access log to Events.Log: one line
+	// per connection with the time, the client's address, the destination and
+	// the credential label, or the full ID of a credential it does not know.
+	// It is independent of the observer above and off by default.
+	XrayAccessLog bool
 	// Identity seeds the relay identity; missing parts are generated.
 	Identity Identity
 	// DisableCredentialRotation keeps one static VLESS credential
@@ -1267,6 +1272,7 @@ func (e *Engine) startXray(ctx context.Context, cfg Config, identity Identity, l
 		ClientID:          clientID,
 		APIPort:           apiPort,
 		UsageStats:        usageStats,
+		AccessLog:         cfg.XrayAccessLog,
 		Flow:              relayFlow,
 		Dest:              cfg.RealityDest,
 		ServerName:        cfg.ServerName,
@@ -1356,6 +1362,7 @@ func (e *Engine) RenderXrayConfig() ([]byte, error) {
 		ListenHost:        listenHost,
 		ListenPort:        listenPort,
 		ClientID:          identity.ClientID,
+		AccessLog:         cfg.XrayAccessLog,
 		Flow:              relay.FlowVision,
 		Dest:              cfg.RealityDest,
 		ServerName:        cfg.ServerName,

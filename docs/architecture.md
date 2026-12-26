@@ -47,7 +47,8 @@ local TCP observer so it can print client connect and disconnect events
 without changing the broker descriptor; the observer opens separate IPv6 and
 IPv4 public listeners for those hosts and forwards both to one loopback Xray
 listener. The desktop volunteer app always runs the observer for its live
-connection counters.
+connection counters. Xray's own access log is separate and off unless
+`-xray-access-log` turns it on; the volunteer app leaves it off.
 
 The same executable serves both operator classes. Community-run relays register
 as `node_class: "volunteer"`; relays presenting the Foundation credential

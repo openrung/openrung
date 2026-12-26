@@ -43,6 +43,8 @@ image does:
 - In direct mode, it changes its shared credential every hour.
 - It ships a limit on how many new destination addresses a server can contact
   per second.
+- It writes no line per client connection unless the operator turns on one of
+  its [connection logs](../deploy/relay/README.md#connection-logs).
 
 ## Dedicated Exit Mode
 

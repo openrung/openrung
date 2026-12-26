@@ -99,8 +99,8 @@ interfaces remain in their owning applications.
   user traffic.
 - 🗄️ **Production-friendly broker** — optional shared PostgreSQL state for safe
   restarts and load-balanced deployments.
-- 📊 **Operational visibility** — opt-in colored per-connection logs for relay
-  operators and an opt-in, token-protected telemetry dashboard.
+- 📊 **Operational visibility** — per-connection logs for relay operators, off
+  by default, and an opt-in, token-protected telemetry dashboard.
 
 While connected, the desktop and mobile apps can download signed interface
 updates from GitHub release assets. They verify the update against the
@@ -278,6 +278,11 @@ Useful to know:
   client IP, duration, and byte counts. The log puts a counting TCP proxy in
   front of Xray, which costs CPU per byte; with it, `-listen-host ::` opens
   separate IPv6 and IPv4 listeners.
+- Xray's own access log is off by default too. Pass `-xray-access-log` (or set
+  `OPENRUNG_XRAY_ACCESS_LOG=true`) to print one line per connection with the
+  time, client IP, destination, and credential label; for a client it does not
+  recognize it prints the full credential ID that the client sent. See
+  [connection logs](deploy/relay/README.md#connection-logs).
 - The broker currently advertises one `public_host` per relay. For both
   IPv4 and IPv6 discovery, advertise a DNS name with A and AAAA records, or
   run separate registrations.

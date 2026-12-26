@@ -211,6 +211,9 @@ func TestEngineConfigDerivesModeFromHub(t *testing.T) {
 	if cfg.ConnectionLogOutput != nil {
 		t.Fatal("the volunteer app must not log per-connection client addresses")
 	}
+	if cfg.XrayAccessLog {
+		t.Fatal("the volunteer app must not show xray's access log in its console")
+	}
 	if cfg.Version != "desktop-volunteer/"+testComponentVersion {
 		t.Fatalf("relay version = %q, want desktop-volunteer/%s", cfg.Version, testComponentVersion)
 	}
