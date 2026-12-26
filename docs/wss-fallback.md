@@ -302,10 +302,18 @@ counters, not free-form or attacker-controlled labels. Error responses and
 operator messages are generic and never echo request material.
 
 The origin TLS reverse proxy has access/request logging disabled. A relay that
-advertises WSS also disables the ordinary relay per-connection observer and
-lets Xray bind `0.0.0.0:443` directly; otherwise each loopback inner stream
-would create an address and byte-count record outside the sidecar's aggregate
-counter policy.
+advertises WSS also disables the ordinary relay per-connection observer
+(`-connection-log`) and lets Xray bind `0.0.0.0:443` directly; otherwise each
+loopback inner stream would create an address and byte-count record outside the
+sidecar's aggregate counter policy.
+
+These rules cover the WSS path up to Xray. Xray's own access log is a separate
+relay setting, off by default, and does not stop a relay from advertising WSS
+(see [connection logs](../deploy/relay/README.md#connection-logs)). Where an
+operator turns it on, as the Foundation does on the relays it runs, connections
+that arrive through a WSS front are logged too: the time, a loopback address in
+place of the client IP, the destination, and the credential label. The viewer
+address, the ticket and the front are not in it.
 
 ### Classifying a failed handshake
 

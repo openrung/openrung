@@ -99,6 +99,10 @@ type XrayConfigInput struct {
 	// connected, and the relay inbound's traffic totals. XrayAPI.Usage reads
 	// them. Nothing per-client is counted beyond the fact of being connected.
 	UsageStats bool
+	// AccessLog keeps xray's access log: one line per connection on its
+	// standard output, with the time, the client's address, the destination
+	// and the credential label. False turns it off.
+	AccessLog bool
 	// disableEgressGuard drops the egress rules that stop a client from
 	// reaching the relay host's own loopback, private and link-local
 	// destinations — and, with APIPort set, the management port on any
@@ -159,10 +163,14 @@ func BuildXrayConfig(input XrayConfigInput) ([]byte, error) {
 			"flow": input.Flow,
 		})
 	}
+	logging := map[string]any{"loglevel": "warning"}
+	if !input.AccessLog {
+		// Without a value xray writes the access log to its standard
+		// output; the loglevel above does not cover it.
+		logging["access"] = "none"
+	}
 	cfg := map[string]any{
-		"log": map[string]any{
-			"loglevel": "warning",
-		},
+		"log": logging,
 		"inbounds": []any{
 			map[string]any{
 				"tag":      XrayInboundTag,

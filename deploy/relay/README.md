@@ -146,10 +146,10 @@ ones the broker revokes or that expire, and acknowledges each applied revision
 with its next poll; it starts every session with the whole set, follows
 changes after that, and takes the whole set again about once an hour. The
 relay reports itself online once the first set is applied. An operator
-resolves a `lease-<id>` label seen in relay logs through the broker's
-operational API (`GET /admin/api/leases/{id}`). Leases ride rotation's
-managed xray, so `OPENRUNG_CREDENTIAL_ROTATION=off` and `-skip-xray-run`
-leave them off as well, and a broker that does not speak the relay's lease
+resolves a `lease-<id>` label seen in [Xray's access log](#connection-logs)
+through the broker's operational API (`GET /admin/api/leases/{id}`).
+Leases ride rotation's managed xray, so `OPENRUNG_CREDENTIAL_ROTATION=off`
+and `-skip-xray-run` leave them off as well, and a broker that does not speak the relay's lease
 sync version leaves the relay serving the shared credential only. If the
 broker is rolled back to a version that predates `lease_sync`, the relay
 notices on its next poll answer: it applies none of the answer, removes every
@@ -192,6 +192,31 @@ The one-line script installs that command as `openrung-relay` (run it with
 `sudo openrung-relay`) and, on a terminal, ends inside the screen;
 `OPENRUNG_DASHBOARD=0` only prints the command. Like the usage page, the
 numbers start again from zero whenever the relay restarts or updates.
+
+### Connection logs
+
+By default the relay writes no line per client connection. Two separate
+settings turn such lines on. Both print to the relay's own output
+(`docker logs openrung-relay`), and the relay sends neither to the broker.
+
+- `OPENRUNG_XRAY_ACCESS_LOG=true` (`-xray-access-log`) keeps Xray's access log:
+  one line for each connection a client opens through the relay, with the time,
+  the client IP, the destination (address or name, and port) and the label of
+  the credential used, and a line with the time and the client IP for each
+  connection Xray rejects. It changes nothing else about how the relay runs.
+  The Foundation turns it on for the relays it runs.
+- `OPENRUNG_CONNECTION_LOG=true` (`-connection-log`) turns on the connection
+  observer: one line when a client connects to the relay and one when it
+  disconnects, with the client IP, the duration and the byte counts, but no
+  destination. It puts a counting TCP proxy in front of Xray, costs CPU per
+  byte, and cannot be combined with `OPENRUNG_WSS_FRONTS`.
+
+Xray logs a loopback address in place of the client IP for connections that
+reach it from this host: all of them with the observer on or in tunnel mode,
+and those that arrive through a WSS front.
+
+Relays older than 0.10.0 always write Xray's access log and ignore
+`OPENRUNG_XRAY_ACCESS_LOG`.
 
 ## Run
 
@@ -301,7 +326,7 @@ Use the Foundation's fleet tooling for every subsequent Foundation-managed updat
 [`docker-compose.yml`](docker-compose.yml) uses **host networking**, drops all
 Linux capabilities except `NET_BIND_SERVICE`, and runs read-only. Host networking
 is the right default for an exit relay: it exposes the server's real IPv6/IPv4 and
-lets the optional connection log show real client IPs (Docker's bridge NAT would mask them).
+lets the optional [connection logs](#connection-logs) show real client IPs (Docker's bridge NAT would mask them).
 
 ```sh
 docker compose up -d --build
@@ -323,8 +348,9 @@ For an eligible direct-mode Foundation relay on public/local port 443:
    `OPENRUNG_CONNECTION_LOG=false`, and add this relay's canonical per-front
    `OPENRUNG_WSS_FRONTS` entries to `.env` only when ready to advertise them.
    WSS advertisement fails closed if the per-connection observer is enabled;
-   Xray must own `:443` directly so opaque loopback streams create no address
-   or byte-count records.
+   Xray must own `:443` directly so the observer creates no address or
+   byte-count records of opaque loopback streams. Xray's own access log is a
+   [separate setting](#connection-logs).
 2. Copy [`.wss.env.example`](.wss.env.example) to `.wss.env`, set mode `0600`,
    and configure the exact relay ID, broker ticket public-key ring, and a unique
    current/overlap origin-token ring for every advertised front.
@@ -437,7 +463,7 @@ not need to match.
   address and that inbound 443 is allowed over IPv6.
 - **Bridge networking (IPv4-only fallback):** comment out `network_mode: host`,
   set `OPENRUNG_LISTEN_HOST=0.0.0.0`, and publish the port with `ports: ["443:443"]`.
-  Client IPs in the connection log will then show Docker's gateway rather than the
+  Client IPs in the connection logs will then show Docker's gateway rather than the
   real client.
 - **Binding 443 as non-root:** the binary carries a `cap_net_bind_service` file
   capability and the container adds `NET_BIND_SERVICE`. Do **not** add

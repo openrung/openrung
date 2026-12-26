@@ -38,8 +38,9 @@ type e2eRelay struct {
 	publicKey  string
 	api        *XrayAPI
 	stop       func()
-	// log collects the relay xray's output, including the access log line
-	// that names the outbound each connection was routed to.
+	// log collects the relay xray's output, including, with
+	// XrayConfigInput.AccessLog, the access log line that names the outbound
+	// each connection was routed to.
 	log *lockedBuffer
 }
 
@@ -72,6 +73,14 @@ func startE2ERelay(t *testing.T, xrayPath string, guard bool, credential Credent
 // Each edit changes the rendered config before xray starts with it.
 func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, credential Credential, edits ...func(config map[string]any)) *e2eRelay {
 	t.Helper()
+	// waitForRoute reads the access log.
+	return startE2ERelayWith(t, xrayPath, XrayConfigInput{ListenHost: listenHost, AccessLog: true, disableEgressGuard: !guard}, credential, edits...)
+}
+
+// startE2ERelayWith starts a relay xray from input, whose ports, Reality
+// settings and flow it fills in.
+func startE2ERelayWith(t *testing.T, xrayPath string, input XrayConfigInput, credential Credential, edits ...func(config map[string]any)) *e2eRelay {
+	t.Helper()
 	dest := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "dest") }))
 	dest.StartTLS()
 	t.Cleanup(dest.Close)
@@ -82,17 +91,11 @@ func startE2ERelayOn(t *testing.T, xrayPath, listenHost string, guard bool, cred
 		t.Fatalf("generate Reality keys: %v", err)
 	}
 	relay := &e2eRelay{dialHost: "127.0.0.1", listenPort: freeLoopbackPort(t), apiPort: freeLoopbackPort(t), publicKey: keys.PublicKey, log: &lockedBuffer{}}
-	config, err := BuildXrayConfig(XrayConfigInput{
-		ListenHost:         listenHost,
-		ListenPort:         relay.listenPort,
-		APIPort:            relay.apiPort,
-		Flow:               "xtls-rprx-vision",
-		Dest:               destURL.Host,
-		ServerName:         "www.cloudflare.com",
-		RealityPrivateKey:  keys.PrivateKey,
-		ShortID:            "0123456789abcdef",
-		disableEgressGuard: !guard,
-	})
+	input.ListenPort, input.APIPort = relay.listenPort, relay.apiPort
+	input.Flow = "xtls-rprx-vision"
+	input.Dest, input.ServerName = destURL.Host, "www.cloudflare.com"
+	input.RealityPrivateKey, input.ShortID = keys.PrivateKey, "0123456789abcdef"
+	config, err := BuildXrayConfig(input)
 	if err != nil {
 		t.Fatalf("build relay config: %v", err)
 	}
@@ -434,6 +437,36 @@ func waitForRoute(relay *e2eRelay, hostPort, outbound string, n int) bool {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
+}
+
+// By default a relay's xray writes no line about the connections it carries or
+// refuses; AccessLog turns those lines on.
+func TestAccessLogIsOffByDefault(t *testing.T) {
+	xrayPath := requireXray(t)
+	credential := Credential{ID: "11111111-2222-4333-8444-555555555555", Email: "cred-20260917T140000Z"}
+	const unknownID = "99999999-8888-4777-8666-555555555555"
+	victim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "victim") }))
+	defer victim.Close()
+	target := strings.TrimPrefix(victim.URL, "http://")
+
+	for _, enabled := range []bool{false, true} {
+		relay := startE2ERelayWith(t, xrayPath, XrayConfigInput{ListenHost: "127.0.0.1", AccessLog: enabled, disableEgressGuard: true}, credential)
+		if body, err := fetchThrough(startE2EClient(t, xrayPath, relay, credential.ID), victim.URL); err != nil || body != "victim" {
+			t.Fatalf("access log %v: fetch through the relay: body %q, err %v; relay log:\n%s", enabled, body, err, relay.log)
+		}
+		if _, err := fetchThrough(startE2EClient(t, xrayPath, relay, unknownID), victim.URL); err == nil {
+			t.Fatalf("access log %v: an unknown credential was served", enabled)
+		}
+		if logged := waitForRoute(relay, target, "direct", 1); logged != enabled {
+			t.Errorf("access log %v: connection line written = %v; relay log:\n%s", enabled, logged, relay.log)
+		}
+		log := relay.log.String()
+		for _, part := range []string{" accepted ", " rejected ", target, credential.Email, "from 127.0.0.1:"} {
+			if strings.Contains(log, part) != enabled {
+				t.Errorf("access log %v: %q in the relay log = %v; relay log:\n%s", enabled, part, !enabled, log)
+			}
+		}
+	}
 }
 
 // The direct outbound holds the address it dials against the guard by itself.

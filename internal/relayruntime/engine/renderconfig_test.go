@@ -15,6 +15,9 @@ import (
 )
 
 type renderedXrayConfig struct {
+	Log struct {
+		Access string `json:"access"`
+	} `json:"log"`
 	Inbounds []struct {
 		Listen   string `json:"listen"`
 		Port     int    `json:"port"`
@@ -56,6 +59,27 @@ func TestRenderXrayConfigDirect(t *testing.T) {
 	// A complete identity renders as-is; nothing is generated or re-reported.
 	if identityReports != 0 {
 		t.Fatalf("OnIdentity fired %d times for a complete identity, want 0", identityReports)
+	}
+}
+
+// The access log setting reaches both the rendered config and the one a
+// session runs xray with.
+func TestXrayAccessLogSettingReachesTheConfig(t *testing.T) {
+	for enabled, want := range map[bool]string{false: "none", true: ""} {
+		rendered := renderAndParse(t, New(Config{
+			BrokerURL:     "http://127.0.0.1:1",
+			Mode:          ModeDirect,
+			ListenPort:    8443,
+			Identity:      testIdentity,
+			XrayAccessLog: enabled,
+		}, Events{}))
+		if rendered.Log.Access != want {
+			t.Errorf("XrayAccessLog %v: rendered access log = %q, want %q", enabled, rendered.Log.Access, want)
+		}
+		_, configPath := runObserveSession(t, Config{XrayAccessLog: enabled}, "127.0.0.1")
+		if written := readWrittenXrayConfig(t, configPath); written.Log.Access != want {
+			t.Errorf("XrayAccessLog %v: session access log = %q, want %q", enabled, written.Log.Access, want)
+		}
 	}
 }
 

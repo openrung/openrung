@@ -125,6 +125,8 @@ func relayEnv(name string) []string {
 		"OPENRUNG_IDENTITY_SEED=" + seed("relay identity "+name),
 		"OPENRUNG_CONFIG_OUT=" + StateDir(name) + "/xray.json",
 		"OPENRUNG_XRAY_PATH=/usr/local/bin/xray",
+		// RelayMark.Forwarded reads Xray's access log.
+		"OPENRUNG_XRAY_ACCESS_LOG=true",
 		"XRAY_LOCATION_ASSET=/usr/local/bin",
 	}
 }
@@ -184,9 +186,9 @@ func MarkRelays() RelayMark {
 	return mark
 }
 
-// accepted matches the line a relay's Xray logs for each connection it
-// accepts from a client and forwards. The inbound's tag keeps out the calls
-// the relay makes to its own Xray.
+// accepted matches the line a relay's Xray writes to its access log for each
+// connection it accepts from a client and forwards. The inbound's tag keeps
+// out the calls the relay makes to its own Xray.
 var accepted = regexp.MustCompile(`accepted (?:tcp|udp):(\S+) \[` + regexp.QuoteMeta(relayruntime.XrayInboundTag) + `\b`)
 
 // Forwarded returns what the relays have forwarded since the mark, from

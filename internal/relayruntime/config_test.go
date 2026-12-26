@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -115,6 +116,39 @@ func TestBuildXrayConfig(t *testing.T) {
 	reality := inbound["streamSettings"].(map[string]any)["realitySettings"].(map[string]any)
 	if reality["minClientVer"] != "0.0.0" {
 		t.Fatalf("minClientVer = %v, want 0.0.0 so that every client version is admitted", reality["minClientVer"])
+	}
+}
+
+// xray writes its access log to the console unless the config names "none", so
+// the default has to say so and the setting leaves the value out.
+func TestBuildXrayConfigAccessLog(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		raw, err := BuildXrayConfig(XrayConfigInput{
+			ListenPort:        443,
+			ClientID:          "2c08df10-4ef4-4ab9-95c6-cb1e94cdb2ff",
+			AccessLog:         enabled,
+			Flow:              "xtls-rprx-vision",
+			Dest:              "www.cloudflare.com:443",
+			ServerName:        "www.cloudflare.com",
+			RealityPrivateKey: "private-key",
+			ShortID:           "5f7a8d9c01ab23cd",
+		})
+		if err != nil {
+			t.Fatalf("build config: %v", err)
+		}
+		var decoded struct {
+			Log map[string]any `json:"log"`
+		}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("config should be valid JSON: %v", err)
+		}
+		want := map[string]any{"loglevel": "warning"}
+		if !enabled {
+			want["access"] = "none"
+		}
+		if !maps.Equal(decoded.Log, want) {
+			t.Errorf("access log %v: log = %v, want %v", enabled, decoded.Log, want)
+		}
 	}
 }
 
