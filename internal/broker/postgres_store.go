@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -331,7 +332,8 @@ CREATE TABLE IF NOT EXISTS relay_lease_state (
 `
 
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	pool          *pgxpool.Pool
+	clientMetrics rankingCache
 
 	// classes caches the attested class of live relays for telemetry
 	// ingestion (see RelayNodeClasses).
@@ -789,7 +791,20 @@ func (s *PostgresStore) List(now time.Time, limit int) ([]relay.Descriptor, erro
 	return relays, err
 }
 
+// Only discovery and access share telemetry. Dashboard and inventory reads
+// go through ListRanked and always query the current aggregates.
+func listClientRelays(store RelayStore, now time.Time) ([]relay.Descriptor, RankingInputs, error) {
+	if pg, ok := store.(*PostgresStore); ok {
+		return pg.listRanked(now, 0, &pg.clientMetrics)
+	}
+	return store.ListRanked(now, 0)
+}
+
 func (s *PostgresStore) ListRanked(now time.Time, limit int) ([]relay.Descriptor, RankingInputs, error) {
+	return s.listRanked(now, limit, nil)
+}
+
+func (s *PostgresStore) listRanked(now time.Time, limit int, cache *rankingCache) ([]relay.Descriptor, RankingInputs, error) {
 	ctx, cancel := postgresOperationContext()
 	defer cancel()
 
@@ -811,7 +826,16 @@ func (s *PostgresStore) ListRanked(now time.Time, limit int) ([]relay.Descriptor
 		return nil, RankingInputs{}, err
 	}
 
-	snapshots, weights, err := s.metricSnapshots(ctx, now)
+	weights, err := s.rankingWeights(ctx)
+	if err != nil {
+		return nil, RankingInputs{}, err
+	}
+	var snapshots map[string]RelayMetricsSnapshot
+	if cache == nil {
+		snapshots, err = s.metricSnapshots(ctx, now)
+	} else {
+		snapshots, err = cache.get(ctx, now, s.metricSnapshots)
+	}
 	if err != nil {
 		return nil, RankingInputs{}, err
 	}
@@ -1024,6 +1048,8 @@ func (s *PostgresStore) flushRelayTelemetry() error {
 		return nil
 	}
 
+	// Even a failed flush may have committed earlier chunks.
+	defer s.clientMetrics.invalidate()
 	ctx, cancel := context.WithTimeout(context.Background(), relayTelemetryFlushTimeout)
 	defer cancel()
 	for start := 0; start < len(ops); {
@@ -1215,17 +1241,62 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 	return nil
 }
 
-// metricSnapshots builds the ranking inputs: the 30-minute telemetry snapshot
-// per relay plus, as a parallel map, the operator ranking-weight overrides (a
-// relay without telemetry has no snapshot entry, so the weight cannot ride
-// inside it without its zero value reading as weight 0). Each latency is the
-// median of the window's positive values; nulls and values <= 0 are not
-// measurements. A positive tcp_ms is one measured TCP handshake.
-func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map[string]RelayMetricsSnapshot, map[string]float64, error) {
-	weights, err := s.rankingWeights(ctx)
-	if err != nil {
-		return nil, nil, err
+const rankingCacheTTL = time.Second
+
+type rankingCache struct {
+	mu      sync.Mutex
+	current *rankingRefresh
+}
+
+type rankingRefresh struct {
+	asOf, started time.Time
+	ready         chan struct{}
+	snapshots     map[string]RelayMetricsSnapshot
+	err           error
+}
+
+func (c *rankingCache) invalidate() {
+	c.mu.Lock()
+	c.current = nil
+	c.mu.Unlock()
+}
+
+// Bound both the age of the read and the shift in the requested SQL windows.
+// Detaching a refresh on flush prevents an in-flight read from repopulating
+// the cache. Closing ready publishes immutable results to its waiters.
+func (c *rankingCache) get(ctx context.Context, now time.Time, load func(context.Context, time.Time) (map[string]RelayMetricsSnapshot, error)) (map[string]RelayMetricsSnapshot, error) {
+	c.mu.Lock()
+	r := c.current
+	if r == nil || now.Before(r.asOf) || now.Sub(r.asOf) >= rankingCacheTTL || time.Since(r.started) >= rankingCacheTTL {
+		r = &rankingRefresh{asOf: now, started: time.Now(), ready: make(chan struct{})}
+		c.current = r
+		c.mu.Unlock()
+		r.snapshots, r.err = load(ctx, now)
+		if r.err != nil {
+			c.mu.Lock()
+			if c.current == r {
+				c.current = nil
+			}
+			c.mu.Unlock()
+		}
+		close(r.ready)
+	} else {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.ready:
+		}
 	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return maps.Clone(r.snapshots), nil
+}
+
+// metricSnapshots computes the active counts and 30-minute metrics. Each
+// latency is the median of positive measurements in the window.
+func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map[string]RelayMetricsSnapshot, error) {
 	snapshots := make(map[string]RelayMetricsSnapshot)
 	activeRows, err := s.pool.Query(ctx, `
 		SELECT relay_id, COUNT(*)::bigint
@@ -1234,14 +1305,14 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 		GROUP BY relay_id
 	`, now.Add(-activeSessionTimeout))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for activeRows.Next() {
 		var relayID string
 		var active int64
 		if err := activeRows.Scan(&relayID, &active); err != nil {
 			activeRows.Close()
-			return nil, nil, err
+			return nil, err
 		}
 		snapshot := snapshots[relayID]
 		snapshot.ActiveSessions = int(active)
@@ -1249,7 +1320,7 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 	}
 	if err := activeRows.Err(); err != nil {
 		activeRows.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	activeRows.Close()
 
@@ -1267,7 +1338,7 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 		GROUP BY relay_id
 	`, now.Add(-rankingWindow), now, int64(rankingHandshakeResentMS))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer metricRows.Close()
 	for metricRows.Next() {
@@ -1284,7 +1355,7 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 			&handshakes,
 			&handshakesResent,
 		); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		snapshot := snapshots[relayID]
 		snapshot.Successes = int(successes)
@@ -1295,7 +1366,10 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 		snapshot.TCPHandshakesResent = int(handshakesResent)
 		snapshots[relayID] = snapshot
 	}
-	return snapshots, weights, metricRows.Err()
+	if err := metricRows.Err(); err != nil {
+		return nil, err
+	}
+	return snapshots, nil
 }
 
 func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now time.Time) {
