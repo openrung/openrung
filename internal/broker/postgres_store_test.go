@@ -207,6 +207,74 @@ func TestPostgresStorePrunesAbandonedAndEndedSessions(t *testing.T) {
 	}
 }
 
+// TestPostgresStorePruneLeavesLockedRows pins that a prune does not wait for a
+// flush that is writing an expired report or session, which could deadlock the
+// two.
+func TestPostgresStorePruneLeavesLockedRows(t *testing.T) {
+	store := newTestPostgresStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	for _, relayID := range []string{"relay_locked", "relay_free"} {
+		recordAndFlushRelayTelemetry(t, store, now, TelemetryRecord{ReceivedAt: now, Event: TelemetryEvent{
+			EventID: "report-" + relayID, Event: "connection_succeeded", OccurredAt: now, RelayID: relayID,
+		}}, relayHeartbeatRecord(now, relayID, "session-"+relayID))
+	}
+	flush, err := store.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = flush.Rollback(ctx) }()
+	if _, err := flush.Exec(ctx, `UPDATE relay_metrics SET tcp_ms = 1 WHERE relay_id = 'relay_locked'`); err != nil {
+		t.Fatalf("lock report: %v", err)
+	}
+	if _, err := flush.Exec(ctx, `UPDATE relay_sessions SET updated_at = now() WHERE relay_id = 'relay_locked'`); err != nil {
+		t.Fatalf("lock session: %v", err)
+	}
+
+	if _, err := store.Prune(now.Add(rankingWindow + time.Minute)); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	rows, err := store.pool.Query(ctx, `SELECT relay_id FROM relay_metrics`)
+	if err != nil {
+		t.Fatalf("list reports: %v", err)
+	}
+	if left, err := pgx.CollectRows(rows, pgx.RowTo[string]); err != nil || !slices.Equal(left, []string{"relay_locked"}) {
+		t.Fatalf("reports after prune = %v (%v), want only the locked one", left, err)
+	}
+	if left := postgresRelaySessionIDs(t, store); !slices.Equal(left, []string{"session-relay_locked"}) {
+		t.Fatalf("sessions after prune = %v, want only the locked one", left)
+	}
+}
+
+// TestPostgresStoreRankingTablesHoldNoAddress pins that they name a source by
+// its sourceKey, which cannot be looked up outside the process that wrote it.
+func TestPostgresStoreRankingTablesHoldNoAddress(t *testing.T) {
+	store := newTestPostgresStore(t)
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	var records []TelemetryRecord
+	for i, source := range []string{"203.0.113.7", "2001:db8:1:2::3"} {
+		heartbeat := relayHeartbeatRecord(now, "relay_a", fmt.Sprintf("session-%d", i))
+		heartbeat.SourceIP = source
+		report := heartbeat
+		report.Event.Event = "connection_succeeded"
+		records = append(records, heartbeat, report)
+	}
+	recordAndFlushRelayTelemetry(t, store, now, records...)
+
+	var stored string
+	if err := store.pool.QueryRow(context.Background(), `
+		SELECT (SELECT json_agg(s)::text FROM relay_sessions s) || (SELECT json_agg(m)::text FROM relay_metrics m)
+	`).Scan(&stored); err != nil {
+		t.Fatalf("read ranking tables: %v", err)
+	}
+	if strings.Contains(stored, "203.0.113") || strings.Contains(stored, "2001:db8") {
+		t.Fatalf("ranking tables hold a source address: %s", stored)
+	}
+	if newTestPostgresStore(t).sourceKey(records[0]) == store.sourceKey(records[0]) {
+		t.Fatal("two processes give a source the same key")
+	}
+}
+
 // postgresRelayClass reads one relay's attested class through the store.
 func postgresRelayClass(t *testing.T, store *PostgresStore, id string, now time.Time) (string, bool) {
 	t.Helper()
@@ -441,10 +509,10 @@ func TestPostgresStoreLogsDiscardsWhenSingleWritesStopEarly(t *testing.T) {
 	store := newTestPostgresStore(t)
 	now := time.Date(2026, 6, 24, 12, 0, 0, 0, time.UTC)
 	var ops relayTelemetryOps
-	queueRelayTelemetry(&ops, relayHeartbeatRecord(now, "relay_log", "bad\x00"), now)
+	queueRelayTelemetry(&ops, relayHeartbeatRecord(now, "relay_log", "bad\x00"), "source", now)
 	// A statement that fails for a reason other than its data.
 	ops.Queue(`INSERT INTO relay_sessions_missing (session_id) VALUES ($1)`, "retryable")
-	queueRelayTelemetry(&ops, relayHeartbeatRecord(now, "relay_log", "never-reached"), now)
+	queueRelayTelemetry(&ops, relayHeartbeatRecord(now, "relay_log", "never-reached"), "source", now)
 
 	var logged bytes.Buffer
 	previous := slog.Default()
@@ -821,6 +889,47 @@ func TestPostgresStoreSessionPruneIsBatched(t *testing.T) {
 			t.Fatalf("sessions after prune = %d, want %d", got, want)
 		}
 	}
+}
+
+// TestPostgresStoreSchemaAddsSourceKey pins the upgrade from a broker that did
+// not record sources: its sessions count as one source's until each one's next
+// heartbeat.
+func TestPostgresStoreSchemaAddsSourceKey(t *testing.T) {
+	store := newTestPostgresStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	if _, err := store.pool.Exec(ctx, `ALTER TABLE relay_sessions DROP COLUMN source_key`); err != nil {
+		t.Fatalf("restore legacy table: %v", err)
+	}
+	const sessions = rankingMaxSourceSessions + 3
+	var heartbeats []TelemetryRecord
+	for i := range sessions {
+		heartbeat := relayHeartbeatRecord(now.Add(time.Minute), "relay_a", fmt.Sprintf("session-%d", i))
+		heartbeat.SourceIP = fmt.Sprintf("203.0.113.%d", i)
+		heartbeats = append(heartbeats, heartbeat)
+		if _, err := store.pool.Exec(ctx, `
+			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, updated_at)
+			VALUES ($1, 'client', 'relay_a', $2, $2)
+		`, heartbeat.Event.SessionID, now); err != nil {
+			t.Fatalf("insert legacy session: %v", err)
+		}
+	}
+	if err := store.migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	wantActive := func(at time.Time, want int) {
+		t.Helper()
+		snapshots, _, err := store.metricSnapshots(ctx, at)
+		if err != nil {
+			t.Fatalf("metric snapshots: %v", err)
+		}
+		if got := snapshots["relay_a"].ActiveSessions; got != want {
+			t.Fatalf("active sessions = %d, want %d", got, want)
+		}
+	}
+	wantActive(now, rankingMaxSourceSessions)
+	recordAndFlushRelayTelemetry(t, store, now.Add(time.Minute), heartbeats...)
+	wantActive(now.Add(time.Minute), sessions)
 }
 
 // TestPostgresStoreSchemaDropsRelaySessionsIndex pins the upgrade from a

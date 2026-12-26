@@ -213,7 +213,7 @@ func TestTelemetryHandlerDiscardsFabricatedRelayEvents(t *testing.T) {
 // batch on every retry, so it must be rejected at the door.
 func TestTelemetryHandlerRejectsUnstorableText(t *testing.T) {
 	sink := &memoryTelemetrySink{}
-	handler := telemetryHandler(sink, nil, newClientIPResolver(nil), nil)
+	handler := telemetryHandler(sink, nil, newClientIPResolver(nil), nil, nil)
 
 	base := func() TelemetryEvent {
 		return TelemetryEvent{

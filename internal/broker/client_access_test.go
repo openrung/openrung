@@ -882,6 +882,14 @@ func TestAccessRateKeySeparatesUsersBehindOneAddress(t *testing.T) {
 	if key(req(tokenA)) != ka {
 		t.Fatal("rate key is not stable for one user")
 	}
+	fromIPv6 := func(remote string) string {
+		r := req(tokenA)
+		r.RemoteAddr = remote
+		return key(r)
+	}
+	if fromIPv6("[2001:db8:1:2::1]:4000") != fromIPv6("[2001:db8:1:2:ffff::9]:4000") {
+		t.Fatal("one user has a budget per address of its IPv6 /64")
+	}
 }
 
 func TestAccessRouteRegisteredOnlyWithUsersAndLeases(t *testing.T) {

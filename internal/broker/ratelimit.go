@@ -12,12 +12,12 @@ import (
 	"time"
 )
 
-// Default per-IP limits for the unauthenticated endpoints. They only need to
-// stop a single source from monopolizing broker resources; volumetric floods
-// from many sources are the edge proxy's (Cloudflare's) job. Buckets are
-// generous because carrier-grade NAT can put whole networks behind one client
-// IP. Config.RateLimits overrides each one (cmd/broker:
-// OPENRUNG_RATE_LIMIT_*).
+// Default per-source limits for the unauthenticated endpoints; a source is one
+// sourceBucketKey (an IPv4 address or an IPv6 /64). They only need to stop a
+// single source from monopolizing broker resources; volumetric floods from many
+// sources are the edge proxy's (Cloudflare's) job. Buckets are generous because
+// carrier-grade NAT can put whole networks behind one client IP.
+// Config.RateLimits overrides each one (cmd/broker: OPENRUNG_RATE_LIMIT_*).
 const (
 	defaultRelayListRatePerSecond = 2.0
 	defaultRelayListBurst         = 30
@@ -46,7 +46,7 @@ const (
 	defaultRelayRegistrationRatePerSecond = 20.0
 	defaultRelayRegistrationBurst         = 256
 
-	// rateLimiterMaxTrackedIPs bounds limiter memory (~100 B per tracked IP).
+	// rateLimiterMaxTrackedIPs bounds limiter memory (~100 B per tracked source).
 	rateLimiterMaxTrackedIPs = 100_000
 )
 
@@ -112,7 +112,7 @@ func ParseRateLimit(value string) (RateLimit, error) {
 	return RateLimit{PerSecond: rate, Burst: burst}, nil
 }
 
-// ipRateLimiter is a token-bucket limiter keyed by client IP.
+// ipRateLimiter is a token-bucket limiter keyed by client source.
 type ipRateLimiter struct {
 	ratePerSecond float64
 	burst         float64
@@ -187,11 +187,11 @@ func (l *ipRateLimiter) sweepLocked(now time.Time) {
 	}
 }
 
-// rateLimited rejects requests over the per-IP budget with 429 before they
+// rateLimited rejects requests over the per-source budget with 429 before they
 // reach next. The key comes from the trusted-proxy-aware resolver so limits
 // apply to real client IPs, not to Cloudflare's.
 func rateLimited(limiter *ipRateLimiter, clientIP *clientIPResolver, retryAfterSeconds int, next http.HandlerFunc) http.HandlerFunc {
-	return rateLimitedBy(limiter, func(r *http.Request) string { return clientIP.clientIP(r) }, retryAfterSeconds, next)
+	return rateLimitedBy(limiter, func(r *http.Request) string { return sourceBucketKey(clientIP.clientIP(r)) }, retryAfterSeconds, next)
 }
 
 func rateLimitedBy(limiter *ipRateLimiter, key func(*http.Request) string, retryAfterSeconds int, next http.HandlerFunc) http.HandlerFunc {
@@ -216,7 +216,7 @@ func rateLimitedBy(limiter *ipRateLimiter, key func(*http.Request) string, retry
 // Hashing avoids retaining the raw client identifier in broker memory.
 func wssTicketRateKey(clientIP *clientIPResolver) func(*http.Request) string {
 	return func(r *http.Request) string {
-		source := clientIP.clientIP(r)
+		source := sourceBucketKey(clientIP.clientIP(r))
 		values := r.Header.Values("X-OpenRung-Client-ID")
 		if len(values) != 1 {
 			return source

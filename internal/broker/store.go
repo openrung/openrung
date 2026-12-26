@@ -1,11 +1,13 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -103,7 +105,7 @@ type Store struct {
 	mu           sync.RWMutex
 	relays       map[string]relay.Descriptor
 	sessions     map[string]relaySessionState
-	observations []relayMetricObservation
+	observations map[relayReport]relayMetricObservation
 	// rankingWeights holds operator overrides only; see RelayRankingWeights.
 	rankingWeights map[string]float64
 	// users and userIDsByKey hold client identities (AccessStore); enrollment
@@ -128,6 +130,7 @@ func NewStore() *Store {
 	return &Store{
 		relays:         make(map[string]relay.Descriptor),
 		sessions:       make(map[string]relaySessionState),
+		observations:   make(map[relayReport]relayMetricObservation),
 		rankingWeights: make(map[string]float64),
 		users:          make(map[string]User),
 		userIDsByKey:   make(map[string]string),
@@ -490,6 +493,7 @@ func (s *Store) Close() error {
 
 func (s *Store) recordRelayTelemetryLocked(record TelemetryRecord, now time.Time) {
 	event := record.Event
+	source := cmp.Or(s.sessions[event.SessionID].Source, rankingSource(record))
 	observedAt := record.ReceivedAt
 	if observedAt.IsZero() {
 		observedAt = event.OccurredAt
@@ -509,6 +513,7 @@ func (s *Store) recordRelayTelemetryLocked(record TelemetryRecord, now time.Time
 			terminalAt = existing.TerminalAt
 		}
 		s.sessions[event.SessionID] = relaySessionState{
+			Source:            source,
 			ClientID:          event.ClientID,
 			RelayID:           event.RelayID,
 			LastHeartbeatAt:   observedAt,
@@ -519,10 +524,8 @@ func (s *Store) recordRelayTelemetryLocked(record TelemetryRecord, now time.Time
 		if event.RelayID == "" {
 			return
 		}
-		s.observations = append(s.observations, relayMetricObservation{
+		s.observeRelayLocked(relayReport{source: source, relayID: event.RelayID}, relayMetricObservation{
 			ObservedAt:      observedAt,
-			RelayID:         event.RelayID,
-			Success:         true,
 			TCPMs:           event.Measurements["relay_tcp_ms"],
 			InternetProbeMs: event.Measurements["internet_probe_ms"],
 		})
@@ -530,10 +533,8 @@ func (s *Store) recordRelayTelemetryLocked(record TelemetryRecord, now time.Time
 		if event.RelayID == "" {
 			return
 		}
-		s.observations = append(s.observations, relayMetricObservation{
+		s.observeRelayLocked(relayReport{source: source, relayID: event.RelayID, failed: true}, relayMetricObservation{
 			ObservedAt: observedAt,
-			RelayID:    event.RelayID,
-			Failure:    true,
 		})
 	case "connection_ended", "tunnel_stopped", "connection_failed":
 		if event.SessionID == "" {
@@ -550,6 +551,14 @@ func (s *Store) recordRelayTelemetryLocked(record TelemetryRecord, now time.Time
 	}
 }
 
+// observeRelayLocked replaces the report's observation unless the one it
+// already has is later.
+func (s *Store) observeRelayLocked(report relayReport, observation relayMetricObservation) {
+	if !observation.ObservedAt.Before(s.observations[report].ObservedAt) {
+		s.observations[report] = observation
+	}
+}
+
 // metricSnapshotsLocked builds the ranking inputs: the 30-minute telemetry
 // snapshot per relay and, alongside it, the operator ranking-weight overrides.
 // The weights travel as a parallel map rather than a snapshot field because a
@@ -558,10 +567,17 @@ func (s *Store) recordRelayTelemetryLocked(record TelemetryRecord, now time.Time
 func (s *Store) metricSnapshotsLocked(now time.Time) (map[string]RelayMetricsSnapshot, map[string]float64) {
 	snapshots := make(map[string]RelayMetricsSnapshot)
 	activeAfter := now.Add(-activeSessionTimeout)
+	type sourceAtRelay struct{ source, relayID string }
+	counted := make(map[sourceAtRelay]int)
 	for _, session := range s.sessions {
 		if session.RelayID == "" || !session.TerminalAt.IsZero() || !session.LastHeartbeatAt.After(activeAfter) {
 			continue
 		}
+		key := sourceAtRelay{session.Source, session.RelayID}
+		if counted[key] == rankingMaxSourceSessions {
+			continue
+		}
+		counted[key]++
 		snapshot := snapshots[session.RelayID]
 		snapshot.ActiveSessions++
 		snapshots[session.RelayID] = snapshot
@@ -577,21 +593,20 @@ func (s *Store) metricSnapshotsLocked(now time.Time) (map[string]RelayMetricsSna
 	}
 
 	windowStart := now.Add(-rankingWindow)
-	for _, observation := range s.observations {
+	for report, observation := range s.observations {
 		if observation.ObservedAt.Before(windowStart) || observation.ObservedAt.After(now) {
 			continue
 		}
-		snapshot := snapshots[observation.RelayID]
-		if observation.Success {
+		snapshot := snapshots[report.relayID]
+		if report.failed {
+			snapshot.Failures++
+		} else {
 			snapshot.Successes++
 		}
-		if observation.Failure {
-			snapshot.Failures++
-		}
-		relaySamples := samples[observation.RelayID]
+		relaySamples := samples[report.relayID]
 		if relaySamples == nil {
 			relaySamples = &latencySamples{}
-			samples[observation.RelayID] = relaySamples
+			samples[report.relayID] = relaySamples
 		}
 		addSample(&relaySamples.tcp, observation.TCPMs)
 		addSample(&relaySamples.internetProbe, observation.InternetProbeMs)
@@ -601,7 +616,7 @@ func (s *Store) metricSnapshotsLocked(now time.Time) (map[string]RelayMetricsSna
 				snapshot.TCPHandshakesResent++
 			}
 		}
-		snapshots[observation.RelayID] = snapshot
+		snapshots[report.relayID] = snapshot
 	}
 	for relayID, relaySamples := range samples {
 		snapshot := snapshots[relayID]
@@ -613,13 +628,9 @@ func (s *Store) metricSnapshotsLocked(now time.Time) (map[string]RelayMetricsSna
 }
 
 func (s *Store) pruneMetricsLocked(cutoff time.Time) {
-	kept := s.observations[:0]
-	for _, observation := range s.observations {
-		if !observation.ObservedAt.Before(cutoff) {
-			kept = append(kept, observation)
-		}
-	}
-	s.observations = kept
+	maps.DeleteFunc(s.observations, func(_ relayReport, observation relayMetricObservation) bool {
+		return observation.ObservedAt.Before(cutoff)
+	})
 
 	// A session ages out by its terminal event, or by its last heartbeat when
 	// it ended without one (the client went away).

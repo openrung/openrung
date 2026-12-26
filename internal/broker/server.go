@@ -181,8 +181,10 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 	seedRelayLedger(relayLedger, store)
 	newIDCap := newNewRelayCap(cfg.MaxNewRelayIDsPerIPPerDay, newRelayCapWindow, cfg.RegistrationCapExemptCIDRs)
 	usagePages := newRelayUsagePages(cfg.RelayUsagePageURL, cfg.SigningSeed, store)
-	registerRelay := rateLimited(relayRegistrationLimiter, clientIP, 10, registerHandler(store, cfg, clientIP, relayLedger, newIDCap, usagePages))
-	heartbeatRelay := rateLimited(relayRegistrationLimiter, clientIP, 10, heartbeatHandler(store, cfg, relayLedger, usagePages))
+	registerRelay := refuseCrossSite(rateLimited(relayRegistrationLimiter, clientIP, 10, registerHandler(store, cfg, clientIP, relayLedger, newIDCap, usagePages)))
+	// Hosts in one IPv6 /64 can belong to different operators, so a registered
+	// relay's heartbeats and lease polls count by its full address.
+	heartbeatRelay := rateLimitedBy(relayRegistrationLimiter, clientIP.clientIP, 10, heartbeatHandler(store, cfg, relayLedger, usagePages))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -214,7 +216,7 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 	// acknowledgement, so there is no separate ack route.
 	access := newAccessService(store, cfg)
 	if access != nil {
-		mux.HandleFunc("GET /api/v1/relays/{id}/leases", rateLimited(relayRegistrationLimiter, clientIP, 10, access.leasePollHandler()))
+		mux.HandleFunc("GET /api/v1/relays/{id}/leases", rateLimitedBy(relayRegistrationLimiter, clientIP.clientIP, 10, access.leasePollHandler()))
 	}
 	mux.HandleFunc("GET /api/v1/relays", rateLimited(relayListLimiter, clientIP, 10, listRelaysHandler(store, cfg.TelemetrySink, clientIP, clientSeen, relaySigner, cfg.RelayProber != nil, cfg.RelayListDefaultLimit, cfg.RelayListMaxLimit)))
 	if wssIssuer != nil {
@@ -262,10 +264,10 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 	// that consumes it, so budgeting them together bounds the pair.
 	if users != nil {
 		userAuthLimiter := rateLimits.UserAuth.limiter()
-		mux.HandleFunc("POST /api/v1/users/challenge", rateLimited(userAuthLimiter, clientIP, 10, users.challengeHandler()))
-		mux.HandleFunc("POST /api/v1/users/auth", rateLimited(userAuthLimiter, clientIP, 10, users.authHandler()))
+		mux.HandleFunc("POST /api/v1/users/challenge", refuseCrossSite(rateLimited(userAuthLimiter, clientIP, 10, users.challengeHandler())))
+		mux.HandleFunc("POST /api/v1/users/auth", refuseCrossSite(rateLimited(userAuthLimiter, clientIP, 10, users.authHandler())))
 	}
-	mux.HandleFunc("POST /api/v1/telemetry/events", rateLimited(telemetryLimiter, clientIP, 10, telemetryHandler(cfg.TelemetrySink, store, clientIP, relayLedger)))
+	mux.HandleFunc("POST /api/v1/telemetry/events", refuseCrossSite(rateLimited(telemetryLimiter, clientIP, 10, telemetryHandler(cfg.TelemetrySink, store, clientIP, relayLedger, clientSeen))))
 	querier := cfg.TelemetryQuerier
 	if querier == nil && cfg.TelemetryReader != nil {
 		querier = newTelemetryReaderQuerier(cfg.TelemetryReader)
@@ -793,6 +795,12 @@ func heartbeatRelayID(path string) (string, bool) {
 		return "", false
 	}
 	return id, true
+}
+
+// refuseCrossSite answers 403 to requests that a browser sends for another
+// website's page. The endpoints behind it are for apps and relays only.
+func refuseCrossSite(next http.HandlerFunc) http.HandlerFunc {
+	return http.NewCrossOriginProtection().Handler(next).ServeHTTP
 }
 
 func authorized(r *http.Request, token string) bool {

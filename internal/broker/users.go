@@ -45,11 +45,11 @@ const (
 	// needs to cover one network round trip through a CDN front; a client that
 	// misses it asks for another.
 	userChallengeTTL = time.Minute
-	// userChallengeMaxEntries bounds outstanding challenges; past it the table
-	// refuses to issue (503) rather than grow, since the per-IP limiter already
-	// bounds what one source can request.
-	userChallengeMaxEntries = 100_000
-	userChallengeBytes      = 32
+	// userChallengeMaxRedeemed bounds each of the two sets of redeemed
+	// challenges the broker remembers (~25 B per entry).
+	userChallengeMaxRedeemed = 100_000
+	userChallengeBodyBytes   = 16
+	userChallengeMACBytes    = 16
 
 	maxUserAuthBodyBytes = 8 << 10
 
@@ -207,59 +207,85 @@ func wellFormedUserID(id string) bool {
 	return true
 }
 
-// challengeTable holds outstanding challenges in memory. Challenges are
-// consumed on first use, so each buys exactly one verification attempt. The
-// table is process-local on purpose: a broker restart forgets in-flight
-// challenges, which a client handles by requesting another, and no durable
-// state can be replayed after the restart.
-type challengeTable struct {
-	ttl        time.Duration
-	maxEntries int
+// challengeIssuer mints login challenges and redeems each one once. A
+// challenge carries its own expiry and MAC, so an unanswered one takes no
+// memory: challenge = base64url(exp ‖ nonce ‖ HMAC-SHA256(key, exp ‖ nonce)),
+// with the MAC truncated to 16 bytes. The key is random per process on
+// purpose: a broker restart forgets in-flight challenges, which a client
+// handles by requesting another, and none can be replayed after the restart.
+type challengeIssuer struct {
+	key         []byte
+	ttl         time.Duration
+	maxRedeemed int
 
-	mu      sync.Mutex
-	entries map[string]time.Time
+	mu sync.Mutex
+	// At maxRedeemed, redeemed replaces previous, which bounds the memory. The
+	// challenges then forgotten were issued before redeemedSince, so they expire
+	// by forgottenUntil; every challenge that does is refused, redeemed or not.
+	redeemed, previous map[challengeBody]struct{}
+	redeemedSince      time.Time
+	forgottenUntil     time.Time
 }
 
-func newChallengeTable(ttl time.Duration, maxEntries int) *challengeTable {
-	return &challengeTable{ttl: ttl, maxEntries: maxEntries, entries: make(map[string]time.Time)}
+// challengeBody is the part of a challenge its MAC covers: the expiry in Unix
+// seconds, then a random nonce.
+type challengeBody [userChallengeBodyBytes]byte
+
+func newChallengeIssuer(ttl time.Duration, maxRedeemed int) *challengeIssuer {
+	key := make([]byte, sha256.Size)
+	rand.Read(key) // never returns an error
+	return &challengeIssuer{key: key, ttl: ttl, maxRedeemed: maxRedeemed, redeemed: make(map[challengeBody]struct{})}
 }
 
-// issue mints a challenge expiring at now+ttl, or reports the table full.
-func (t *challengeTable) issue(now time.Time) (string, time.Time, bool) {
-	var raw [userChallengeBytes]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", time.Time{}, false
-	}
-	challenge := base64.RawURLEncoding.EncodeToString(raw[:])
-	expiresAt := now.Add(t.ttl)
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if len(t.entries) >= t.maxEntries {
-		for key, expiry := range t.entries {
-			if !expiry.After(now) {
-				delete(t.entries, key)
-			}
-		}
-		if len(t.entries) >= t.maxEntries {
-			return "", time.Time{}, false
-		}
-	}
-	t.entries[challenge] = expiresAt
-	return challenge, expiresAt, true
+// issue mints a challenge expiring at now+ttl, in whole seconds.
+func (c *challengeIssuer) issue(now time.Time) (string, time.Time) {
+	expiresAt := now.Add(c.ttl).UTC().Truncate(time.Second)
+	var body challengeBody
+	binary.BigEndian.PutUint64(body[:], uint64(expiresAt.Unix()))
+	rand.Read(body[8:]) // never returns an error
+	return base64.RawURLEncoding.EncodeToString(append(body[:], c.mac(body)...)), expiresAt
 }
 
-// consume removes the challenge and reports whether it was outstanding and
-// unexpired. A second call for the same value always fails.
-func (t *challengeTable) consume(challenge string, now time.Time) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	expiry, ok := t.entries[challenge]
-	if !ok {
+// consume reports whether the challenge was issued by this process, is
+// unexpired and was not consumed before. A second call for the same challenge
+// fails.
+func (c *challengeIssuer) consume(challenge string, now time.Time) bool {
+	raw, err := base64.RawURLEncoding.DecodeString(challenge)
+	if err != nil || len(raw) != userChallengeBodyBytes+userChallengeMACBytes {
 		return false
 	}
-	delete(t.entries, challenge)
-	return expiry.After(now)
+	body := challengeBody(raw[:userChallengeBodyBytes])
+	if subtle.ConstantTimeCompare(c.mac(body), raw[userChallengeBodyBytes:]) != 1 {
+		return false
+	}
+	expiresAt := time.Unix(int64(binary.BigEndian.Uint64(body[:])), 0)
+	if !expiresAt.After(now) {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.redeemed) >= c.maxRedeemed {
+		c.forgottenUntil = c.redeemedSince.Add(c.ttl)
+		c.previous, c.redeemed, c.redeemedSince = c.redeemed, make(map[challengeBody]struct{}), now
+	}
+	if !expiresAt.After(c.forgottenUntil) {
+		return false
+	}
+	if _, used := c.previous[body]; used {
+		return false
+	}
+	if _, used := c.redeemed[body]; used {
+		return false
+	}
+	c.redeemed[body] = struct{}{}
+	return true
+}
+
+func (c *challengeIssuer) mac(body challengeBody) []byte {
+	mac := hmac.New(sha256.New, c.key)
+	mac.Write(body[:])
+	return mac.Sum(nil)[:userChallengeMACBytes]
 }
 
 // accessTokenCodec mints and verifies bearer access tokens. Only the broker
@@ -336,7 +362,7 @@ func (c accessTokenCodec) verify(token string, now time.Time) (string, bool) {
 // route is registered, like the WSS ticket endpoint without its seed.
 type userAuthService struct {
 	store      AccessStore
-	challenges *challengeTable
+	challenges *challengeIssuer
 	tokens     accessTokenCodec
 	windows    []EnrollmentWindow
 	clientIP   *clientIPResolver
@@ -363,7 +389,7 @@ func newUserAuthService(store RelayStore, cfg Config, clientIP *clientIPResolver
 	}
 	return &userAuthService{
 		store:      access,
-		challenges: newChallengeTable(userChallengeTTL, userChallengeMaxEntries),
+		challenges: newChallengeIssuer(userChallengeTTL, userChallengeMaxRedeemed),
 		tokens:     tokens,
 		windows:    cfg.EnrollmentBudget.windows(),
 		clientIP:   clientIP,
@@ -378,12 +404,7 @@ func (s *userAuthService) challengeHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Pragma", "no-cache")
-		challenge, expiresAt, ok := s.challenges.issue(s.now().UTC())
-		if !ok {
-			w.Header().Set("Retry-After", "5")
-			writeError(w, http.StatusServiceUnavailable, "too many outstanding challenges, retry shortly")
-			return
-		}
+		challenge, expiresAt := s.challenges.issue(s.now().UTC())
 		writeJSON(w, http.StatusCreated, brokerapi.UserChallenge{Challenge: challenge, ExpiresAt: expiresAt})
 	}
 }

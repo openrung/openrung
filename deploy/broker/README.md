@@ -267,6 +267,11 @@ only when its 20 s hold ends. Likewise, an acknowledgement recorded by one
 process wakes only the access requests waiting in that process; a request
 waiting in another sees it only when its wait runs out.
 
+**Relay ranking assumes one broker process too.** The process keeps in its
+memory the key it hashes sources with and the address each session first asked
+from, so several processes would each count sources for themselves. A restart
+costs little, because a running session's source is stored with it.
+
 > **Upgrade to 0.20.0.** Deploy the broker first, then update relays to
 > 0.9.0. A relay registers again when it restarts on the new version and
 > negotiates `lease_sync`. Its first poll takes a snapshot, and leases flow
@@ -603,6 +608,17 @@ relay itself:
   candidate reservation; any weight above `0` keeps that reservation, since the
   WSS slot is a functional need rather than a share of load.
 
+> **Upgrade to 0.24.0.** The ranking now
+> [counts sources, not events](../../docs/api.md#ranking-breakdown), so it needs
+> the clients' real addresses: behind a proxy that is not in
+> `OPENRUNG_TRUSTED_PROXY_CIDRS`, every client counts as the same source. What an
+> earlier version recorded fits in gradually, and the ranking sees fewer active
+> sessions than there are until it has. Reports count one by one until they are
+> 30 minutes old. Sessions count as one source's until their next heartbeat;
+> full-tunnel clients then count as their relay's until they start a new session.
+> Rolling back to 0.23.0 is safe. To go further back, see
+> [the session archive](#upgrading-to-the-session-archive).
+
 Weights key on the identity-derived relay ID (the `id` in the inventory), so a
 weight survives the relay's lease expiring, `docker restart`, and
 re-registration from a new endpoint; it is never pruned with descriptors. The
@@ -671,7 +687,8 @@ broker through the local Caddy terminator, which decides the forwarded client IP
 `OPENRUNG_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128`. The container uses **host
 networking** so the broker sees the real peer — do not switch it to bridge
 networking without reading the note in `docker-compose.yml`, or per-IP rate
-limiting and telemetry source IPs will all collapse onto the docker gateway.
+limiting, relay ranking and telemetry source IPs will all collapse onto the
+docker gateway.
 
 ### End-to-end TLS to the origin
 
