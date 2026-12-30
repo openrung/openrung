@@ -11,7 +11,12 @@ import { Modal, NativeModules, Text } from 'react-native-web';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { installNativeModules } from './native/installNativeModules';
-import { Map as MapView } from './shims/maplibre';
+import {
+  Map as MapView,
+  retryFailedTileJson,
+  TILEJSON_RETRY_FIRST_MS,
+  TILEJSON_RETRY_MAX_MS,
+} from './shims/maplibre';
 import { Pressable } from './shims/reactNative';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -114,6 +119,88 @@ describe('the map without WebGL', () => {
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
     getContext.mockRestore();
+  });
+});
+
+describe('a basemap whose TileJSON failed to load', () => {
+  type ErrorListener = (event: { error?: unknown; sourceId?: string; tile?: unknown }) => void;
+  const url = 'https://tiles.example/tiles.json';
+  const mapStyle = {
+    version: 8 as const,
+    sources: {
+      base: { type: 'vector' as const, url },
+      nodes: { type: 'geojson' as const, data: { type: 'FeatureCollection' as const, features: [] } },
+    },
+    layers: [],
+  };
+
+  function fakeMap() {
+    let listener: ErrorListener | null = null;
+    const setUrl = vi.fn();
+    const map = {
+      on: vi.fn((_type: string, fn: ErrorListener) => {
+        listener = fn;
+      }),
+      off: vi.fn(() => {
+        listener = null;
+      }),
+      getSource: vi.fn(() => ({ setUrl })),
+    };
+    const fail = (event: Parameters<ErrorListener>[0]) => listener?.({ error: new Error('x'), ...event });
+    return { map: map as unknown as Parameters<typeof retryFailedTileJson>[0], fail, setUrl };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('refetches it with growing waits until it loads', () => {
+    const { map, fail, setUrl } = fakeMap();
+    retryFailedTileJson(map, mapStyle);
+
+    fail({ sourceId: 'base' });
+    fail({ sourceId: 'base' }); // a second report while a retry is pending adds nothing
+    vi.advanceTimersByTime(TILEJSON_RETRY_FIRST_MS - 1);
+    expect(setUrl).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(setUrl).toHaveBeenCalledTimes(1);
+    expect(setUrl).toHaveBeenCalledWith(url);
+
+    fail({ sourceId: 'base' });
+    vi.advanceTimersByTime(TILEJSON_RETRY_FIRST_MS);
+    expect(setUrl).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(TILEJSON_RETRY_FIRST_MS);
+    expect(setUrl).toHaveBeenCalledTimes(2);
+
+    for (let i = 0; i < 10; i++) {
+      fail({ sourceId: 'base' });
+      vi.advanceTimersByTime(TILEJSON_RETRY_MAX_MS);
+    }
+    expect(setUrl).toHaveBeenCalledTimes(12);
+  });
+
+  it('leaves failed tiles, sources without a TileJSON and unrelated errors alone', () => {
+    const { map, fail, setUrl } = fakeMap();
+    retryFailedTileJson(map, mapStyle);
+    fail({ sourceId: 'base', tile: {} });
+    fail({ sourceId: 'nodes' });
+    fail({});
+    vi.advanceTimersByTime(TILEJSON_RETRY_MAX_MS);
+    expect(setUrl).not.toHaveBeenCalled();
+  });
+
+  it('stops retrying once the map is removed', () => {
+    const { map, fail, setUrl } = fakeMap();
+    const stop = retryFailedTileJson(map, mapStyle);
+    fail({ sourceId: 'base' });
+    stop();
+    vi.advanceTimersByTime(TILEJSON_RETRY_MAX_MS);
+    expect(setUrl).not.toHaveBeenCalled();
   });
 });
 

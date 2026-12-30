@@ -72,6 +72,55 @@ function quietly(action: () => void): void {
   }
 }
 
+/** Wait before the first refetch of a source's TileJSON; it doubles per failure. */
+export const TILEJSON_RETRY_FIRST_MS = 2_000;
+/** Longest wait between refetches of a source's TileJSON. */
+export const TILEJSON_RETRY_MAX_MS = 60_000;
+
+/**
+ * maplibre-gl fetches a source's TileJSON once: if that request fails, it
+ * marks the source loaded and never asks again, so the basemap stays empty
+ * until the app restarts. Refetch it with backoff until it loads. Failed tiles
+ * (errors that name a tile) are left to maplibre-gl. Returns a cleanup.
+ */
+export function retryFailedTileJson(
+  map: Pick<GlMap, 'on' | 'off' | 'getSource'>,
+  mapStyle: StyleSpecification,
+): () => void {
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const delays = new Map<string, number>();
+  const onError = (event: { error?: unknown; sourceId?: string; tile?: unknown }) => {
+    // Listening replaces maplibre-gl's default report of unhandled errors.
+    console.error(event.error);
+    const id = event.sourceId;
+    if (id == null || event.tile != null || timers.has(id)) {
+      return;
+    }
+    const spec = mapStyle.sources[id];
+    const url = spec != null && 'url' in spec ? spec.url : undefined;
+    if (typeof url !== 'string') {
+      return;
+    }
+    const delay = delays.get(id) ?? TILEJSON_RETRY_FIRST_MS;
+    delays.set(id, Math.min(delay * 2, TILEJSON_RETRY_MAX_MS));
+    timers.set(
+      id,
+      setTimeout(() => {
+        timers.delete(id);
+        // Vector and raster tile sources both refetch their TileJSON on setUrl.
+        const source = map.getSource(id) as { setUrl?: (url: string) => unknown } | undefined;
+        source?.setUrl?.(url);
+      }, delay),
+    );
+  };
+  map.on('error', onError);
+  return () => {
+    map.off('error', onError);
+    timers.forEach(clearTimeout);
+    timers.clear();
+  };
+}
+
 interface MapProps {
   style?: unknown;
   mapStyle: StyleSpecification;
@@ -109,8 +158,10 @@ function MapView({ style, mapStyle, accessibilityLabel, children }: MapProps) {
       return;
     }
     instance.touchZoomRotate.disableRotation();
+    const stopRetrying = retryFailedTileJson(instance, mapStyle);
     instance.once('load', () => setMap(instance));
     return () => {
+      stopRetrying();
       setMap(null);
       instance.remove();
     };
